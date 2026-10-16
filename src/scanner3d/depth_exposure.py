@@ -31,7 +31,10 @@ reads that run also made - reduced to one exposure and back:
    values.
 3. **Settle.** The delivery the write was made on, the next 12 complete
    deliveries, and any delivery handled less than 1.0 s after the verified
-   readback are discarded, never kept.
+   readback are discarded, never kept. A caller that names the frames it wants
+   (``frames``) has them counted after these discards, never among them: the
+   settle is extra, and :meth:`DepthExposureSession.should_stop` ends the run
+   once they have all followed it.
 4. **When the recording ends, by any route** - frame count, duration, a stop,
    an exception, Ctrl-C - still in the stream and before ``STREAMOFF``: 20000
    and 20000 are written back on the streaming descriptor and READ back.
@@ -134,6 +137,18 @@ SETTLE_DELIVERIES: Final = 12
 SETTLE_SECONDS: Final = 1.0
 #: The delivery the write is made on, the settle discards, and one to keep.
 MIN_DELIVERIES: Final = 1 + SETTLE_DELIVERIES + 1
+#: Deliveries beyond the fewest a run can take - the write's, the twelve and the
+#: frames - that its ceiling allows before it would cut the frames asked for
+#: short. At the fastest rate measured for this unit (about 13 a second at 7 ms)
+#: the 1.0 s rule holds back a delivery or two more than the twelve, and a short
+#: delivery, anywhere in the run, is neither discarded nor counted. Generous on
+#: purpose: it bounds the stream, which a session given ``frames`` ends itself.
+DELIVERY_ALLOWANCE: Final = 12
+#: What an ordinary stream records when its frame count is up. A run that ends
+#: because the frames it asked for have all followed the settle did the same
+#: thing, and is recorded in the same words, not as a caller's early stop; the
+#: stream spells it as a literal, so a test holds the two together.
+FRAMES_REACHED_REASON: Final = "requested frame count reached"
 #: V4L2 buffers for a stream that carries these controls. The reference driver
 #: streamed with eight while its controls ran, and its settle rule was sized
 #: against that queue: frames already queued when the write lands are older
@@ -251,6 +266,22 @@ def requested_exposure_us(milliseconds: float) -> int:
     ):
         raise refusal
     return microseconds
+
+
+def delivery_ceiling(frames: int) -> int:
+    """How many deliveries to ask the stream for so that ``frames`` can follow the settle.
+
+    A run that names the frames it wants counts them AFTER the settle, so the
+    settle's discards are extra: the stream has to be allowed the delivery the
+    write is made on, the twelve that follow it, :data:`DELIVERY_ALLOWANCE` more
+    for the rule that can hold the settle open and for short deliveries, and
+    then the frames. It is a ceiling, not a length: a
+    :class:`DepthExposureSession` given ``frames`` ends the run itself the moment
+    they have followed the settle. Only a run whose settle and short deliveries
+    outrun the allowance reaches the ceiling first, and that run has taken fewer
+    frames than it was asked for, which its record says.
+    """
+    return frames + 1 + SETTLE_DELIVERIES + DELIVERY_ALLOWANCE
 
 
 def _describe(error: BaseException) -> str:
@@ -678,21 +709,42 @@ class DepthExposureSession:
     before keeping any frame; call :meth:`finish` after the stream has
     returned or raised, whatever happened. :meth:`record` says what was done.
 
+    Given ``frames``, the session also counts the complete deliveries that
+    follow the settle, and :meth:`should_stop` ends the stream when that many
+    have: the settle's own discards are extra, never part of the count. Left
+    out, it counts nothing and ends nothing, which is how a caller that
+    decides for itself (the window) uses it.
+
     Nothing raises out of the stream hooks except an interrupt. A failed write
     or readback is recorded and ends the stream through :meth:`should_stop`; a
     failed in-stream restore is recorded and left to the post-quiet fallback.
     Either way the stream is closed by its own cleanup and the record says why.
     """
 
-    def __init__(self, exposure_us: int, serial: str, *, seams: DeviceSeams | None = None) -> None:
+    def __init__(
+        self,
+        exposure_us: int,
+        serial: str,
+        *,
+        seams: DeviceSeams | None = None,
+        frames: int | None = None,
+    ) -> None:
         if exposure_us not in TIMINGS_US or exposure_us >= POWER_ON_EXPOSURE_US:
             raise DepthExposureNotAllowed(
                 f"exposure {exposure_us} us: a session exists only to shorten the "
                 f"{POWER_ON_EXPOSURE_US} us power-on exposure within {TIMINGS_US[0]}-"
                 f"{FRAME_TIME_US} us; the power-on value needs no control at all"
             )
+        if frames is not None and frames < 1:
+            raise DepthExposureNotAllowed(
+                f"{frames} frames asked for after the settle: a run that names its frames "
+                "needs at least one; nothing was opened"
+            )
         self.exposure_us = exposure_us
         self.serial = serial
+        #: Complete deliveries wanted AFTER the settle, or None when the caller
+        #: decides for itself and nothing here ends the run by count.
+        self.frames = frames
         self._seams = seams if seams is not None else live_seams()
         self._channel = XuChannel(
             self._seams.ioctl, time_ns=self._seams.time_ns, monotonic=self._seams.monotonic
@@ -714,6 +766,11 @@ class DepthExposureSession:
         self._settle_started: float | None = None
         self.discarded: list[int] = []
         self.first_keepable: int | None = None
+        #: Complete deliveries since the settle was met, the first keepable one
+        #: included: what ``frames`` is counted against.
+        self.after_settle = 0
+        #: Frames the caller reported keeping (:meth:`note_kept`).
+        self.kept = 0
         self.in_stream: dict[str, object] = {"attempted": False}
         self.post_quiet: dict[str, object] = {"attempted": False}
         self.outcome: Restoration | None = None
@@ -782,15 +839,19 @@ class DepthExposureSession:
         """The streaming descriptor, once per delivery, after its buffer was re-queued.
 
         The first complete delivery carries the write and its readback; the
-        following ones are counted against the settle rule. Short deliveries
-        are not frames, and neither trigger the write nor count as a discard.
+        following ones are counted against the settle rule, and the complete
+        ones after it against ``frames``. Short deliveries are not frames, and
+        neither trigger the write nor count as a discard or toward ``frames``.
         """
         if self.abort_reason is not None or not record.complete:
             return
         if not self.written:
             self._apply(fd, record)
             return
-        if self.first_keepable is not None or self._settle_started is None:
+        if self._settle_started is None:
+            return
+        if self.first_keepable is not None:
+            self.after_settle += 1
             return
         now = self._seams.monotonic()
         if self._settle_left > 0:
@@ -801,6 +862,7 @@ class DepthExposureSession:
             self.discarded.append(record.index)
             return
         self.first_keepable = record.index
+        self.after_settle = 1
 
     def _apply(self, fd: int, record: FrameRecord) -> None:
         self.applied_at_delivery = record.index
@@ -831,9 +893,23 @@ class DepthExposureSession:
             and record.index >= self.first_keepable
         )
 
+    @property
+    def budget_met(self) -> bool:
+        """True once ``frames`` complete deliveries have followed the settle."""
+        return self.frames is not None and self.after_settle >= self.frames
+
     def should_stop(self) -> bool:
-        """True once the write failed to verify: nothing more is worth keeping."""
-        return self.abort_reason is not None
+        """True once the write failed to verify, or every frame asked for has followed the settle.
+
+        The first is the stream's own safety stop: nothing more is worth keeping.
+        The second is the end of a run that named its frames, polled after the
+        delivery's callbacks, so the last of them is kept before the stream ends.
+        """
+        return self.abort_reason is not None or self.budget_met
+
+    def note_kept(self) -> None:
+        """Count one frame the caller wrote; the record reports it beside the budget."""
+        self.kept += 1
 
     def before_streamoff(self, fd: int, error: BaseException | None) -> None:
         """Write 20000/20000 back on the streaming descriptor and read it back.
@@ -1015,9 +1091,34 @@ class DepthExposureSession:
                 else "the settle rule was never met, so no frame was kept"
             )
             lines.append(f"  settle: {len(self.discarded)} deliveries discarded ({span}); {kept}")
+        if self.written and self.frames is not None:
+            lines.append(
+                f"  frames: {self.frames} asked for after the settle; "
+                f"{len(self.discarded)} deliveries discarded in it, "
+                f"{self.after_settle} delivered after it, {self.kept} kept"
+                + ("" if self.budget_met else " - the run ended before all of them followed it")
+            )
         outcome = self.outcome.value if self.outcome is not None else "not finished"
         lines.append(f"  restoration: {outcome}")
         return lines
+
+    def _frames_record(self) -> dict[str, object]:
+        """The frame budget, for a run that named one: asked for, discarded, delivered, kept."""
+        if self.frames is None:
+            return {}
+        return {
+            "frames": {
+                "requested": self.frames,
+                "requested_counts": (
+                    "complete deliveries after the settle; the settle's discards are extra, "
+                    "and the decimation picks which of the deliveries are kept"
+                ),
+                "discarded_during_settle": len(self.discarded),
+                "delivered_after_settle": self.after_settle,
+                "kept": self.kept,
+                "requested_met": self.budget_met,
+            }
+        }
 
     def record(self, *, detail: bool = False) -> dict[str, object]:
         """What was requested, read, written, discarded and restored. JSON-safe.
@@ -1048,6 +1149,7 @@ class DepthExposureSession:
                 "discarded_deliveries": list(self.discarded),
                 "first_keepable_delivery": self.first_keepable,
             },
+            **self._frames_record(),
             "restoration": {
                 "outcome": self.outcome.value if self.outcome is not None else None,
                 "failure": self.failure,

@@ -2608,7 +2608,9 @@ def _cmd_sweep(args: argparse.Namespace) -> int:
         from scanner3d.depth_exposure import DepthExposureSession
 
         try:
-            session = DepthExposureSession(exposure_us, resolve_serial(args.serial))
+            session = DepthExposureSession(
+                exposure_us, resolve_serial(args.serial), frames=args.frames
+            )
         except ScannerError as exc:
             print(f"no sweep was started: {exc}", file=sys.stderr)
             return EXIT_CODES[exc.status]
@@ -2659,12 +2661,29 @@ def _cmd_sweep(args: argparse.Namespace) -> int:
                 raise
             raise SweepFrameNotWritten(f"{target} could not be written: {exc}") from exc
         written += 1
+        if session is not None:
+            session.note_kept()
         if args.rgb and written == 1:
             threading.Thread(
                 target=grab_colour, args=(resolve_serial(args.serial),), daemon=True
             ).start()
         if written % 25 == 0 and not args.json:
             print(f"  {written} frames kept", file=sys.stderr, flush=True)
+
+    def write_project_file(result: StreamResult | None, error: BaseException | None) -> str | None:
+        """The scan's own record, beside its frames: how they were taken."""
+        return _write_sweep_project(
+            args,
+            written=written,
+            colour_written=colour_written,
+            result=result,
+            session=session,
+            error=error,
+        )
+
+    def record_failure(error: BaseException) -> str | None:
+        """The project file for a sweep whose stream ended in ``error``."""
+        return write_project_file(None, error)
 
     kwargs: dict[str, object] = {
         "frames": args.frames,
@@ -2684,7 +2703,7 @@ def _cmd_sweep(args: argparse.Namespace) -> int:
             print(f"capture failed: {exc}", file=sys.stderr)
             return EXIT_CODES[DoctorStatus.INTERNAL_ERROR]
     else:
-        streamed = _stream_at_depth_exposure(session, kwargs, args)
+        streamed = _stream_at_depth_exposure(session, kwargs, args, record_failure)
         if isinstance(streamed, int):
             return streamed
         result = streamed
@@ -2694,32 +2713,8 @@ def _cmd_sweep(args: argparse.Namespace) -> int:
         (args.output / "colour-index.json").write_text(
             json.dumps({"frames": colour_index}, indent=2) + "\n", encoding="utf-8"
         )
-    # The scan's own record, beside its frames: how they were taken, so the
-    # window and the reconstruct command can be pointed at one file.
-    from scanner3d.capture_sequence import FRAME_GLOB, frame_times
-    from scanner3d.project import FRAME_TIMES_KEY, ProjectError, write_project
-
-    capture: dict[str, object] = {
-        "frames_requested": args.frames,
-        "decimate": args.decimate,
-        "duration_s": args.duration,
-        "frames_written": written,
-        FRAME_TIMES_KEY: list(frame_times(sorted(args.output.glob(FRAME_GLOB)))),
-        "delivered": result.delivered,
-        "dropped_by_sequence": result.dropped_by_sequence,
-        "short_frames": result.short_frames,
-        "stopped_early": result.stopped_early,
-        "stop_reason": result.stop_reason,
-        "colour_frames": colour_written,
-    }
-    if session is not None:
-        capture["depth_exposure"] = session.record()
-    project_file: str | None
-    try:
-        project_file = str(write_project(args.output, source=SWEEP_COMMAND, capture=capture))
-    except (ProjectError, OSError) as exc:
-        project_file = None
-        print(f"project file not written: {exc}; the frames are still captured", file=sys.stderr)
+    # So that the window and the reconstruct command can be pointed at one file.
+    project_file = write_project_file(result, None)
 
     payload: dict[str, object] = {
         "command": {"name": SWEEP_COMMAND, "output": str(args.output)},
@@ -2753,6 +2748,82 @@ def _cmd_sweep(args: argparse.Namespace) -> int:
     return 0 if session is None else _depth_exposure_status(session)
 
 
+def _sweep_capture_record(
+    args: argparse.Namespace,
+    *,
+    written: int,
+    colour_written: int,
+    result: StreamResult | None,
+    session: DepthExposureSession | None,
+    error: BaseException | None = None,
+) -> dict[str, object]:
+    """How a sweep's frames were taken: the ``capture`` block of its project file.
+
+    ``result`` is None when the stream raised instead of returning, which leaves
+    no delivery counts to report. The block then says the sweep stopped early
+    and ``error`` says why; the frames on disk are still told by
+    ``frames_written`` and their times, and what the scanner was left at by the
+    exposure record.
+    """
+    from scanner3d.capture_sequence import FRAME_GLOB, frame_times
+    from scanner3d.project import FRAME_TIMES_KEY
+
+    capture: dict[str, object] = {
+        "frames_requested": args.frames,
+        "decimate": args.decimate,
+        "duration_s": args.duration,
+        "frames_written": written,
+        FRAME_TIMES_KEY: list(frame_times(sorted(args.output.glob(FRAME_GLOB)))),
+    }
+    if result is not None:
+        capture["delivered"] = result.delivered
+        capture["dropped_by_sequence"] = result.dropped_by_sequence
+        capture["short_frames"] = result.short_frames
+        capture["stopped_early"] = result.stopped_early
+        capture["stop_reason"] = result.stop_reason
+    else:
+        capture["stopped_early"] = True
+        capture["stop_reason"] = "the stream ended in an error"
+        if error is not None:
+            detail = f": {error}" if str(error) else ""
+            capture["error"] = f"{type(error).__name__}{detail}"
+    capture["colour_frames"] = colour_written
+    if session is not None:
+        capture["depth_exposure"] = session.record()
+    return capture
+
+
+def _write_sweep_project(
+    args: argparse.Namespace,
+    *,
+    written: int,
+    colour_written: int,
+    result: StreamResult | None,
+    session: DepthExposureSession | None,
+    error: BaseException | None = None,
+) -> str | None:
+    """Write the sweep's project file beside its frames; None, and why, if it cannot be.
+
+    The frames are captured whether or not this succeeds, so a failure here is
+    reported and never changes the sweep's exit status.
+    """
+    from scanner3d.project import ProjectError, write_project
+
+    try:
+        capture = _sweep_capture_record(
+            args,
+            written=written,
+            colour_written=colour_written,
+            result=result,
+            session=session,
+            error=error,
+        )
+        return str(write_project(args.output, source=SWEEP_COMMAND, capture=capture))
+    except (ProjectError, OSError) as exc:
+        print(f"project file not written: {exc}; the frames are still captured", file=sys.stderr)
+        return None
+
+
 class SweepFrameNotWritten(ScannerError):
     """A kept frame could not be written during a sweep that changed the exposure.
 
@@ -2770,12 +2841,14 @@ def _sweep_exposure_request(args: argparse.Namespace) -> tuple[int | None, int |
     refused before a directory is allocated or a node is opened.
     """
     from scanner3d.depth_exposure import (
-        MIN_DELIVERIES,
+        DELIVERY_ALLOWANCE,
         POWER_ON_EXPOSURE_US,
         SETTLE_DELIVERIES,
         DepthExposureRefused,
+        delivery_ceiling,
         requested_exposure_us,
     )
+    from scanner3d.v4l2_stream import MAX_FRAMES
 
     try:
         exposure_us = requested_exposure_us(args.exposure_ms)
@@ -2792,11 +2865,15 @@ def _sweep_exposure_request(args: argparse.Namespace) -> tuple[int | None, int |
             "quiet boundary after the depth stream, and the two have never been exercised "
             "together on the scanner"
         )
-    elif args.frames < MIN_DELIVERIES:
+    elif args.frames < 1:
+        reason = f"--frames {args.frames} asks for no frames to keep"
+    elif delivery_ceiling(args.frames) > MAX_FRAMES:
+        # The settle is extra to --frames, and the stream is capped.
         reason = (
-            f"--frames {args.frames} leaves nothing to keep: the delivery the exposure is "
-            f"written on and {SETTLE_DELIVERIES} settle discards come first, so at least "
-            f"{MIN_DELIVERIES} deliveries are needed"
+            f"--frames {args.frames} leaves no room for the settle: the stream is capped at "
+            f"{MAX_FRAMES} deliveries, and the delivery the exposure is written on, "
+            f"{SETTLE_DELIVERIES} settle discards and {DELIVERY_ALLOWANCE} spare come first, so "
+            f"at most {MAX_FRAMES - delivery_ceiling(0)} frames can follow them"
         )
     if reason is not None:
         print(f"no sweep was started: {reason}; nothing was opened", file=sys.stderr)
@@ -2805,7 +2882,10 @@ def _sweep_exposure_request(args: argparse.Namespace) -> tuple[int | None, int |
 
 
 def _stream_at_depth_exposure(
-    session: DepthExposureSession, kwargs: dict[str, object], args: argparse.Namespace
+    session: DepthExposureSession,
+    kwargs: dict[str, object],
+    args: argparse.Namespace,
+    record_failure: Callable[[BaseException], str | None],
 ) -> StreamResult | int:
     """Run the sweep's stream under the session, and restore whatever happens.
 
@@ -2814,21 +2894,34 @@ def _stream_at_depth_exposure(
     and the restoration and returns the exit status - always
     :data:`~scanner3d.depth_exposure.RESTORATION_FAILED_EXIT` when the
     restoration could not be verified, whatever else went wrong. The full
-    record is written beside the frames either way.
+    record is written beside the frames either way, and so is the project file
+    once the exposure had been written: ``record_failure`` writes it for a
+    stream that ended in an error, and a sweep that never got that far has no
+    scan to describe.
+
+    The stream is allowed :func:`~scanner3d.depth_exposure.delivery_ceiling`
+    deliveries, not ``--frames``: the settle's discards come first and are
+    extra, and the session ends the run itself once the frames asked for have
+    all followed them.
     """
+    from dataclasses import replace
+
     from scanner3d.depth_exposure import (
+        FRAMES_REACHED_REASON,
         INTERRUPTED_EXIT,
         POST_CLOSE_OBSERVATION_S,
         QUIET_STOP_S,
         RESTORATION_FAILED_EXIT,
         STREAM_BUFFERS,
         DepthExposureRefused,
+        delivery_ceiling,
     )
     from scanner3d.ownership import SignalReceived, cleanup_on_termination
-    from scanner3d.v4l2_stream import stream_frames
+    from scanner3d.v4l2_stream import CALLER_STOP_REASON, stream_frames
 
     hooked: dict[str, object] = {
         **kwargs,
+        "frames": delivery_ceiling(args.frames),
         "serial": session.serial,
         "buffers": STREAM_BUFFERS,
         "stream_control": session.stream_control,
@@ -2866,6 +2959,11 @@ def _stream_at_depth_exposure(
             _write_exposure_record(args.output, session)
     if error is None:
         assert result is not None
+        if session.budget_met and result.stopped_early and result.stop_reason == CALLER_STOP_REASON:
+            # The session stopped the stream because every frame asked for had
+            # followed the settle: what an ordinary run's frame count does, and
+            # recorded in the same words rather than as a stop anyone requested.
+            result = replace(result, stopped_early=False, stop_reason=FRAMES_REACHED_REASON)
         return result
 
     if isinstance(error, DepthExposureRefused):
@@ -2885,9 +2983,16 @@ def _stream_at_depth_exposure(
         code = EXIT_CODES[DoctorStatus.INTERNAL_ERROR]
     for line in session.summary_lines():
         print(line, file=sys.stderr)
+    # The scan's own record goes beside the frames on this path too, from the
+    # moment the exposure was written: a folder with a depth-exposure.json and
+    # no scan.scanner3d is a capture the window cannot be pointed at.
+    project_file = record_failure(error) if session.written else None
+    if project_file is not None and not args.json:
+        print(f"  project file: {project_file}", file=sys.stderr)
     _emit(
         {
             "command": {"name": SWEEP_COMMAND, "output": str(args.output)},
+            "project_file": project_file,
             "error": f"{type(error).__name__}: {error}",
             "depth_exposure": session.record(),
         },
@@ -4258,7 +4363,8 @@ def build_parser() -> argparse.ArgumentParser:
             "read. A shorter value waits 6 s for a stable USB identity and is refused unless "
             "the scanner then reads back 20/20 ms; it "
             "is then written on the streaming descriptor at the first frame and read back, the "
-            "next 12 frames and at least 1 s are discarded, and 20 ms is written back and read "
+            "next 12 frames and at least 1 s are discarded (extra to --frames, which counts the "
+            "frames delivered after them), and 20 ms is written back and read "
             "back in the same stream before it stops, then read again once the scanner has "
             "re-enumerated. The outcome goes in the project file and depth-exposure.json; a "
             "restoration that cannot be verified exits 9. Not combinable with --rgb"

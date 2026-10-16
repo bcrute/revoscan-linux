@@ -27,7 +27,8 @@ import re
 import shutil
 import signal
 import struct
-from collections.abc import Callable
+import threading
+from collections.abc import Callable, Iterable
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, cast
@@ -38,8 +39,12 @@ from scanner3d import depth_exposure, v4l2_stream
 from scanner3d.cli import main
 from scanner3d.depth_exposure import (
     BASELINE,
+    DELIVERY_ALLOWANCE,
+    FRAMES_REACHED_REASON,
     GETTERS,
     SETTERS,
+    SETTLE_DELIVERIES,
+    TRANSPORT_ERRNOS,
     DepthExposureNotAllowed,
     DepthExposureRefused,
     DepthExposureSession,
@@ -48,12 +53,13 @@ from scanner3d.depth_exposure import (
     UsbIdentityUnavailable,
     UsbIdentityWitness,
     XuChannel,
+    delivery_ceiling,
     quiet_stop_observation,
     requested_exposure_us,
 )
-from scanner3d.errors import DoctorStatus
+from scanner3d.errors import EXIT_CODES, DoctorStatus
 from scanner3d.ownership import SignalReceived
-from scanner3d.project import read_project
+from scanner3d.project import project_path_for, read_project
 from scanner3d.v4l2_capture import (
     EXPECTED_FRAME_BYTES,
     VIDIOC_DQBUF,
@@ -62,7 +68,14 @@ from scanner3d.v4l2_capture import (
     VIDIOC_STREAMON,
 )
 from tests.conftest import REAL_SERIAL
-from tests.fake_v4l2 import Delivery, StreamKernel, stream_kernel, stream_node, whole_frame
+from tests.fake_v4l2 import (
+    Delivery,
+    StreamKernel,
+    short_frame,
+    stream_kernel,
+    stream_node,
+    whole_frame,
+)
 
 __all__ = ["stream_kernel", "stream_node"]
 
@@ -511,14 +524,31 @@ class Rig:
         *,
         step: float = 0.25,
         inject_at: int | None = None,
-        inject: BaseException | None = None,
+        inject: BaseException | Callable[[], None] | None = None,
+        short_at: tuple[int, ...] = (),
+        stall_s: float = 0.25,
     ) -> StreamKernel:
-        """Script ``count`` whole frames, each advancing the session clock by ``step``."""
-        deliveries: tuple[Delivery, ...] = tuple(
-            whole_frame(0x10 + index, buffer_index=index % 4) for index in range(count)
-        )
+        """Script ``count`` deliveries, each advancing the session clock by ``step``.
+
+        Whole frames, except at the indices in ``short_at``, which arrive short.
+        ``inject`` is raised at the dequeue that would take delivery ``inject_at``,
+        or called there when it is a function. A stream that runs out of
+        deliveries is a stall after ``stall_s`` of real time, not the ten seconds
+        a real one waits: the stream times it on the real clock, which the fake
+        session clock does not touch, so a script too short for its sweep fails
+        in a quarter of a second instead of hanging a test.
+        """
+
+        def delivery(index: int) -> Delivery:
+            if index in short_at:
+                return short_frame(buffer_index=index % 4)
+            return whole_frame(0x10 + index, buffer_index=index % 4)
+
+        deliveries = tuple(delivery(index) for index in range(count))
         kernel = self.wire_stream(deliveries)
         self.kernel = kernel
+        self.monkeypatch.setattr(v4l2_stream, "FIRST_FRAME_TIMEOUT_S", stall_s)
+        self.monkeypatch.setattr(v4l2_stream, "FRAME_TIMEOUT_S", stall_s)
 
         def ioctl(fd: int, request: int, packed: bytearray, mutate: bool) -> int:
             if request == VIDIOC_STREAMON:
@@ -527,7 +557,9 @@ class Rig:
             elif request == VIDIOC_STREAMOFF:
                 self.timeline.append(("v4l2", "STREAMOFF", fd))
             elif request == VIDIOC_DQBUF and inject is not None and self.dequeued == inject_at:
-                raise inject
+                if isinstance(inject, BaseException):
+                    raise inject
+                inject()
             result = kernel.ioctl(fd, request, packed, mutate)
             if request == VIDIOC_DQBUF:
                 self.dequeued += 1
@@ -539,8 +571,9 @@ class Rig:
         return kernel
 
     def sweep(
-        self, *extra: str, frames: int = 20, exposure: str | None = "10", as_json: bool = True
+        self, *extra: str, frames: int = 7, exposure: str | None = "10", as_json: bool = True
     ) -> int:
+        """Run the sweep. Seven frames after the settle's 13 deliveries is ``stream(20)``."""
         argv = ["sweep", str(self.out), "--frames", str(frames), "--decimate", "1"]
         argv += ["--serial", REAL_SERIAL, *(["--json"] if as_json else [])]
         if exposure is not None:
@@ -564,6 +597,11 @@ class Rig:
 @pytest.fixture
 def rig(monkeypatch, stream_kernel, tmp_path: Path) -> Rig:
     return Rig(monkeypatch, stream_kernel, tmp_path)
+
+
+def _project_capture(rig: Rig) -> dict[str, Any]:
+    """The ``capture`` block of the project file the sweep left beside its frames."""
+    return cast(dict[str, Any], read_project(rig.out).capture)
 
 
 def _requested_buffers(kernel: StreamKernel) -> list[int]:
@@ -650,6 +688,9 @@ def test_the_ordinary_sweep_sends_no_control_and_streams_exactly_as_before(
         "stop_reason",
     }
     assert payload["kept"] == 3
+    # The words an ordinary run ends in are the words a budgeted one borrows.
+    assert payload["stopped_early"] is False
+    assert payload["stop_reason"] == FRAMES_REACHED_REASON
     assert set(read_project(out).capture) == {
         "source",
         "frames_requested",
@@ -703,8 +744,21 @@ def test_a_10_ms_sweep_sends_exactly_the_planned_controls_in_order(rig: Rig, cap
     assert rig.frames() == [bytes([0x10 + n]) * EXPECTED_FRAME_BYTES for n in range(13, 20)]
     payload = json.loads(capsys.readouterr().out)
     assert payload["kept"] == 7
-    project = cast(dict[str, Any], read_project(rig.out).capture["depth_exposure"])
+    capture = read_project(rig.out).capture
+    # Seven asked for after the settle, twenty delivered: the run ended because
+    # the seven were in, which is how any run whose frame count is up ends.
+    assert capture["frames_requested"] == 7
+    assert capture["frames_written"] == 7
+    assert capture["delivered"] == 20
+    assert capture["stopped_early"] is False
+    assert capture["stop_reason"] == FRAMES_REACHED_REASON
+    project = cast(dict[str, Any], capture["depth_exposure"])
     for record in (payload["depth_exposure"], project):
+        assert record["frames"]["requested"] == 7
+        assert record["frames"]["discarded_during_settle"] == 13
+        assert record["frames"]["delivered_after_settle"] == 7
+        assert record["frames"]["kept"] == 7
+        assert record["frames"]["requested_met"] is True
         assert record["requested_exposure_us"] == 10000
         assert record["baseline_readback"] == dict(BASELINE)
         assert record["applied"]["readback"] == {**BASELINE, "exposure_time": 10000}
@@ -733,6 +787,10 @@ def test_the_text_report_names_the_readback_the_settle_and_the_restoration(
         "(frame_time 20000, exposure_time 10000, auto_expo_mode 0)" in captured.out
     )
     assert "settle: 13 deliveries discarded (0-12); frames kept from delivery 13" in captured.out
+    assert (
+        "frames: 7 asked for after the settle; 13 deliveries discarded in it, "
+        "7 delivered after it, 7 kept\n" in captured.out
+    )
     assert "restoration: in_stream_verified" in captured.out
     assert "waiting 6 s for a stable USB identity" in captured.err
     assert "waiting 6 s for the scanner to re-enumerate" in captured.err
@@ -740,15 +798,20 @@ def test_the_text_report_names_the_readback_the_settle_and_the_restoration(
 
 
 def test_the_settle_rule_also_waits_out_a_second_after_the_readback(rig: Rig, capsys) -> None:
-    """Twelve discards at 1/16 s apart is 0.75 s: three more go before a frame is kept."""
-    rig.stream(20, step=0.0625)
+    """Twelve discards at 1/16 s apart is 0.75 s: three more go before a frame is kept.
+
+    The seven frames asked for follow all sixteen discards, so the sweep takes
+    twenty-three deliveries; the extra three are not subtracted from the seven.
+    """
+    rig.stream(23, step=0.0625)
 
     assert rig.sweep() == 0
 
     record = json.loads(capsys.readouterr().out)["depth_exposure"]
     assert record["settle"]["discarded_deliveries"] == list(range(16))
     assert record["settle"]["first_keepable_delivery"] == 16
-    assert rig.frames() == [bytes([0x10 + n]) * EXPECTED_FRAME_BYTES for n in range(16, 20)]
+    assert record["frames"]["discarded_during_settle"] == 16
+    assert rig.frames() == [bytes([0x10 + n]) * EXPECTED_FRAME_BYTES for n in range(16, 23)]
 
 
 def test_decimation_still_chooses_which_settled_frames_are_kept(rig: Rig, capsys) -> None:
@@ -776,6 +839,8 @@ def test_an_unexpected_baseline_is_refused_without_a_write_or_a_stream(rig: Rig,
     assert "power-cycle" in err
     assert rig.record()["baseline_readback"]["exposure_time"] == 10000
     assert rig.record()["restoration"]["outcome"] == "no_write_issued"
+    # No sweep was started, so there is no scan for a project file to describe.
+    assert not project_path_for(rig.out).exists()
 
 
 @pytest.mark.parametrize("exposure", ["6", "21", "0", "-5", "10.5", "nan", "inf"])
@@ -794,7 +859,13 @@ def test_an_out_of_range_exposure_is_refused_before_anything_is_opened(
 
 
 @pytest.mark.parametrize(
-    "extra,frames,why", [(("--rgb",), 20, "--rgb cannot be combined"), ((), 13, "at least 14")]
+    "extra,frames,why",
+    [
+        (("--rgb",), 20, "--rgb cannot be combined"),
+        ((), 0, "asks for no frames to keep"),
+        ((), -3, "asks for no frames to keep"),
+        ((), 5990, "leaves no room for the settle"),
+    ],
 )
 def test_combinations_that_cannot_work_are_refused_before_anything_is_opened(
     rig: Rig, capsys, extra: tuple[str, ...], frames: int, why: str
@@ -839,9 +910,20 @@ def test_the_restore_runs_in_the_stream_when_recording_is_cut_short(
     record = rig.record()
     assert record["restoration"]["outcome"] == "in_stream_verified"
     assert record["restoration"]["in_stream"]["ended_by"].startswith(type(failure).__name__)
-    err = capsys.readouterr().err
-    assert "restoration: in_stream_verified" in err
-    assert POWER_CYCLE not in err
+    # The capture's own record is written on this path too: three frames were kept.
+    capture = _project_capture(rig)
+    assert capture["source"] == "sweep"
+    assert capture["frames_written"] == 3
+    assert len(capture["frame_times_s"]) == 3
+    assert capture["stopped_early"] is True
+    assert capture["error"].startswith(type(failure).__name__)
+    assert capture["depth_exposure"]["restoration"]["outcome"] == "in_stream_verified"
+    assert capture["depth_exposure"]["frames"]["delivered_after_settle"] == 3
+    assert capture["depth_exposure"]["frames"]["requested_met"] is False
+    captured = capsys.readouterr()
+    assert "restoration: in_stream_verified" in captured.err
+    assert json.loads(captured.out)["project_file"] == str(project_path_for(rig.out))
+    assert POWER_CYCLE not in captured.err
 
 
 def test_a_frame_the_disk_refuses_with_eio_is_not_mistaken_for_a_usb_fault(
@@ -872,6 +954,10 @@ def test_a_frame_the_disk_refuses_with_eio_is_not_mistaken_for_a_usb_fault(
     assert rig.record()["restoration"]["outcome"] == "in_stream_verified"
     assert rig.record()["first_transport_fault"] is None
     assert "could not be written" in capsys.readouterr().err
+    capture = _project_capture(rig)
+    assert capture["frames_written"] == 0
+    assert capture["stopped_early"] is True
+    assert capture["error"].startswith("SweepFrameNotWritten")
 
 
 @pytest.mark.parametrize("how", ["ignored", "raised"])
@@ -994,7 +1080,10 @@ def test_an_exposure_the_scanner_does_not_take_stops_the_capture_and_restores(
     assert record["applied"]["readback_verified"] is False
     assert record["restoration"]["outcome"] == "in_stream_verified"
     assert "did not verify" in captured.err
-    assert read_project(rig.out).capture["stop_reason"] == v4l2_stream.CALLER_STOP_REASON
+    capture = _project_capture(rig)
+    assert capture["stop_reason"] == v4l2_stream.CALLER_STOP_REASON
+    assert capture["stopped_early"] is True
+    assert capture["depth_exposure"]["frames"]["requested_met"] is False
 
 
 def test_a_scanner_that_reenumerates_after_the_final_close_is_reported(rig: Rig, capsys) -> None:
@@ -1045,3 +1134,377 @@ def test_a_refusal_is_a_scanner_error_with_a_status() -> None:
     refusal = DepthExposureRefused("synthetic", status=DoctorStatus.DEVICE_ABSENT)
     assert refusal.status == DoctorStatus.DEVICE_ABSENT
     assert DepthExposureRefused("synthetic").status == DoctorStatus.UNSUPPORTED_MODE
+
+
+# --- the frame budget ---------------------------------------------------------
+
+
+def _frames_of(slots: Iterable[int]) -> list[bytes]:
+    """The bytes of the frames kept from these delivery slots, as ``Rig.stream`` scripts them."""
+    return [bytes([0x10 + n]) * EXPECTED_FRAME_BYTES for n in slots]
+
+
+@pytest.mark.parametrize(
+    "decimate,slots", [(1, range(13, 73)), (3, range(15, 73, 3))], ids=["every-frame", "one-in-3"]
+)
+def test_the_frames_asked_for_are_counted_after_the_settle(
+    rig: Rig, capsys, decimate: int, slots: range
+) -> None:
+    """--frames 60 is sixty deliveries after the thirteen the settle discards, not sixty in all.
+
+    Counting the discards among them kept 46 of 60 and said nothing. At every
+    frame it is sixty kept; at one in three it is the twenty the ordinary sweep
+    keeps of sixty deliveries.
+    """
+    rig.stream(73)
+
+    assert rig.sweep("--decimate", str(decimate), frames=60) == 0
+
+    assert rig.dequeued == 73
+    assert rig.frames() == _frames_of(slots)
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["kept"] == len(slots)
+    assert payload["delivered"] == 73
+    assert payload["stopped_early"] is False
+    assert payload["stop_reason"] == FRAMES_REACHED_REASON
+    frames = payload["depth_exposure"]["frames"]
+    assert frames["requested"] == 60
+    assert frames["discarded_during_settle"] == 13
+    assert frames["delivered_after_settle"] == 60
+    assert frames["kept"] == len(slots)
+    assert frames["requested_met"] is True
+    capture = _project_capture(rig)
+    assert capture["frames_requested"] == 60
+    assert capture["frames_written"] == len(slots)
+    assert capture["depth_exposure"]["frames"] == frames
+
+
+def test_one_frame_after_the_settle_is_the_smallest_sweep(rig: Rig, capsys) -> None:
+    """Fourteen deliveries - the write's, the twelve, and one - used to be the refusal floor."""
+    rig.stream(14)
+
+    assert rig.sweep(frames=1) == 0
+
+    assert rig.dequeued == 14
+    assert rig.frames() == _frames_of([13])
+    assert json.loads(capsys.readouterr().out)["kept"] == 1
+
+
+def test_a_settle_that_outruns_the_ceiling_is_reported_not_passed_off_as_the_frames(
+    rig: Rig, capsys
+) -> None:
+    """Deliveries so fast that the 1.0 s rule still holds at the ceiling: nothing kept, said so."""
+    ceiling = delivery_ceiling(2)
+    rig.stream(ceiling + 5, step=0.001)
+
+    assert rig.sweep(frames=2, as_json=False) == 0
+
+    assert rig.dequeued == ceiling == 2 + 1 + SETTLE_DELIVERIES + DELIVERY_ALLOWANCE
+    assert rig.frames() == []
+    captured = capsys.readouterr()
+    assert f"kept 0 of {ceiling} delivered frames" in captured.out
+    assert "frames: 2 asked for after the settle;" in captured.out
+    assert (
+        "0 delivered after it, 0 kept - the run ended before all of them followed it"
+        in captured.out
+    )
+    assert rig.record()["frames"]["requested_met"] is False
+
+
+def test_a_short_delivery_is_not_a_frame_a_discard_or_part_of_the_budget(rig: Rig, capsys) -> None:
+    """Three torn deliveries (358402 of 512000 bytes) among the first twenty-one.
+
+    The first cannot carry the write, because it is not a frame, so the write
+    waits for delivery 1. The others fall inside the settle and inside the
+    budget and are neither discarded nor counted: they are not there.
+    """
+    rig.stream(22, short_at=(0, 5, 16))
+
+    assert rig.sweep(frames=5) == 0
+
+    assert rig.dequeued == 21
+    stream_fd = rig.stream_fd
+    assert stream_fd is not None
+    first_write = rig.timeline.index(("set", stream_fd, "exposure_time", 10000))
+    assert rig.timeline.index(("dq", 2)) < first_write < rig.timeline.index(("dq", 3))
+    record = rig.record()
+    assert record["applied"]["at_delivery"] == 1
+    assert record["settle"]["discarded_deliveries"] == [1, 2, 3, 4, *range(6, 15)]
+    assert record["settle"]["first_keepable_delivery"] == 15
+    assert rig.frames() == _frames_of([15, 17, 18, 19, 20])
+    assert record["frames"]["delivered_after_settle"] == 5
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["delivered"] == 21
+    assert payload["short_frames"] == 3
+    assert payload["kept"] == 5
+
+
+# --- a stream that ends in an error -------------------------------------------
+
+
+@pytest.mark.parametrize("number", sorted(TRANSPORT_ERRNOS), ids=errno.errorcode.get)
+def test_a_transport_errno_from_the_stream_stops_all_control_and_says_to_power_cycle(
+    rig: Rig, capsys, number: int
+) -> None:
+    """ENODEV, EPROTO, ETIMEDOUT, EIO or EPIPE out of the stream: the USB stack may be gone.
+
+    Nothing more is sent - no in-stream restore, no reopen after the close - the
+    exit status is the restoration's, and the frames kept before the fault have
+    their project file all the same.
+    """
+    failure = OSError(number, "synthetic transport fault on DQBUF")
+    rig.stream(20, inject_at=16, inject=failure)
+
+    assert rig.sweep() == depth_exposure.RESTORATION_FAILED_EXIT
+
+    stream_fd = rig.stream_fd
+    assert stream_fd is not None
+    record = rig.record()
+    fault = record["first_transport_fault"]
+    assert (fault["where"], fault["errno_name"]) == ("depth stream", errno.errorcode[number])
+    assert record["restoration"]["in_stream"]["attempted"] is False
+    assert record["restoration"]["outcome"] == "failed"
+    assert ("set", stream_fd, "exposure_time", 20000) not in rig.timeline
+    assert ("open", 901) not in rig.timeline
+    assert rig.sequence()[-3:] == [("v4l2", "STREAMOFF", stream_fd), ("close", 900), ("quiet",)]
+    captured = capsys.readouterr()
+    assert "DEPTH EXPOSURE NOT RESTORED" in captured.err
+    assert POWER_CYCLE in captured.err
+    assert json.loads(captured.out)["project_file"] == str(project_path_for(rig.out))
+    capture = _project_capture(rig)
+    assert capture["frames_written"] == 3
+    assert capture["stopped_early"] is True
+    assert capture["error"].startswith(type(failure).__name__)
+    assert capture["depth_exposure"]["restoration"]["outcome"] == "failed"
+
+
+def test_an_errno_that_is_not_a_transport_fault_still_restores_in_the_stream(
+    rig: Rig, capsys
+) -> None:
+    rig.stream(20, inject_at=16, inject=OSError(errno.EINVAL, "synthetic refusal on DQBUF"))
+
+    assert rig.sweep() == EXIT_CODES[DoctorStatus.INTERNAL_ERROR]
+
+    stream_fd = rig.stream_fd
+    assert stream_fd is not None
+    tail = [
+        *_in_stream_restore(stream_fd),
+        ("v4l2", "STREAMOFF", stream_fd),
+        *_post_quiet(restore=False),
+    ]
+    assert rig.sequence()[-len(tail) :] == tail
+    record = rig.record()
+    assert record["first_transport_fault"] is None
+    assert record["restoration"]["outcome"] == "in_stream_verified"
+    assert "capture failed" in capsys.readouterr().err
+    assert _project_capture(rig)["frames_written"] == 3
+
+
+def test_a_stalled_stream_still_restores_the_exposure_and_keeps_what_it_got(
+    rig: Rig, capsys
+) -> None:
+    """The device stops after delivery 15; a stall is no USB fault, so 20 ms goes back."""
+    rig.stream(16, stall_s=0.05)
+
+    assert rig.sweep(as_json=False) == EXIT_CODES[DoctorStatus.NO_FRAMES]
+
+    stream_fd = rig.stream_fd
+    assert stream_fd is not None
+    tail = [
+        *_in_stream_restore(stream_fd),
+        ("v4l2", "STREAMOFF", stream_fd),
+        *_post_quiet(restore=False),
+    ]
+    assert rig.sequence()[-len(tail) :] == tail
+    assert rig.frames() == _frames_of([13, 14, 15])
+    record = rig.record()
+    assert record["first_transport_fault"] is None
+    assert record["restoration"]["outcome"] == "in_stream_verified"
+    assert record["restoration"]["in_stream"]["ended_by"].startswith("StreamStalled")
+    err = capsys.readouterr().err
+    assert "capture refused: no frame within 0.05 s at index 16" in err
+    assert f"project file: {project_path_for(rig.out)}" in err
+    capture = _project_capture(rig)
+    assert capture["frames_written"] == 3
+    assert capture["error"].startswith("StreamStalled")
+
+
+def test_a_stream_that_never_delivers_writes_nothing_and_leaves_no_project_file(
+    rig: Rig, capsys
+) -> None:
+    rig.stream(0, stall_s=0.05)
+
+    assert rig.sweep() == EXIT_CODES[DoctorStatus.NO_FRAMES]
+
+    stream_fd = rig.stream_fd
+    assert stream_fd is not None
+    assert rig.sequence() == [
+        *_before_stream(),
+        ("open", 900),
+        ("read", 900),
+        ("v4l2", "STREAMON", stream_fd),
+        ("v4l2", "STREAMOFF", stream_fd),
+        ("close", 900),
+    ]
+    assert rig.writes() == []
+    assert rig.record()["restoration"]["outcome"] == "no_write_issued"
+    assert not project_path_for(rig.out).exists()
+    assert "capture refused: no frame within 0.05 s at index 0" in capsys.readouterr().err
+
+
+# --- signals, delivered for real ----------------------------------------------
+
+
+def _owns_signal(signum: int) -> None:
+    """Fail, rather than let the signal take the test process down, unless a guard owns it."""
+    handler = signal.getsignal(signum)
+    assert callable(handler)
+    assert handler is not signal.default_int_handler
+
+
+def _need_the_main_thread() -> None:
+    if threading.current_thread() is not threading.main_thread():
+        pytest.skip("signal handlers can only be installed from the main thread")
+
+
+@pytest.mark.parametrize("signum", [signal.SIGINT, signal.SIGTERM], ids=["SIGINT", "SIGTERM"])
+def test_a_real_signal_during_the_recording_restores_the_exposure_and_exits_13(
+    rig: Rig, capsys, signum: signal.Signals
+) -> None:
+    """The first signal unwinds the stream through the real handler, and the restore still runs."""
+    _need_the_main_thread()
+
+    def deliver() -> None:
+        _owns_signal(signum)
+        signal.raise_signal(signum)
+
+    rig.stream(20, inject_at=16, inject=deliver)
+
+    assert rig.sweep() == depth_exposure.INTERRUPTED_EXIT
+
+    stream_fd = rig.stream_fd
+    assert stream_fd is not None
+    tail = [
+        *_in_stream_restore(stream_fd),
+        ("v4l2", "STREAMOFF", stream_fd),
+        *_post_quiet(restore=False),
+    ]
+    assert rig.sequence()[-len(tail) :] == tail
+    assert rig.frames() == _frames_of([13, 14, 15])
+    assert rig.mini.settings == dict(BASELINE)
+    assert (
+        f"sweep interrupted: {signum.name} received while a sweep at a shorter depth "
+        "exposure was running" in capsys.readouterr().err
+    )
+    assert rig.record()["restoration"]["in_stream"]["ended_by"].startswith("SignalReceived")
+    assert _project_capture(rig)["frames_written"] == 3
+
+
+def test_a_signal_during_the_in_stream_restore_is_recorded_and_does_not_abandon_it(
+    rig: Rig,
+) -> None:
+    """A signal must not cut the restore short: it is absorbed, listed, and the restore ends."""
+    _need_the_main_thread()
+    rig.stream(20)
+    sent: list[int | None] = []
+
+    def before(fd: int, text: str) -> None:
+        if text.startswith("echo s 0x911 20000") and fd == rig.stream_fd:
+            sent.append(fd)
+            _owns_signal(signal.SIGINT)
+            signal.raise_signal(signal.SIGINT)
+
+    rig.mini.before = before
+
+    assert rig.sweep() == 0
+
+    assert sent == [rig.stream_fd]
+    record = rig.record()
+    assert record["deferred_signals"] == [signal.SIGINT]
+    assert record["restoration"]["outcome"] == "in_stream_verified"
+    assert record["restoration"]["in_stream"]["verified"] is True
+    assert rig.mini.settings == dict(BASELINE)
+
+
+# --- the session's own counting -----------------------------------------------
+
+
+def _record(index: int, *, complete: bool = True) -> v4l2_stream.FrameRecord:
+    return v4l2_stream.FrameRecord(
+        index=index,
+        sequence=index,
+        buffer_index=index % 4,
+        bytes_used=EXPECTED_FRAME_BYTES if complete else 358402,
+        monotonic=float(index),
+        gap_ms=None,
+        complete=complete,
+    )
+
+
+def test_a_session_given_its_frames_asks_the_stream_to_stop_when_they_have_followed_the_settle(
+    rig: Rig,
+) -> None:
+    session = DepthExposureSession(10000, REAL_SERIAL, frames=5)
+
+    for index in range(25):
+        session.stream_control(17, _record(index))
+        if session.should_stop():
+            break
+        rig.clock.advance(0.25)
+
+    # Delivery 13 is the first one kept, and the first of the five.
+    assert session.first_keepable == 13
+    assert index == 17
+    assert session.after_settle == 5 and session.budget_met
+    assert session.abort_reason is None
+
+
+def test_a_session_given_no_frames_counts_nothing_and_never_ends_the_stream(rig: Rig) -> None:
+    """The window decides for itself when to stop; its session must not decide for it."""
+    session = DepthExposureSession(10000, REAL_SERIAL)
+
+    for index in range(40):
+        session.stream_control(17, _record(index))
+        rig.clock.advance(0.25)
+        assert session.should_stop() is False
+
+    assert session.first_keepable == 13
+    assert not session.budget_met
+    assert "frames" not in session.record()
+    lines = session.summary_lines()
+    assert "  settle: 13 deliveries discarded (0-12); frames kept from delivery 13" in lines
+    assert not any(line.lstrip().startswith("frames:") for line in lines)
+
+
+@pytest.mark.parametrize("frames", [0, -1])
+def test_a_session_asked_for_no_frames_is_refused_before_it_reaches_the_device(
+    monkeypatch, frames: int
+) -> None:
+    def untouchable() -> DeviceSeams:
+        raise AssertionError("a refused session must not reach for the device")
+
+    monkeypatch.setattr(depth_exposure, "live_seams", untouchable)
+    with pytest.raises(DepthExposureNotAllowed, match="at least one"):
+        DepthExposureSession(10000, REAL_SERIAL, frames=frames)
+
+
+@pytest.mark.parametrize("frames", [1, 60, 1250])
+def test_the_stream_is_allowed_the_whole_settle_and_the_spare_beyond_the_frames(
+    frames: int,
+) -> None:
+    assert delivery_ceiling(frames) == frames + 1 + SETTLE_DELIVERIES + DELIVERY_ALLOWANCE
+    assert delivery_ceiling(frames) >= frames + depth_exposure.MIN_DELIVERIES - 1
+
+
+def test_the_most_frames_the_stream_can_carry_after_a_settle_is_accepted(capsys) -> None:
+    from scanner3d import cli
+
+    most = v4l2_stream.MAX_FRAMES - delivery_ceiling(0)
+
+    def ask(frames: int) -> tuple[int | None, int | None]:
+        args = SimpleNamespace(exposure_ms=10, rgb=False, frames=frames)
+        return cli._sweep_exposure_request(cast(Any, args))
+
+    assert ask(most) == (10000, None)
+    assert ask(most + 1) == (None, EXIT_CODES[DoctorStatus.UNSUPPORTED_MODE])
+    assert f"at most {most} frames" in capsys.readouterr().err
