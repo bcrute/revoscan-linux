@@ -84,8 +84,14 @@ JUSTIFIED_TIMEOUT_MINUTES = {"tests": 60, "surface-oracle": 20}
 # The one interpreter every job is pinned to, and the one way the environment
 # may be built from it: `--frozen` fails rather than re-resolving when uv.lock
 # and pyproject.toml disagree, so a job that dropped it would be testing an
-# environment the lockfile never described.
-PYTHON_VERSION = "3.14"
+# environment the lockfile never described. The patch level is pinned too, and
+# `.python-version` carries the same pin for uv everywhere else: CPython 3.14.4
+# raises `TypeError: super(type, obj)` instead of `FrozenInstanceError` from a
+# frozen, slotted dataclass's generated `__setattr__`, which the geometry tests
+# caught on a 3.14.4 host on 2026-10-15. 3.14.7 is the interpreter the
+# repository is developed on.
+PYTHON_VERSION = "3.14.7"
+PYTHON_VERSION_FILE = WORKFLOW_PATH.parents[2] / ".python-version"
 FROZEN_SYNC = "uv sync --frozen --extra dev"
 
 # The three CPU correctness oracles that run as their own named jobs: the job
@@ -490,6 +496,15 @@ def test_every_job_builds_its_environment_from_the_lockfile_on_one_interpreter()
         assert syncs[0].split() == FROZEN_SYNC.split(), (
             f"job {job_name} syncs with {syncs[0]!r}, not {FROZEN_SYNC!r}"
         )
+
+
+def test_the_pinned_interpreter_is_the_one_uv_syncs_everywhere() -> None:
+    """The workflow's setup-python pin and `.python-version` are the same number, so the
+    GitHub runners, the CI fleet hosts and the development PC build the environment on one
+    interpreter. One of them drifting to another patch level is how the 3.14.4 dataclass
+    regression reached the suite unnoticed.
+    """
+    assert PYTHON_VERSION_FILE.read_text(encoding="utf-8").strip() == PYTHON_VERSION
 
 
 def test_every_job_pins_the_same_reviewed_action_revisions() -> None:

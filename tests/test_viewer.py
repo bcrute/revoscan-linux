@@ -9,10 +9,12 @@ The module under test is split cleanly by what it needs:
   arithmetic over bytes, and every test of them runs with no Tk window and no
   HTTP server ever created - most run before either could even be checked
   for.
-* :class:`~scanner3d.viewer.DepthViewer` needs a real Tk display. Every test
-  that constructs one goes through the ``viewer`` fixture below, which skips
-  outright (rather than failing) when ``tkinter.Tk()`` cannot open a window -
-  the CI guarantee this module was built against.
+* :class:`~scanner3d.viewer.DepthViewer` needs ``tkinter`` and a real Tk
+  display. Every test that constructs one goes through the ``viewer`` fixture
+  below, which skips outright (rather than failing) when ``tkinter`` cannot be
+  imported or ``tkinter.Tk()`` cannot open a window - the CI guarantee this
+  module was built against. Nothing else here touches Tk, so on a Python built
+  without it (the CI hosts') everything but those tests still runs.
 * :class:`~scanner3d.viewer.ViewerServer` needs only loopback TCP, which is
   always available; its tests bind an OS-assigned ephemeral port (port 0) and
   drive it with ``http.client`` against the real bound socket, then stop it.
@@ -39,15 +41,17 @@ from __future__ import annotations
 import http.client
 import json
 import struct
+import subprocess
 import sys
 import threading
 import time
-import tkinter
 import zlib
 from collections.abc import Mapping
 from dataclasses import FrozenInstanceError
 from pathlib import Path
+from types import SimpleNamespace
 from typing import cast
+from unittest.mock import MagicMock
 
 import pytest
 
@@ -75,6 +79,7 @@ from scanner3d.viewer import (
     InvalidPort,
     InvalidScale,
     Palette,
+    TkinterUnavailable,
     ViewerError,
     ViewerServer,
     ViewerServerNotRunning,
@@ -617,6 +622,11 @@ def test_real_frame_clipping_is_computed_not_guessed():
 
 @pytest.fixture
 def viewer():
+    # Skipped here, not at module level: nothing else in this file needs Tk, and
+    # the rest of it must keep running on a Python built without it. ImportError
+    # and not just ModuleNotFoundError, so a Tk that is installed but broken (a
+    # missing libtk) skips the same way.
+    tkinter = pytest.importorskip("tkinter", exc_type=ImportError)
     # Narrowly scoped on purpose: only "no display" (tkinter.TclError) should
     # turn into a skip. Anything else DepthViewer(...) might raise - e.g. a
     # real InvalidScale bug in this repository's own default - must fail the
@@ -636,7 +646,7 @@ def test_scale_one_the_documented_default_is_accepted(viewer: DepthViewer):
 
 
 def test_invalid_scale_is_refused_before_any_window_is_opened():
-    """No display is required for this: the refusal fires before tkinter.Tk()."""
+    """Neither a display nor tkinter is required: the refusal fires before Tk is imported."""
     for bad_scale in (0, -1, 2.5, "3"):
         with pytest.raises(InvalidScale):
             DepthViewer(scale=bad_scale)  # type: ignore[arg-type]
@@ -645,6 +655,82 @@ def test_invalid_scale_is_refused_before_any_window_is_opened():
 def test_invalid_scale_rejects_bool_even_though_bool_is_an_int():
     with pytest.raises(InvalidScale):
         DepthViewer(scale=True)
+
+
+def test_depth_viewer_without_tkinter_is_refused_and_names_tkinter(monkeypatch):
+    """A Python built without Tk: the window says so, by name, and nothing else does.
+
+    ``sys.modules["tkinter"] = None`` makes ``import tkinter`` raise, which is what
+    the CI hosts' Python does, so this holds on a machine that has Tk. A bad
+    ``scale`` is still refused as itself: it is checked before Tk is looked for.
+    """
+    monkeypatch.setitem(sys.modules, "tkinter", None)
+    with pytest.raises(InvalidScale):
+        DepthViewer(scale=0)
+    with pytest.raises(TkinterUnavailable, match="tkinter") as refused:
+        DepthViewer(scale=1)
+    assert isinstance(refused.value, ViewerError)
+    assert isinstance(refused.value.__cause__, ImportError)
+
+
+def test_depth_viewer_drives_the_tkinter_it_finds_when_it_is_constructed(monkeypatch):
+    """The window is wired through ``tkinter`` as found at construction, not at import.
+
+    A stand-in module, so this needs no Tk and no display. Every test that opens a
+    real window skips on the CI hosts, and without this the construct, redraw and
+    close paths - the three places the module now imports ``tkinter`` - would run
+    nowhere there.
+    """
+    tcl_error = type("TclError", (Exception,), {})
+    stand_in = SimpleNamespace(
+        TclError=tcl_error,
+        Tk=MagicMock(name="Tk"),
+        Label=MagicMock(name="Label"),
+        PhotoImage=MagicMock(name="PhotoImage"),
+    )
+    monkeypatch.setitem(sys.modules, "tkinter", stand_in)
+
+    window = DepthViewer(title="stand-in", scale=2)
+    root = stand_in.Tk.return_value
+    stand_in.Tk.assert_called_once_with()
+    root.title.assert_called_once_with("stand-in")
+    assert stand_in.Label.call_count == 4  # image, health, statistics, clipping
+
+    window.show(ALL_ZERO_FRAME)
+    stand_in.PhotoImage.assert_called_once_with(data=ppm_bytes(ALL_ZERO_FRAME))
+    zoomed = stand_in.PhotoImage.return_value.zoom
+    zoomed.assert_called_once_with(2, 2)
+    assert window._photo is zoomed.return_value  # kept alive, as Tk requires
+    root.update.assert_called_once_with()
+
+    # A window the owner already closed by hand raises from destroy(): not an error.
+    root.destroy.side_effect = tcl_error("application has been destroyed")
+    window.close()
+    window.close()
+    root.destroy.assert_called_once_with()
+    with pytest.raises(ViewerWindowClosed):
+        window.show(ALL_ZERO_FRAME)
+
+
+@pytest.mark.parametrize("module", ["scanner3d.viewer", "scanner3d.gui"])
+def test_the_module_imports_on_a_python_without_tkinter(module):
+    """Importing the viewer, or the app that imports it, must not need Tk.
+
+    The desktop app is PySide6, but it takes ``FrameStats`` from the viewer, so a
+    top-level ``import tkinter`` here once made every GUI test module
+    uncollectable on the CI hosts, whose Python has no Tk - and nothing failed on
+    a machine that has it. A fresh interpreter with ``sys.modules['tkinter'] =
+    None`` is that Python wherever this runs, and it covers the whole import
+    chain rather than only what this process has not imported yet.
+    """
+    if module == "scanner3d.gui":
+        pytest.importorskip("PySide6")
+    script = f"import sys; sys.modules['tkinter'] = None\nimport {module}\nprint('OK')\n"
+    completed = subprocess.run(
+        [sys.executable, "-c", script], capture_output=True, text=True, timeout=120, check=False
+    )
+    assert completed.returncode == 0, completed.stdout + completed.stderr
+    assert "OK" in completed.stdout
 
 
 def test_show_accepts_a_real_frame_without_raising(viewer: DepthViewer):

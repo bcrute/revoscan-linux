@@ -45,6 +45,13 @@ neither reads a device or a capture loop of its own. Everything below
 arithmetic over bytes, shared by both front ends unchanged, and is exercised
 in tests with no Tk window and no HTTP server ever created.
 
+Tk is imported when a :class:`DepthViewer` is constructed and not before, so
+this module imports, and everything in it but that one window works, on a
+Python built without ``tkinter``. The desktop app is PySide6 and takes
+:class:`FrameStats` and the renderers from here; none of them should need a
+toolkit they do not draw with. A Python with no Tk gets
+:class:`TkinterUnavailable` from :class:`DepthViewer` and nothing else.
+
 What :class:`ViewerServer` is **not**: it has no 3D view, no point cloud, no
 frame history and no recording. It shows the single most recent frame handed
 to it, false-coloured, with the same readout and clipping warning as the Tk
@@ -63,7 +70,6 @@ import json
 import struct
 import threading
 import time
-import tkinter
 import zlib
 from collections.abc import Sequence
 from dataclasses import dataclass
@@ -133,6 +139,18 @@ class ViewerWindowClosed(ViewerError):
     Refused rather than left to raise a bare :class:`tkinter.TclError` against
     a Tk root that no longer exists, and rather than silently reopening a
     window the caller already asked to close.
+    """
+
+
+class TkinterUnavailable(ViewerError):
+    """:class:`DepthViewer` was constructed on a Python that cannot import ``tkinter``.
+
+    Only that one window needs Tk. This module imports without it, and
+    everything else in it - the statistics, the false colour, the PPM and PNG
+    encoders, :class:`ViewerServer` - is plain Python. Refused before a window
+    is touched, with the interpreter's own reason carried along as the cause, so
+    a Python with no Tk at all reads differently from one whose Tk libraries
+    are broken.
     """
 
 
@@ -808,6 +826,11 @@ class DepthViewer:
     available ``tkinter.Tk()`` itself raises :class:`tkinter.TclError`, which
     this class does not catch, so a caller (or a test) without a display finds
     out immediately rather than getting a window that silently never appears.
+
+    ``tkinter`` is imported on construction, not when this module is: on a Python
+    built without Tk the rest of the module still works and this raises
+    :class:`TkinterUnavailable`. ``scale`` is checked first, so an
+    :class:`InvalidScale` refusal needs no Tk either.
     """
 
     def __init__(self, *, title: str = "scanner3d - live depth", scale: int = 1) -> None:
@@ -817,6 +840,19 @@ class DepthViewer:
                 f"{FRAME_WIDTH}x{FRAME_HEIGHT} raw pixels and this only ever enlarges the "
                 "displayed image by an integer factor - never shrinks or distorts it"
             )
+        # Here and not at module level: this window is the one thing in the module
+        # that needs Tk, and a Python built without it (the CI hosts') must still
+        # import FrameStats, render_frame and the rest. _render and close import it
+        # again below, which is a sys.modules lookup once this has succeeded.
+        try:
+            import tkinter
+        except ImportError as exc:
+            raise TkinterUnavailable(
+                "DepthViewer opens a Tk window and needs the standard-library 'tkinter' "
+                f"module, which this Python cannot import ({exc}). Nothing was opened. Use a "
+                "Python built with Tk (on Debian and Ubuntu, the python3-tk package), or "
+                "ViewerServer, which needs no Tk"
+            ) from exc
         self._scale = scale
         self._closed = False
         self._received_count = 0
@@ -898,6 +934,8 @@ class DepthViewer:
         to draw: the baseline is over what this window has actually seen, and
         :meth:`health_summary` says so.
         """
+        import tkinter  # __init__ imported it already: a sys.modules lookup, not a load
+
         rendered = render_frame(raw)
         stats = rendered.stats
         health = self._health.update(stats.yield_fraction)
@@ -948,6 +986,8 @@ class DepthViewer:
             return
         self._closed = True
         self._health.reset()
+        import tkinter  # __init__ imported it already: a sys.modules lookup, not a load
+
         # Already gone (e.g. the owner closed the window by hand) is not an
         # error: closing an already-closed window is a no-op either way.
         with contextlib.suppress(tkinter.TclError):
