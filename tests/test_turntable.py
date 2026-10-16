@@ -7,7 +7,11 @@ rate to the fractional period, and it must do so whether the frames are
 evenly spaced or timed unevenly, as the desktop application's held spacing
 leaves them. The refinement stage must then measure each frame's angle where
 rate x tau has it wrong, take a biased centre back to the axis, say when and
-why it did not run, and give the same answer every time.
+why it did not run, and give the same answer every time. Its joint solve must
+say how it ended (converged, out of steps, or diverged with the best iterate
+kept), name what the frames cannot tell it - a subject the turn leaves
+unchanged, a frame in no pair, a direction no pair determines - and hold that
+at its prior instead of fitting noise.
 """
 
 from __future__ import annotations
@@ -15,8 +19,10 @@ from __future__ import annotations
 import dataclasses
 import math
 import random
+import re
 import sys
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
+from typing import Any
 
 import pytest
 
@@ -87,11 +93,16 @@ def _object(rng: random.Random) -> list[Point]:
 
 
 def _sweep(
-    taus: Sequence[float], *, noise: float = 0.05, seed: int = 1, rate: float = RATE
+    taus: Sequence[float],
+    *,
+    noise: float = 0.05,
+    seed: int = 1,
+    rate: float = RATE,
+    subject: Callable[[random.Random], list[Point]] = _object,
 ) -> list[list[Point]]:
-    """Frames of the object turned by rate * tau about AXIS through CENTRE, plus noise."""
+    """Frames of ``subject`` (the box with a dome) turned by rate * tau about AXIS, plus noise."""
     rng = random.Random(seed)
-    body = _object(rng)
+    body = subject(rng)
     frames = []
     for tau in taus:
         rotation = rotation_about(AXIS, rate * tau)
@@ -311,10 +322,11 @@ def test_a_pair_that_loses_its_correspondences_is_skipped_not_fatal(monkeypatch)
     # A real ball-pair capture raised this from one 60-degree pair and the whole
     # registration died with a traceback instead of doing without that pair.
     import scanner3d.turntable as turntable_module
-    from scanner3d.icp_plane import IcpPlaneCorrespondencesInsufficient
+    from scanner3d.icp_plane import IcpPlaneCorrespondencesInsufficient, icp_point_to_plane
 
     frames = _sweep([float(k) for k in range(100)])
-    original = turntable_module.icp_point_to_plane
+    # What turntable imported by name: the patch below replaces that name.
+    original = icp_point_to_plane
     seeded = {"calls": 0, "refused": 0}
 
     def losing_every_seventh(source, target, **kwargs):
@@ -524,3 +536,653 @@ def test_frames_joined_to_frame_zero_by_no_pair_are_counted_not_claimed() -> Non
         "delivery times"
     )
     assert record.as_dict()["unanchored_frames"] == 30
+
+
+# -- the joint solve: how it ends, what it cannot measure, whom it pairs -------
+
+
+def _across_axis() -> tuple[Point, Point]:
+    """Two unit vectors square to AXIS and to each other."""
+    first = normalize(cross(AXIS, (1.0, 0.0, 0.0)))
+    return first, cross(AXIS, first)
+
+
+def _on_axis(height: float, radius: float, angle: float) -> Point:
+    """The point ``height`` up the axis from CENTRE and ``radius`` away from it, at ``angle``."""
+    first, second = _across_axis()
+    around = add(scaled(first, radius * math.cos(angle)), scaled(second, radius * math.sin(angle)))
+    return add(add(CENTRE, scaled(AXIS, height)), around)
+
+
+def _ball(offset: float = 0.0) -> Callable[[random.Random], list[Point]]:
+    """A 25 mm ball 30 mm up the axis, ``offset`` mm to one side of it: 1000 points on its skin."""
+
+    def body(rng: random.Random) -> list[Point]:
+        middle = _on_axis(30.0, offset, 0.0)
+        points = []
+        for _ in range(1000):
+            x, y, z = rng.gauss(0.0, 1.0), rng.gauss(0.0, 1.0), rng.gauss(0.0, 1.0)
+            points.append(add(middle, scaled(normalize((x, y, z)), 25.0)))
+        return points
+
+    return body
+
+
+def _cylinder(rng: random.Random) -> list[Point]:
+    """A 20 mm radius, 60 mm tall cylinder standing on the axis: three parts wall, one lid."""
+    points = []
+    for _ in range(1000):
+        angle = rng.uniform(0.0, 2 * math.pi)
+        if rng.random() < 0.75:
+            points.append(_on_axis(rng.uniform(0.0, 60.0), 20.0, angle))
+        else:
+            points.append(_on_axis(60.0, 20.0 * math.sqrt(rng.random()), angle))
+    return points
+
+
+def _plate(rng: random.Random) -> list[Point]:
+    """What an empty turntable shows: a flat disc 70 mm in radius, square to the axis."""
+    points = []
+    for _ in range(1000):
+        radius = 70.0 * math.sqrt(rng.random())
+        points.append(_on_axis(0.0, radius, rng.uniform(0.0, 2 * math.pi)))
+    return points
+
+
+def _off_centre(first: float, second: float):
+    """CENTRE moved by (first, second) mm across the axis, in the directions the solve moves it."""
+    import numpy as np
+
+    import scanner3d.turntable as turntable_module
+
+    e1, e2 = (np.asarray(v) for v in turntable_module._basis(AXIS))
+    return np.asarray(CENTRE) + first * e1 + second * e2
+
+
+def _array_off_axis(centre) -> float:
+    return _off_axis((float(centre[0]), float(centre[1]), float(centre[2])))
+
+
+def _worst_angle_error(angles, truth, *, without=()) -> float:
+    """The largest difference from the truth, in degrees, over every frame but ``without``."""
+    import numpy as np
+
+    error = np.degrees(np.abs(np.asarray(angles) - truth))
+    return float(np.max(np.delete(error, list(without))))
+
+
+def _joint_scene(
+    frames: Sequence[Sequence[Point]],
+    rate: float,
+    *,
+    per_turn: float | None = None,
+    angle_noise: float = 0.02,
+    centre_offset: tuple[float, float] = (0.25, 0.15),
+) -> tuple[list[Any], Any, Any, Any, float]:
+    """What the refinement hands its joint solve for these frames, turned ``rate`` per index.
+
+    Their surfaces; a centre ``centre_offset`` mm off the axis; the true angles with
+    ``angle_noise`` degrees of noise on every frame but 0; the true angles; and the frames per
+    turn that _refine takes from a sweep of this length unless ``per_turn`` says otherwise.
+    """
+    import numpy as np
+
+    import scanner3d.turntable as turntable_module
+
+    count = len(frames)
+    rng = random.Random(3)
+    truth = np.radians([rate * k for k in range(count)])
+    start = truth + np.radians([0.0] + [rng.gauss(0.0, angle_noise) for _ in range(count - 1)])
+    if per_turn is None:
+        per_turn = count * 360.0 / (rate * (count - 1))
+    surfaces = [turntable_module._surface(frame) for frame in frames]
+    return surfaces, _off_centre(*centre_offset), start, truth, per_turn
+
+
+@pytest.fixture(scope="module")
+def standard_scene():
+    """The 100-frame sweep the joint solve is tried on: built once, and never altered."""
+    return _joint_scene(_sweep([float(k) for k in range(100)]), RATE)
+
+
+def _step_lines(lines: Sequence[str]) -> list[str]:
+    """The progress lines of the solve's steps, not its closing summary."""
+    return [line.strip() for line in lines if re.match(r"\s*joint \d+/\d+:", line)]
+
+
+def _residual(line: str) -> float:
+    found = re.search(r"weighted residual ([0-9.]+) mm", line)
+    assert found is not None, line
+    return float(found.group(1))
+
+
+def _break_after(monkeypatch, honest: int, breaker):
+    """Make the joint solve's Newton steps ``breaker(step)`` after the first ``honest`` ones.
+
+    Returns the honest step function, so that a test can put it back.
+    """
+    import scanner3d.turntable as turntable_module
+
+    genuine = turntable_module._newton_step
+    calls = {"made": 0}
+
+    def broken(matrix, gradient):
+        calls["made"] += 1
+        step = genuine(matrix, gradient)
+        return step if calls["made"] <= honest else breaker(step)
+
+    monkeypatch.setattr(turntable_module, "_newton_step", broken)
+    return genuine
+
+
+def _after_two_steps(monkeypatch, genuine, scene):
+    """The joint solve with honest steps and only the first two gates of its schedule."""
+    import scanner3d.turntable as turntable_module
+
+    surfaces, centre, start, _truth, per_turn = scene
+    monkeypatch.setattr(turntable_module, "_newton_step", genuine)
+    monkeypatch.setattr(turntable_module, "JOINT_GATES_MM", turntable_module.JOINT_GATES_MM[:2])
+    reference = turntable_module._joint(surfaces, AXIS, centre, start, per_turn, lambda _line: None)
+    assert reference.steps == 2
+    return reference
+
+
+def test_the_joint_solve_ends_when_its_steps_stop_mattering(standard_scene) -> None:
+    import numpy as np
+
+    import scanner3d.turntable as turntable_module
+
+    surfaces, centre, start, truth, per_turn = standard_scene
+    cap = len(turntable_module.JOINT_GATES_MM)
+    lines: list[str] = []
+    stopped = turntable_module._joint(
+        surfaces, AXIS, centre, start, per_turn, lines.append, early_stop=True
+    )
+    # It ends at the first step at the last gate that moves the angles under
+    # JOINT_STOP_DEGREES and the centre under JOINT_STOP_MM, well inside its cap.
+    assert stopped.outcome == "converged"
+    assert stopped.steps < cap
+    assert stopped.converged_at_step == stopped.steps
+    assert stopped.kept_step == stopped.steps
+    assert stopped.final_angle_update_degrees is not None
+    assert stopped.final_angle_update_degrees <= turntable_module.JOINT_STOP_DEGREES
+    assert stopped.final_centre_update_mm is not None
+    assert stopped.final_centre_update_mm <= turntable_module.JOINT_STOP_MM
+    assert len(_step_lines(lines)) == stopped.steps
+    assert any(
+        line.strip().startswith(f"joint: converged after {stopped.steps} of {cap} steps")
+        for line in lines
+    )
+    # What it came through: a start 0.02 degrees and 0.29 mm out, a residual that halved.
+    assert stopped.observable is True
+    assert stopped.observability is None
+    assert stopped.held_frames == ()
+    assert stopped.unpaired_frames == ()
+    assert stopped.final_rms < stopped.initial_rms / 2
+    assert _array_off_axis(centre) > 0.28
+    assert _array_off_axis(stopped.centre) < 0.01
+    assert _worst_angle_error(stopped.angles, truth) < _worst_angle_error(start, truth)
+    # Run to its cap, as it is by default, the same step crosses the limits and the steps
+    # that follow move the answer by less than the limits.
+    quiet: list[str] = []
+    full = turntable_module._joint(surfaces, AXIS, centre, start, per_turn, quiet.append)
+    assert full.steps == cap
+    assert full.kept_step == cap
+    assert full.outcome == "converged"
+    assert full.converged_at_step == stopped.steps
+    assert np.degrees(np.max(np.abs(full.angles - stopped.angles))) <= (
+        turntable_module.JOINT_STOP_DEGREES
+    )
+    assert np.linalg.norm(full.centre - stopped.centre) <= turntable_module.JOINT_STOP_MM
+    assert len(_step_lines(quiet)) == cap
+
+
+def test_the_early_stop_is_one_switch_and_off_by_default(standard_scene, monkeypatch) -> None:
+    import scanner3d.turntable as turntable_module
+
+    surfaces, centre, start, _truth, per_turn = standard_scene
+    # Every step of the schedule is taken today, so that the iteration count and the
+    # progress lines of a registration stay what they were; this pins that choice.
+    assert turntable_module.JOINT_EARLY_STOP is False
+    monkeypatch.setattr(turntable_module, "JOINT_EARLY_STOP", True)
+    solve = turntable_module._joint(surfaces, AXIS, centre, start, per_turn, lambda _line: None)
+    assert solve.outcome == "converged"
+    assert solve.steps < len(turntable_module.JOINT_GATES_MM)
+
+
+def test_a_start_too_far_out_to_settle_in_the_steps_is_called_a_cap(standard_scene) -> None:
+    import scanner3d.turntable as turntable_module
+
+    surfaces, _centre, start, _truth, per_turn = standard_scene
+    cap = len(turntable_module.JOINT_GATES_MM)
+    lines: list[str] = []
+    far = _off_centre(10.0, 0.0)
+    solve = turntable_module._joint(surfaces, AXIS, far, start, per_turn, lines.append)
+    # Ten millimetres out, the eighth step still moves the angles by more than the limit
+    # (about 0.002 degrees against 0.0001): all the steps were taken and it says it had
+    # not settled, though the centre is where it should be to within a few microns.
+    assert solve.outcome == "cap"
+    assert solve.steps == cap
+    assert solve.kept_step == cap
+    assert solve.converged_at_step is None
+    assert solve.final_angle_update_degrees is not None
+    assert solve.final_centre_update_mm is not None
+    assert (
+        solve.final_angle_update_degrees > turntable_module.JOINT_STOP_DEGREES
+        or solve.final_centre_update_mm > turntable_module.JOINT_STOP_MM
+    )
+    assert any(line.strip().startswith(f"joint: cap after {cap} of {cap} steps") for line in lines)
+    assert solve.final_rms < solve.initial_rms
+    assert _array_off_axis(solve.centre) < 0.05
+
+
+def test_rising_residuals_end_the_solve_at_the_best_iterate_not_the_last(
+    standard_scene, monkeypatch
+) -> None:
+    import numpy as np
+
+    import scanner3d.turntable as turntable_module
+
+    surfaces, centre, start, truth, per_turn = standard_scene
+    cap = len(turntable_module.JOINT_GATES_MM)
+    # Two honest steps, then steps that go twenty times the wrong way.
+    genuine = _break_after(monkeypatch, 2, lambda step: -20.0 * step)
+    lines: list[str] = []
+    solve = turntable_module._joint(surfaces, AXIS, centre, start, per_turn, lines.append)
+    assert solve.outcome == "diverged"
+    assert 2 < solve.steps < cap
+    assert solve.kept_step == 2
+    # The residual of the kept iterate is the lowest the solve saw: the third step line's
+    # (the residual of the iterate after two steps), and the wrecked steps made it worse.
+    residuals = [_residual(line) for line in _step_lines(lines)]
+    assert len(residuals) == solve.steps
+    assert min(residuals) == residuals[2]
+    assert residuals[-1] > residuals[2]
+    assert solve.final_rms == pytest.approx(residuals[2], abs=1e-4)
+    assert solve.initial_rms == pytest.approx(residuals[0], abs=1e-4)
+    assert solve.final_rms < solve.initial_rms / 2
+    assert any(
+        line.strip().startswith("joint: diverged after") and "kept step 2" in line for line in lines
+    )
+    # What it returns is the iterate after its second step, exactly what a solve of two
+    # steps gives, and it is closer to the truth than the start was.
+    reference = _after_two_steps(monkeypatch, genuine, standard_scene)
+    assert np.array_equal(solve.angles, reference.angles)
+    assert np.array_equal(solve.centre, reference.centre)
+    assert _worst_angle_error(solve.angles, truth) < _worst_angle_error(start, truth)
+
+
+def test_an_update_that_is_not_finite_ends_the_solve_at_the_iterate_before_it(
+    standard_scene, monkeypatch
+) -> None:
+    import numpy as np
+
+    import scanner3d.turntable as turntable_module
+
+    surfaces, centre, start, _truth, per_turn = standard_scene
+    genuine = _break_after(monkeypatch, 2, lambda step: step * math.nan)
+    lines: list[str] = []
+    solve = turntable_module._joint(surfaces, AXIS, centre, start, per_turn, lines.append)
+    assert solve.outcome == "diverged"
+    assert solve.steps == 2
+    assert solve.kept_step == 2
+    assert np.all(np.isfinite(solve.angles))
+    assert np.all(np.isfinite(solve.centre))
+    assert any("diverged after 2 of" in line for line in lines)
+    reference = _after_two_steps(monkeypatch, genuine, standard_scene)
+    assert np.array_equal(solve.angles, reference.angles)
+    assert np.array_equal(solve.centre, reference.centre)
+
+
+def test_a_solve_that_never_improves_on_its_start_leaves_the_model_unrefined(monkeypatch) -> None:
+    import scanner3d.turntable as turntable_module
+
+    monkeypatch.setattr(
+        turntable_module, "_newton_step", lambda matrix, gradient: gradient * math.nan
+    )
+    frames = _sweep([float(k) for k in range(60)])
+    model = TurntableModel(AXIS, CENTRE, RATE, frame_angles(None, 60))
+    lines: list[str] = []
+    again, record = turntable_module._refine(frames, model, lines.append)
+    assert again is model
+    assert record.refined is False
+    assert record.reason is not None
+    assert "the joint solve diverged" in record.reason
+    assert record.joint_outcome is None
+    assert "angles and centre NOT refined" in record.clause("frame order")
+    assert any(line.strip().startswith("angles and centre not refined:") for line in lines)
+
+
+@pytest.mark.parametrize("subject", [_ball(), _cylinder], ids=["ball", "cylinder"])
+def test_a_subject_the_turn_cannot_change_holds_every_angle_at_its_prior(subject) -> None:
+    import numpy as np
+
+    import scanner3d.turntable as turntable_module
+
+    frames = _sweep([float(k) for k in range(60)], subject=subject)
+    surfaces, centre, start, _truth, per_turn = _joint_scene(frames, RATE)
+    lines: list[str] = []
+    solve = turntable_module._joint(surfaces, AXIS, centre, start, per_turn, lines.append)
+    # A ball or a cylinder standing on the axis looks the same at every angle: no frame's
+    # angle can be measured, and the solve says so instead of moving them on noise.
+    assert solve.observable is False
+    assert solve.observability is not None
+    assert "surface of revolution" in solve.observability
+    assert solve.mostly_held is True
+    assert solve.held_frames == tuple(range(1, 60))
+    assert np.array_equal(solve.angles, start)
+    assert any("held at their prior values" in line for line in lines)
+    # The centre, which such a subject still fixes, is solved.
+    assert _array_off_axis(centre) > 0.28
+    assert _array_off_axis(solve.centre) < 0.05
+
+
+def test_a_ball_on_the_axis_keeps_the_models_angles_and_refines_the_centre_alone() -> None:
+    import scanner3d.turntable as turntable_module
+
+    frames = _sweep([float(k) for k in range(60)], subject=_ball())
+    biased = add(CENTRE, scaled(_across_axis()[0], 0.3))
+    assert _off_axis(biased) == pytest.approx(0.3, abs=1e-9)
+    model = TurntableModel(AXIS, biased, RATE, frame_angles(None, 60))
+    lines: list[str] = []
+    refined, record = turntable_module._refine(frames, model, lines.append)
+    assert record.refined is True
+    assert record.angles_refined is False
+    assert record.observable is False
+    assert record.observability_reason is not None
+    assert "surface of revolution" in record.observability_reason
+    assert record.held_frames == 59
+    assert record.angle_change_max_degrees == 0.0
+    assert refined.angles is not None
+    assert refined.angles == pytest.approx([model.angle(k) for k in range(60)], abs=1e-9)
+    assert any("the centre is refined alone" in line for line in lines)
+    assert _off_axis(refined.centre) < 0.05
+    clause = record.clause("frame order")
+    assert "the angles were NOT refined" in clause
+    assert "are the model's rate and frame order" in clause
+
+
+def test_an_empty_turntable_leaves_the_model_alone_and_says_nothing_can_be_measured() -> None:
+    import numpy as np
+
+    import scanner3d.turntable as turntable_module
+
+    frames = _sweep([float(k) for k in range(60)], subject=_plate)
+    surfaces, centre, start, _truth, per_turn = _joint_scene(frames, RATE)
+    solve = turntable_module._joint(surfaces, AXIS, centre, start, per_turn, lambda _line: None)
+    # A flat disc square to the axis turns onto itself: neither an angle nor the centre.
+    assert solve.outcome == "unobservable"
+    assert solve.observable is False
+    assert solve.steps == 0
+    assert np.array_equal(solve.angles, start)
+    assert np.array_equal(solve.centre, centre)
+    assert solve.observability is not None
+    assert "the centre cannot be measured" in solve.observability
+    # Through the stage the model comes back as it went in, and the record says why.
+    biased = add(CENTRE, scaled(_across_axis()[0], 0.3))
+    model = TurntableModel(AXIS, biased, RATE, frame_angles(None, 60))
+    lines: list[str] = []
+    again, record = turntable_module._refine(frames, model, lines.append)
+    assert again is model
+    assert record.refined is False
+    assert record.observable is False
+    assert record.reason is not None
+    assert "could not be carried through" in record.reason
+    assert record.observability_reason is not None
+    assert "the centre cannot be measured" in record.observability_reason
+    assert "angles and centre NOT refined" in record.clause("frame order")
+    assert any(line.strip().startswith("angles and centre not refined:") for line in lines)
+
+
+def test_a_ball_off_the_axis_is_not_mistaken_for_one_on_it() -> None:
+    import scanner3d.turntable as turntable_module
+
+    frames = _sweep([float(k) for k in range(60)], subject=_ball(45.0))
+    surfaces, centre, start, truth, per_turn = _joint_scene(frames, RATE)
+    solve = turntable_module._joint(surfaces, AXIS, centre, start, per_turn, lambda _line: None)
+    # It orbits, so every angle shows in where the ball is.
+    assert solve.observable is True
+    assert solve.mostly_held is False
+    assert solve.held_frames == ()
+    assert solve.outcome == "converged"
+    assert _array_off_axis(solve.centre) < 0.05
+    assert _worst_angle_error(solve.angles, truth) < _worst_angle_error(start, truth)
+
+
+@pytest.mark.parametrize("per_turn", [254.0, 253.5, 90.9])
+@pytest.mark.parametrize("count", [11, 12, 13, 100, 254, 255, 405])
+def test_every_frame_is_in_a_joint_pair_and_no_pair_is_listed_twice(count, per_turn) -> None:
+    import scanner3d.turntable as turntable_module
+
+    pairs = turntable_module._joint_pairs(count, per_turn)
+    # A pair listed twice would count twice in the normal equations.
+    assert len(pairs) == len(set(pairs))
+    assert all(0 <= k < j < count for k, j in pairs)
+    # An even count ends on an odd frame and an odd count on an even one, and the last
+    # frame is reached whichever it is.
+    assert {frame for pair in pairs for frame in pair} == set(range(count))
+
+
+def test_at_254_frames_per_turn_every_odd_frame_rests_on_one_pair() -> None:
+    import scanner3d.turntable as turntable_module
+
+    lags = turntable_module._index_lags(turntable_module.JOINT_LAGS_DEGREES, 254.0)
+    assert lags == [1, 2, 6, 14, 32, 42, 64]
+    pairs = turntable_module._joint_pairs(405, 254.0)
+    members = [0] * 405
+    for k, j in pairs:
+        members[k] += 1
+        members[j] += 1
+    # Pairs start at even frames and every lag but 1 is even, so an odd frame is the
+    # later member of its lag-1 pair and of no other: one pair, which is the stage's way
+    # of tying odd frames to even ones, and what the solve counts as single_pair_frames.
+    assert all(members[frame] == 1 for frame in range(1, 405, 2))
+    assert all(members[frame] >= 2 for frame in range(0, 405, 2))
+    assert (1, 2) not in pairs
+    assert (0, 1) in pairs
+    assert (402, 403) in pairs
+
+
+def test_eleven_frames_are_all_paired_and_the_last_one_is_reached_by_even_lags() -> None:
+    import scanner3d.turntable as turntable_module
+
+    frames = _sweep([float(k) for k in range(11)])
+    surfaces, centre, start, truth, per_turn = _joint_scene(frames, RATE)
+    assert per_turn == pytest.approx(99.0)
+    pairs = turntable_module._joint_pairs(11, per_turn)
+    assert len(pairs) == 13
+    # Frame 10 is the last, and even: no lag-1 pair (it would start at frame 9, which is
+    # odd), but the lag-2 and lag-6 pairs reach it.
+    assert [k for k, j in pairs if j == 10] == [8, 4]
+    lines: list[str] = []
+    solve = turntable_module._joint(surfaces, AXIS, centre, start, per_turn, lines.append)
+    assert solve.pairs == 13
+    assert solve.unpaired_frames == ()
+    assert solve.held_frames == ()
+    assert solve.single_pair_frames == 5  # the odd frames, 1 to 9
+    assert solve.observable is True
+    assert solve.outcome == "converged"
+    assert _array_off_axis(solve.centre) < 0.05
+    assert _worst_angle_error(solve.angles, truth) < 0.02  # from 0.04 out
+
+
+def test_a_frame_whose_only_pair_fails_is_recorded_and_held_not_lost_silently() -> None:
+    import scanner3d.turntable as turntable_module
+
+    rate = 360.0 / 254.0
+    frames = _sweep([float(k) for k in range(40)], rate=rate)
+    surfaces, centre, start, truth, _ = _joint_scene(frames, rate, per_turn=254.0, angle_noise=0.1)
+    intact = turntable_module._joint(surfaces, AXIS, centre, start, 254.0, lambda _line: None)
+    assert intact.unpaired_frames == ()
+    assert intact.single_pair_frames == 20  # the odd frames
+    assert intact.observable is True
+    assert _worst_angle_error(intact.angles, truth) < 0.03  # from 0.22 out
+    # Frame 11 is odd, so its one pair is (10, 11). With frame 11 far away that pair finds
+    # no points inside any gate; the frame is in no pair at all. It used to keep its angle
+    # without a word, its row of the normal equations nothing but the ridge; now it is
+    # held at its prior on purpose, and named.
+    lost = [list(frame) for frame in frames]
+    lost[11] = [(x + 500.0, y, z) for x, y, z in lost[11]]
+    surfaces, centre, start, truth, _ = _joint_scene(lost, rate, per_turn=254.0, angle_noise=0.1)
+    lines: list[str] = []
+    solve = turntable_module._joint(surfaces, AXIS, centre, start, 254.0, lines.append)
+    assert solve.unpaired_frames == (11,)
+    assert solve.held_frames == (11,)
+    assert solve.single_pair_frames == 19
+    assert solve.observable is False
+    assert solve.observability is not None
+    assert "frame 11 in no pair that kept points inside the gate" in solve.observability
+    assert solve.angles[11] == start[11]
+    assert _worst_angle_error(solve.angles, truth, without=[11]) < 0.03
+    assert any("held at their prior values" in line and "frame 11" in line for line in lines)
+
+
+def test_frames_no_pair_joins_to_the_rest_turn_together_and_the_record_says_so(
+    standard_scene, monkeypatch
+) -> None:
+    import numpy as np
+
+    import scanner3d.turntable as turntable_module
+
+    surfaces, centre, start, truth, per_turn = standard_scene
+    original = turntable_module._joint_pairs
+
+    def halves(count, turns):
+        # No pair between frames 0-49 and frames 50-99.
+        return [(k, j) for k, j in original(count, turns) if (k < 50) == (j < 50)]
+
+    monkeypatch.setattr(turntable_module, "_joint_pairs", halves)
+    solve = turntable_module._joint(surfaces, AXIS, centre, start, per_turn, lambda _line: None)
+    # The second half is measured against itself but not against the first: how far it
+    # stands from frame 0 is a direction of the normal matrix with no eigenvalue to speak
+    # of. It used to be left to the ridge; it is now named, and takes no step.
+    assert solve.observable is False
+    assert solve.observability is not None
+    assert "direction(s) of the normal matrix are under" in solve.observability
+    assert "50 frames from 50 to 99" in solve.observability
+    assert solve.held_frames == ()
+    assert abs(float(np.mean(solve.angles[50:] - start[50:]))) < 1e-9
+    assert _worst_angle_error(solve.angles[:50], truth[:50]) < 0.03
+    assert _array_off_axis(solve.centre) < 0.01
+
+
+def test_the_record_names_how_the_joint_solve_ended_and_keeps_its_old_fields() -> None:
+    import scanner3d.turntable as turntable_module
+
+    def record(**fields):
+        return turntable_module.TurntableRefinement(
+            refined=True,
+            reason=None,
+            model_centre=CENTRE,
+            weighted_rms_mm=0.066,
+            iterations=8,
+            joint_pairs=279,
+            **fields,
+        )
+
+    old = {
+        "refined",
+        "reason",
+        "model_centre_mm",
+        "centre_change_mm",
+        "centre_change_toward_camera_mm",
+        "centre_change_across_mm",
+        "angle_change_rms_degrees",
+        "angle_change_max_degrees",
+        "weighted_rms_mm",
+        "iterations",
+        "angle_pairs",
+        "joint_pairs",
+        "unanchored_frames",
+    }
+    converged = record(
+        joint_outcome="converged",
+        joint_kept_step=8,
+        joint_converged_at_step=5,
+        joint_final_angle_update_degrees=2e-6,
+        joint_final_centre_update_mm=1e-6,
+        joint_initial_rms_mm=0.147,
+        joint_final_rms_mm=0.066,
+        observable=True,
+    )
+    fields = converged.as_dict()
+    assert old <= fields.keys()
+    assert fields["iterations"] == 8
+    assert fields["joint_outcome"] == "converged"
+    assert fields["joint_step_cap"] == len(turntable_module.JOINT_GATES_MM)
+    assert fields["joint_converged_at_step"] == 5
+    assert fields["joint_stop_degrees"] == turntable_module.JOINT_STOP_DEGREES
+    assert fields["joint_stop_mm"] == turntable_module.JOINT_STOP_MM
+    assert fields["joint_initial_rms_mm"] == 0.147
+    assert fields["observable"] is True
+    assert fields["unpaired_frame_indices"] == []
+    assert "the solve converged" in converged.clause("frame order")
+    # A record made before these fields existed reads as it always did.
+    before = turntable_module.TurntableRefinement(
+        refined=True, reason=None, model_centre=CENTRE, weighted_rms_mm=0.066, iterations=8
+    )
+    assert "after 8 iterations" in before.clause("frame order")
+    assert "converge" not in before.clause("frame order")
+    capped = record(
+        joint_outcome="cap",
+        joint_kept_step=8,
+        joint_final_angle_update_degrees=0.002,
+        joint_final_centre_update_mm=0.0001,
+    )
+    assert "the solve did NOT converge: it took all 8 steps" in capped.clause("frame order")
+    diverged = record(
+        joint_outcome="diverged", joint_kept_step=2, joint_final_rms_mm=0.0663, observable=True
+    )
+    assert "the solve DIVERGED after 8 steps" in diverged.clause("frame order")
+    assert "iterate of step 2" in diverged.clause("frame order")
+    held = record(
+        joint_outcome="converged",
+        joint_kept_step=8,
+        observable=False,
+        observability_reason="frame 11 in no pair that kept points inside the gate",
+        held_frames=1,
+        unpaired_frames=1,
+        unpaired_frame_indices=(11,),
+    )
+    assert "held at their prior values: frame 11 in no pair" in held.clause("frame order")
+    assert held.as_dict()["unpaired_frame_indices"] == [11]
+
+
+def test_the_registration_records_how_its_joint_solve_ended(monkeypatch) -> None:
+    import scanner3d.turntable as turntable_module
+
+    monkeypatch.setattr(turntable_module, "JOINT_EARLY_STOP", False)
+    frames = _sweep([float(k) for k in range(100)])
+    lines: list[str] = []
+    result = register_turntable(frames, period=90, on_progress=lines.append)
+    record = result.refinement
+    assert record is not None
+    assert record.refined is True
+    assert record.iterations == len(turntable_module.JOINT_GATES_MM)  # 8, as it has always been
+    assert record.joint_outcome == "converged"
+    assert record.joint_kept_step == record.iterations
+    assert record.joint_converged_at_step is not None
+    assert 5 <= record.joint_converged_at_step < record.iterations
+    assert record.joint_final_angle_update_degrees is not None
+    assert record.joint_final_angle_update_degrees <= turntable_module.JOINT_STOP_DEGREES
+    assert record.joint_final_centre_update_mm is not None
+    assert record.joint_final_centre_update_mm <= turntable_module.JOINT_STOP_MM
+    assert record.joint_initial_rms_mm is not None
+    assert record.joint_final_rms_mm is not None
+    # The angle graph has the angles to within noise before the joint solve starts, so
+    # little is left for it to remove; it must not leave more.
+    assert record.joint_final_rms_mm <= record.joint_initial_rms_mm
+    assert record.observable is True
+    assert record.observability_reason is None
+    assert record.angles_refined is True
+    assert (record.held_frames, record.unpaired_frames, record.unpaired_frame_indices) == (0, 0, ())
+    assert "the solve converged" in result.statement()
+    fields = result.as_dict()["refinement"]
+    assert isinstance(fields, dict)
+    assert fields["joint_outcome"] == "converged"
+    assert fields["iterations"] == 8
+    assert any(
+        line.strip().startswith("joint: converged after 8 of 8 steps (converged at step")
+        for line in lines
+    )
+    assert any(line.strip().startswith("joint 8/8:") for line in lines)
