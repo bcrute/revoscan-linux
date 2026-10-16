@@ -131,6 +131,29 @@ def _sdist_members(sdist: Path) -> set[str]:
 # --- installed behaviour ------------------------------------------------------
 
 
+def _wheel_install_command(uv: str, wheel: Path, target: Path) -> list[str]:
+    """The argv that installs ``wheel`` into ``target`` for the interpreter running the tests.
+
+    ``--python`` is explicit because uv otherwise picks the interpreter itself, and from a
+    scratch directory with no ``.venv`` that is the first CPython it discovers. A host whose
+    default one is older than the wheel's ``Requires-Python`` then fails the install before
+    the package is looked at. ``sys.executable`` satisfies the project's ``requires-python``
+    (the suite cannot run under any other) and is what every test below runs the installed
+    package with, so what was installed for and what imports it cannot disagree.
+    """
+    return [
+        uv,
+        "pip",
+        "install",
+        "--python",
+        sys.executable,
+        "--target",
+        str(target),
+        "--no-deps",
+        str(wheel),
+    ]
+
+
 def test_installed_wheel_can_verify_the_oracle(
     built_artifacts: tuple[Path, Path], tmp_path: Path
 ) -> None:
@@ -143,7 +166,7 @@ def test_installed_wheel_can_verify_the_oracle(
     assert uv is not None  # the fixture already skipped otherwise
     target = tmp_path / "site"
     install = subprocess.run(
-        [uv, "pip", "install", "--target", str(target), "--no-deps", str(wheel)],
+        _wheel_install_command(uv, wheel, target),
         capture_output=True,
         text=True,
         check=False,
@@ -181,7 +204,7 @@ def test_installed_wheel_exposes_rgb_get_len_help_and_dry_json(
     assert uv is not None
     target = tmp_path / "site"
     install = subprocess.run(
-        [uv, "pip", "install", "--target", str(target), "--no-deps", str(wheel)],
+        _wheel_install_command(uv, wheel, target),
         cwd=tmp_path,
         capture_output=True,
         text=True,
@@ -247,7 +270,7 @@ def test_installed_wheel_exposes_rgb_get_info_help_and_dry_json(
     assert uv is not None
     target = tmp_path / "site"
     install = subprocess.run(
-        [uv, "pip", "install", "--target", str(target), "--no-deps", str(wheel)],
+        _wheel_install_command(uv, wheel, target),
         cwd=tmp_path,
         capture_output=True,
         text=True,

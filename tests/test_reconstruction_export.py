@@ -26,6 +26,7 @@ from __future__ import annotations
 
 import json
 import math
+import os
 import stat
 import statistics
 import struct
@@ -991,28 +992,40 @@ def test_a_staging_directory_that_cannot_be_made_leaves_no_reserved_name(
     assert leftovers(frames_dir) == []
 
 
+@pytest.mark.parametrize("umask", [0o002, 0o022, 0o077], ids=lambda mask: f"umask-{mask:03o}")
 def test_the_published_directory_is_as_reachable_as_any_directory_this_repository_makes(
-    tmp_path: Path, capture: Capture
+    tmp_path: Path, capture: Capture, umask: int
 ) -> None:
     """A rename carries the SOURCE's mode, and ``mkdtemp``'s 0o700 is wrong for a result.
 
     The mode a published export ends up with is the one a plain ``mkdir`` in
-    that folder gives - this account's umask, the same as
+    that folder gives - this process's umask, the same as
     :func:`scanner3d.config.allocate_capture_dir`'s own directories - and not
     the private 0o700 the staging directory was created with. Compared against a
     sibling made the same way rather than against a literal, because a test that
     hard-coded 0o755 would be asserting the umask of whoever ran it.
+
+    The umask is set here, to three values, instead of inherited. Under 077,
+    which a CI worker may impose, every directory is 0o700, so the staging
+    directory is indistinguishable from a result and the comparison would pass
+    with the fix removed. Under 002 and 022 they differ, and a single mode
+    written in place of the umask's can match the sibling under only one of the
+    three.
     """
     frames_dir = tmp_path / "capture"
     frames_dir.mkdir()
     ordinary = tmp_path / "ordinary"
-    ordinary.mkdir()
 
-    export = run(frames_dir, capture)
+    previous = os.umask(umask)
+    try:
+        ordinary.mkdir()
+        export = run(frames_dir, capture)
+    finally:
+        os.umask(previous)
 
     published = stat.S_IMODE(export.directory.stat().st_mode)
-    assert published == stat.S_IMODE(ordinary.stat().st_mode)
-    assert published != 0o700
+    expected = stat.S_IMODE(ordinary.stat().st_mode)
+    assert published == expected, f"published {published:04o}, a plain mkdir gave {expected:04o}"
 
 
 # -- refusals, all of them before anything is created ----------------------
