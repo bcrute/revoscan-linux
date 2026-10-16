@@ -17,6 +17,7 @@ built.
 
 from __future__ import annotations
 
+import argparse
 import ctypes
 import dataclasses
 import errno
@@ -35,7 +36,8 @@ from typing import Any, cast
 
 import pytest
 
-from scanner3d import depth_exposure, v4l2_stream
+from scanner3d import cli, depth_exposure, v4l2_stream
+from scanner3d import config as config_module
 from scanner3d.cli import main
 from scanner3d.depth_exposure import (
     BASELINE,
@@ -641,14 +643,16 @@ def _post_quiet(*, restore: bool) -> list[tuple]:
     ]
 
 
-@pytest.mark.parametrize("exposure", [None, "20", "20.0"])
+@pytest.mark.parametrize("how", ["--exposure-ms 20", "--exposure-ms 20.0", "config states 20"])
 def test_the_ordinary_sweep_sends_no_control_and_streams_exactly_as_before(
-    monkeypatch, stream_kernel, tmp_path: Path, capsys, exposure: str | None
+    monkeypatch, stream_kernel, tmp_path: Path, capsys, how: str
 ) -> None:
-    """No flag, or the power-on 20 ms: no session, no XU request, the same stream call.
+    """The power-on 20 ms, named or stated: no session, no XU request, the same stream call.
 
     The call is compared key for key with what the sweep passed before the
     control existed, and the record it writes with the fields it wrote then.
+    Leaving the exposure out is no longer this sweep: since 2026-10-15 it runs
+    at the default 10 ms, and 20 has to be asked for.
     """
 
     def forbidden() -> DeviceSeams:
@@ -666,8 +670,10 @@ def test_the_ordinary_sweep_sends_no_control_and_streams_exactly_as_before(
     monkeypatch.setattr(v4l2_stream, "stream_frames", spy)
     out = tmp_path / "sweep"
     argv = ["sweep", str(out), "--frames", "6", "--decimate", "2", "--json"]
-    if exposure is not None:
-        argv += ["--exposure-ms", exposure]
+    if how == "config states 20":
+        assert config_module.set_depth_exposure_ms(20) is True
+    else:
+        argv += how.split()
 
     assert main(argv) == 0
 
@@ -709,11 +715,18 @@ def test_the_ordinary_sweep_sends_no_control_and_streams_exactly_as_before(
     assert _requested_buffers(kernel) == [4, 0]
 
 
-def test_a_10_ms_sweep_sends_exactly_the_planned_controls_in_order(rig: Rig, capsys) -> None:
-    """Baseline read; in-stream write and readback; settle; in-stream restore; quiet readback."""
+@pytest.mark.parametrize("exposure", ["10", None])
+def test_a_10_ms_sweep_sends_exactly_the_planned_controls_in_order(
+    rig: Rig, capsys, exposure: str | None
+) -> None:
+    """Baseline read; in-stream write and readback; settle; in-stream restore; quiet readback.
+
+    ``--exposure-ms 10``, or no exposure named at all: the default is 10 ms, and
+    it goes through the same session, controls, record and project file.
+    """
     kernel = rig.stream(20)
 
-    assert rig.sweep() == 0
+    assert rig.sweep(exposure=exposure) == 0
     # The reference driver's queue depth, which its settle rule was sized for.
     assert _requested_buffers(kernel) == [8, 0]
 
@@ -771,6 +784,88 @@ def test_a_10_ms_sweep_sends_exactly_the_planned_controls_in_order(rig: Rig, cap
         assert record["restoration"]["post_quiet"]["readback"] == dict(BASELINE)
         assert record["restoration"]["post_quiet"]["restore_written"] is False
     assert rig.record()["usb_stop_boundary"] is not None
+
+
+def _sweep_args(**overrides: object) -> argparse.Namespace:
+    """The fields the sweep's exposure decision reads, as the parser leaves them."""
+    fields: dict[str, object] = {"exposure_ms": None, "rgb": False, "frames": 7, "json": True}
+    return argparse.Namespace(**{**fields, **overrides})
+
+
+def test_the_exposure_a_sweep_asks_for_is_the_flag_then_the_file_then_the_default(capsys) -> None:
+    request = cli._sweep_exposure_request
+
+    # Nothing named, nothing stated: the documented default.
+    assert config_module.DEFAULT_DEPTH_EXPOSURE_MS == 10
+    assert request(_sweep_args()) == (10_000, None)
+    # The file states one.
+    config_module.set_depth_exposure_ms(14)
+    assert request(_sweep_args()) == (14_000, None)
+    # The flag beats the file.
+    assert request(_sweep_args(exposure_ms=9.0)) == (9_000, None)
+    # 20 is the power-on value, whoever says it: no session, no control.
+    assert request(_sweep_args(exposure_ms=20.0)) == (None, None)
+    config_module.set_depth_exposure_ms(20)
+    assert request(_sweep_args()) == (None, None)
+    assert capsys.readouterr().err == ""
+
+
+def test_a_config_file_the_control_would_refuse_stops_a_sweep_that_names_no_exposure(
+    capsys,
+) -> None:
+    path = config_module.config_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("[captures]\ndepth_exposure_ms = 25\n", encoding="utf-8")
+
+    exposure, refused = cli._sweep_exposure_request(_sweep_args())
+
+    assert exposure is None
+    assert refused == EXIT_CODES[DoctorStatus.UNSUPPORTED_MODE]
+    err = capsys.readouterr().err
+    assert "no sweep was started" in err and "depth_exposure_ms" in err
+    # Naming the exposure on the command line does not consult the file.
+    assert cli._sweep_exposure_request(_sweep_args(exposure_ms=10.0)) == (10_000, None)
+
+
+def test_a_defaulted_exposure_is_announced_on_stderr_in_text_mode_only(capsys) -> None:
+    request = cli._sweep_exposure_request
+
+    assert request(_sweep_args(json=False)) == (10_000, None)
+    assert "depth exposure 10 ms (the default); --exposure-ms 20 keeps" in capsys.readouterr().err
+
+    # A named exposure needs no announcement, and JSON mode keeps stderr for errors.
+    assert request(_sweep_args(json=False, exposure_ms=10.0)) == (10_000, None)
+    assert request(_sweep_args(json=True)) == (10_000, None)
+    assert capsys.readouterr().err == ""
+
+
+@pytest.mark.parametrize(
+    "overrides,why",
+    [
+        ({"rgb": True}, "--rgb cannot be combined"),
+        ({"frames": 0}, "asks for no frames to keep"),
+        ({"frames": 5990}, "leaves no room for the settle"),
+    ],
+)
+@pytest.mark.parametrize("stated", [None, 12])
+def test_an_exposure_nobody_named_never_breaks_a_sweep_that_used_to_work(
+    capsys, overrides: dict[str, object], why: str, stated: int | None
+) -> None:
+    """A default must not turn a command that worked into a refusal.
+
+    Named on the command line these combinations are refused, above. Left to the
+    default or to the file, the sweep keeps the power-on exposure it always ran
+    at, sends no control, and says on stderr what it did not apply and why.
+    """
+    if stated is not None:
+        config_module.set_depth_exposure_ms(stated)
+
+    assert cli._sweep_exposure_request(_sweep_args(**overrides)) == (None, None)
+
+    err = capsys.readouterr().err
+    expected = f"{stated or config_module.DEFAULT_DEPTH_EXPOSURE_MS} ms"
+    assert f"depth exposure {expected} (" in err and "was not applied" in err
+    assert why in err and "--exposure-ms 20" in err
 
 
 def test_the_text_report_names_the_readback_the_settle_and_the_restoration(

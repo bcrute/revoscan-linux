@@ -25,6 +25,7 @@ import scanner3d.depth_plausibility as plausibility_module
 from scanner3d.depth_metric import NO_RETURN_SAMPLE
 from scanner3d.depth_plausibility import (
     DETACHED_CLUSTER,
+    ENVELOPE_FAR,
     ENVELOPE_NEAR,
     LIMITATIONS,
     NO_RETURNS,
@@ -138,8 +139,10 @@ def test_a_detached_near_cluster_is_reported_with_where_and_how_far() -> None:
     single surface would produce.
     """
     # Above the envelope floor on purpose: a cluster mostly BELOW it is the
-    # "too close" case, which has its own test and its own sentence.
-    frame = _frame((95.0, 60), (98.0, 40), (170.0, 500), (180.0, 400))
+    # "too close" case, which has its own test and its own sentence. The floor
+    # is 100 since 2026-10-15 (it was 84), so this group sits at 105 to 108
+    # where it used to sit at 95 to 98.
+    frame = _frame((105.0, 60), (108.0, 40), (170.0, 500), (180.0, 400))
 
     profile = depth_profile(frame, depth_scale=SCALE)
     verdict = plausibility(profile)
@@ -148,7 +151,7 @@ def test_a_detached_near_cluster_is_reported_with_where_and_how_far() -> None:
     assert profile.widest_gap > 50.0
     assert verdict.verdict == DETACHED_CLUSTER
     assert verdict.warning
-    assert "95" in verdict.detail
+    assert "105" in verdict.detail
     # The intent, not the wording: it has to send the operator to the space
     # between the scanner and the object.
     assert "between the scanner and the target" in verdict.advice
@@ -162,7 +165,11 @@ def test_an_object_with_a_distant_background_behind_it_is_not_an_intruder() -> N
     whatever most of the returns came from, so the near group being the BULK of
     the frame is what tells the two cases apart.
     """
-    profile = depth_profile(_frame((90.0, 900), (280.0, 100)), depth_scale=SCALE)
+    # Both groups inside 100 to 200 (the specified range since 2026-10-15; the
+    # same scene used to be drawn at 90 and 280 against an 84 to 290 envelope),
+    # so that the verdict stays PLAUSIBLE for the reason this test is about and
+    # not because of anything outside the envelope.
+    profile = depth_profile(_frame((110.0, 900), (195.0, 100)), depth_scale=SCALE)
 
     assert len(profile.clusters) == 2
     assert profile.detached is None
@@ -196,7 +203,7 @@ def test_a_handful_of_stray_samples_is_not_a_cluster() -> None:
     assert plausibility(profile).verdict == PLAUSIBLE
 
 
-# --- outside what this unit was characterised at ----------------------------
+# --- outside what this unit is specified for --------------------------------
 
 
 def test_returns_outside_the_envelope_are_counted_both_ways_and_never_removed() -> None:
@@ -224,16 +231,55 @@ def test_a_frame_inside_the_envelope_reports_nothing_outside_it() -> None:
     assert plausibility(profile).verdict == PLAUSIBLE
 
 
+def test_the_envelope_is_the_published_working_range() -> None:
+    """100 to 200 mm is what the original Revopoint MINI is specified for.
+
+    It was 84 to 290 until 2026-10-15: the percentiles of nine early frames,
+    which described what those frames held and not a range the device has.
+    """
+    assert (ENVELOPE_NEAR, ENVELOPE_FAR) == (100.0, 200.0)
+    # The bounds travel with every profile, so a record says what it was judged against.
+    payload = depth_profile(_frame((150.0, 10)), depth_scale=SCALE).as_dict()
+    assert (payload["envelope_near"], payload["envelope_far"]) == (100.0, 200.0)
+
+
+def test_a_frame_at_the_distance_the_september_captures_sat_at_is_outside_the_envelope() -> None:
+    """The point of the 2026-10-15 change: a 230 mm subject can no longer pass as well placed.
+
+    The audit found every capture on disk at a median depth of 200 to 273 mm.
+    Against the former 84 to 290 envelope none of them earned a sentence; against
+    100 to 200 a frame at the middle of that spread does.
+    """
+    verdict = plausibility(depth_profile(_frame((230.0, 1000)), depth_scale=SCALE))
+
+    assert verdict.verdict == OUTSIDE_ENVELOPE
+    assert verdict.warning
+    assert "further" in verdict.detail
+
+
+def test_a_frame_at_the_recommended_working_distance_says_nothing() -> None:
+    """120 to 150 mm is the distance docs/capture-guide.md asks for."""
+    frame = _frame((130.0, 400), (135.0, 400), (140.0, 200), blanks=500)
+
+    verdict = plausibility(depth_profile(frame, depth_scale=SCALE))
+
+    assert verdict.verdict == PLAUSIBLE
+    assert not verdict.warning
+
+
 def test_enough_returns_outside_the_envelope_earns_its_own_sentence() -> None:
     """Reached when the returns are odd but not split into two groups.
 
     This is the shape the owner's 2026-08-31 capture had: out-of-range returns
     smeared close enough to the object that no clean void separates them.
     """
-    profile = depth_profile(_frame((80.0, 200), (86.0, 800)), depth_scale=SCALE)
+    # A fifth of the returns just under the 100 floor (80 and 86 against the
+    # former 84 floor), the rest inside it: the minority is what is out of range.
+    profile = depth_profile(_frame((96.0, 200), (104.0, 800)), depth_scale=SCALE)
     verdict = plausibility(profile)
 
     assert profile.detached is None
+    assert profile.below_envelope == 200
     assert verdict.verdict == OUTSIDE_ENVELOPE
     assert verdict.warning
     assert "nearer" in verdict.detail
@@ -260,7 +306,9 @@ def test_a_near_group_that_is_mostly_unmeasurable_says_move_back() -> None:
 
 def test_a_near_group_that_was_measurable_still_looks_for_an_intruder() -> None:
     """A foreign object sits in front of a subject that is itself in range."""
-    frame = _frame((95.0, 60), (250.0, 940))
+    # The near group is above the 100 floor (it was 95 against an 84 floor) and
+    # the subject is inside the far limit (it was 250 against 290).
+    frame = _frame((105.0, 60), (180.0, 940))
 
     verdict = plausibility(depth_profile(frame, depth_scale=SCALE))
 
@@ -273,12 +321,16 @@ def test_a_near_group_that_was_measurable_still_looks_for_an_intruder() -> None:
 
 
 def _placed_frame(near_cells: set[tuple[int, int]]) -> list[int]:
-    """A frame at 170, with a measurable near group in the named coarse thirds."""
+    """A frame at 170, with a measurable near group in the named coarse thirds.
+
+    Measurable means above the envelope floor, 100 since 2026-10-15 (the group
+    was at 95 against the former floor of 84).
+    """
     samples = []
     for row in range(HEIGHT):
         for column in range(WIDTH):
             third = (row * 3 // HEIGHT, column * 3 // WIDTH)
-            samples.append(_code(95.0) if third in near_cells else _code(170.0))
+            samples.append(_code(105.0) if third in near_cells else _code(170.0))
     return samples
 
 
@@ -346,7 +398,9 @@ def test_locating_refuses_a_frame_of_another_shape() -> None:
 
 def test_a_verdict_with_no_location_still_reads_as_a_sentence() -> None:
     """Localising is optional, and the message must not depend on it."""
-    profile = depth_profile(_frame((95.0, 60), (170.0, 940)), depth_scale=SCALE)
+    # 105 rather than the former 95: the group has to be above the 100 floor to
+    # be the "something is in front of it" sentence and not the "too close" one.
+    profile = depth_profile(_frame((105.0, 60), (170.0, 940)), depth_scale=SCALE)
 
     verdict = plausibility(profile)
 
@@ -502,8 +556,12 @@ def test_the_advice_names_what_to_look_at_and_never_what_it_is() -> None:
 
 
 def test_the_limitations_are_carried_and_name_the_weakest_number() -> None:
-    """The envelope's provenance is thin, and the module says so itself."""
+    """The envelope is a published range, not a sweep of this unit, and the module says so."""
     assert LIMITATIONS
     joined = " ".join(LIMITATIONS).lower()
     assert "advisory" in joined
-    assert "nine early" in joined or "nine" in joined
+    # Since 2026-10-15 the envelope is the vendor's 100 to 200 mm. Before that
+    # the sentence named "nine early" frames as its provenance.
+    assert "published" in joined
+    assert "100 to 200" in joined
+    assert "not a sweep of this unit" in joined

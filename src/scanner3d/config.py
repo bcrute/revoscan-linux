@@ -132,14 +132,36 @@ CAPTURES_KEY: Final = "directory"
 REGISTRATION_TABLE: Final = "registration"
 DEPTH_BAND_KEY: Final = "depth_band"
 
-#: Where the desktop application's capture depth exposure is stated:
-#: ``depth_exposure_ms = 10`` under ``[captures]``, in whole milliseconds. Read
-#: by the desktop application ONLY: ``scanner3d sweep`` takes ``--exposure-ms``
-#: explicitly, so a sweep that names none still sends no control at all. Not
-#: stated, or 20 - the scanner's power-on value - means the window sends no
-#: control either. Which values are accepted is
+#: Where the capture depth exposure is stated: ``depth_exposure_ms = 10`` under
+#: ``[captures]``, in whole milliseconds. Read by the desktop application and by
+#: ``scanner3d sweep``, where an explicit ``--exposure-ms`` wins over it. Not
+#: stated means :data:`DEFAULT_DEPTH_EXPOSURE_MS`; :func:`effective_depth_exposure_ms`
+#: is the one place that answers. Stated as 20 - the scanner's power-on value -
+#: sends no control at all, which is how a dark or metallic subject keeps the
+#: longer exposure. Which values are accepted is
 #: :mod:`scanner3d.depth_exposure`'s to say, not this module's.
 DEPTH_EXPOSURE_KEY: Final = "depth_exposure_ms"
+
+#: The depth exposure a capture uses when the configuration states none, in
+#: whole milliseconds.
+#:
+#: 10, not the 20 the scanner powers on with. At 20 ms white PLA saturates and
+#: every frame carries a fringe-periodic bias of about 0.5 mm; at 10 ms the same
+#: pixels fit a plane to 0.039 mm RMS instead of 0.41 and the scanner delivers 9
+#: frames a second instead of 4.5 (docs/metric-accuracy.md; the 2026-10-15 audit
+#: found every application capture had run at 20 ms). Dark and metallic subjects
+#: can still want 20, which ``depth_exposure_ms = 20`` or ``--exposure-ms 20``
+#: asks for and which sends no control.
+#:
+#: A default that writes to the scanner is only acceptable because the write is
+#: made on the open streaming descriptor and undone before the stream closes -
+#: the pattern ``scanner3d sweep --exposure-ms`` verified live at 10 ms on
+#: 2026-09-24 - and never by closing and reopening around it, which hangs the
+#: MINI's USB stack. The desktop application drives the same
+#: :class:`~scanner3d.depth_exposure.DepthExposureSession`; its path is
+#: fake-tested and has still to see a live capture. Accepted by
+#: :func:`scanner3d.depth_exposure.requested_exposure_us`, which a test pins.
+DEFAULT_DEPTH_EXPOSURE_MS: Final = 10
 
 #: Stands in when nothing is configured. Deliberately a serial no device has:
 #: a call that reaches hardware with this value fails naming it, which points
@@ -447,11 +469,13 @@ def depth_band_source() -> str | None:
 def configured_depth_exposure_ms() -> int | None:
     """``[captures] depth_exposure_ms``, if the file states one, in whole milliseconds.
 
-    None means "not stated": the desktop application then captures at the
-    scanner's power-on 20 ms and sends no control. A stated value the exposure
-    control would refuse is refused here as :class:`ConfigFileUnreadable`, for
-    the reason a malformed depth band is: ignoring it would hide the one
-    setting the key exists to make.
+    None means "not stated", and a caller that wants the exposure to capture at
+    asks :func:`effective_depth_exposure_ms`, which answers
+    :data:`DEFAULT_DEPTH_EXPOSURE_MS` then. This one stays None so that "the
+    file says nothing" can still be told from "the file says 10". A stated value
+    the exposure control would refuse is refused here as
+    :class:`ConfigFileUnreadable`, for the reason a malformed depth band is:
+    ignoring it would hide the one setting the key exists to make.
     """
     table = _load_config().get(CAPTURES_TABLE)
     if not isinstance(table, dict) or DEPTH_EXPOSURE_KEY not in table:
@@ -462,9 +486,27 @@ def configured_depth_exposure_ms() -> int | None:
         raise ConfigFileUnreadable(
             f"{config_path()} states {DEPTH_EXPOSURE_KEY} = {value!r} under [{CAPTURES_TABLE}], "
             f"which {problem}. Write it as whole milliseconds, for example "
-            f"{DEPTH_EXPOSURE_KEY} = 10, or remove it to capture at the power-on 20 ms."
+            f"{DEPTH_EXPOSURE_KEY} = 10, or remove it to capture at the default "
+            f"{DEFAULT_DEPTH_EXPOSURE_MS} ms."
         )
     return int(value)
+
+
+def effective_depth_exposure_ms() -> int:
+    """The depth exposure a capture uses, in whole milliseconds.
+
+    ``[captures] depth_exposure_ms`` when the file states one, otherwise
+    :data:`DEFAULT_DEPTH_EXPOSURE_MS`. A stated 20 is returned as 20: it is the
+    scanner's power-on value and sends no control, and the one way to keep it
+    now that the default is shorter. What an explicit command-line value does
+    to this is the command's to say; ``scanner3d sweep --exposure-ms`` replaces
+    it.
+
+    Raises :class:`ConfigFileUnreadable` for a stated value the exposure control
+    would refuse, exactly as :func:`configured_depth_exposure_ms` does.
+    """
+    stated = configured_depth_exposure_ms()
+    return DEFAULT_DEPTH_EXPOSURE_MS if stated is None else stated
 
 
 def _depth_exposure_problem(value: object) -> str | None:
@@ -493,7 +535,10 @@ def _depth_exposure_problem(value: object) -> str | None:
 
 
 def depth_exposure_source() -> str | None:
-    """Where the desktop depth exposure is stated, in words, or None when it is not."""
+    """Where the capture depth exposure is stated, in words, or None when it is not.
+
+    None means the default applies, :data:`DEFAULT_DEPTH_EXPOSURE_MS`.
+    """
     table = _load_config().get(CAPTURES_TABLE)
     if isinstance(table, dict) and DEPTH_EXPOSURE_KEY in table:
         return str(config_path())
@@ -777,13 +822,14 @@ def clear_depth_band() -> bool:
 
 
 def set_depth_exposure_ms(milliseconds: float) -> bool:
-    """Record the desktop application's depth exposure. True if the file changed.
+    """Record the capture depth exposure. True if the file changed.
 
     Refuses, before touching the file, a value the exposure control would
     refuse - the same rule :func:`configured_depth_exposure_ms` reads by - so
     the file never states an exposure every reader would then refuse. Written
-    as whole milliseconds; 20 is written as 20, the power-on value the window
-    sends no control for.
+    as whole milliseconds; 20 is written as 20, the power-on value that sends no
+    control, and it stays in the file because it is no longer what an unstated
+    exposure means: that is :data:`DEFAULT_DEPTH_EXPOSURE_MS`.
     """
     problem = _depth_exposure_problem(milliseconds)
     if problem is not None:
@@ -795,7 +841,10 @@ def set_depth_exposure_ms(milliseconds: float) -> bool:
 
 
 def clear_depth_exposure_ms() -> bool:
-    """Remove the recorded depth exposure. True if the file stated one and now does not."""
+    """Remove the recorded depth exposure. True if the file stated one and now does not.
+
+    Captures then use :data:`DEFAULT_DEPTH_EXPOSURE_MS`.
+    """
     return _write_setting(CAPTURES_TABLE, DEPTH_EXPOSURE_KEY, None)
 
 

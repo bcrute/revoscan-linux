@@ -3,16 +3,34 @@
 Consolidates capture-checklist.md, coverage-and-subject.md, practical-component-scanning.md, scanner-validation-plan.md and the still-valid advice of handheld-reliability-plan.md (all now under docs/archive/).
 Current as of 2026-10-15; every number carries its date and evidence root, and the registration and tracking mechanics live in docs/tracking.md.
 
+## The recipe
+
+Three settings decide whether a capture is worth processing. The rest of this
+guide is detail on them, or on what follows from them.
+
+1. **Subject 120 to 150 mm from the sensor.** The MINI is specified for
+   100-200 mm and every capture on disk to date sat at 200-273 mm, at or past
+   the end of that range. The application shows the median depth beside the
+   rotation readout, under the preview: move the scanner or the subject until
+   it reads 120 to 150.
+2. **10 ms exposure for white or matte subjects.** That is the default for the
+   window and for `scanner3d sweep`. Use 20 ms only for a dark or metallic
+   subject you have not chalked: `depth_exposure_ms = 20` in the config file,
+   or the window's exposure choice.
+3. **An empty or black background.** Nothing within 50 cm behind the subject,
+   or matte black cloth about 30 cm behind it. A far surface aliases back into
+   the near range as phantom returns.
+
 ## The short version
 
 | Decision | Do this | Why |
 | --- | --- | --- |
-| Working distance | 140-180 mm from the lens to the subject; never past 200 mm | the MINI's published range is 100-200 mm; closer measured 1.7x more self-consistent than 250 mm; every capture on disk to date sat at 200-273 mm (audit 2026-10-15) |
-| Exposure | 10 ms for white or light prints; 20 ms only for dark parts | 20 ms saturates white PLA and bends every frame by about 0.5 mm; 10 ms also doubles the frame rate |
+| Working distance | 120-150 mm from the sensor to the subject; never past 200 mm | the MINI's published range is 100-200 mm; closer measured 1.7x more self-consistent than 250 mm; every capture on disk to date sat at 200-273 mm (audit 2026-10-15) |
+| Exposure | 10 ms (the default) for white or matte subjects; 20 ms for dark or metallic ones | 20 ms saturates white PLA and bends every frame by about 0.5 mm; 10 ms also doubles the frame rate |
 | Background | matte, dark cloth hung at least 30 cm behind the subject, or nothing within 50 cm | a surface about 26 cm behind the turntable aliases to 60-130 mm and lands inside the near clip as phantoms |
 | Subject | matte, light, asymmetric; chalk spray on metal and dark plastic | anodised aluminium and black plastic returned about 2% depth (2026-10-01); 63-98% of samples on an unprepared part were empty |
 | Scale reference | a sphere (the cue ball) or an upright cylinder on the platform | the one shape whose fit tells you about shear and scale; a lying cylinder does not |
-| Turntable speed | one lap in 90-120 s; two laps | the app's speed readout wants 3-9 noise floors of travel per frame; two laps closed the held-out loop from 14.4 to 0.9 degrees |
+| Turntable speed | one lap in 45-60 s at 10 ms (90-120 s at 20 ms); two laps | the app's speed readout wants 3-9 noise floors of travel per frame, and 10 ms delivers twice the frames; two laps closed the held-out loop from 14.4 to 0.9 degrees |
 | Hand-held speed | 2-3 cm/s, every frame kept, pause over scanned surface for 2 s after a loss | 2-5 cm/s with one frame in three was the limiter on 2026-09-04 |
 | USB | the host's root port, never a hub | 28 dropped frames in one lap on a Realtek hub, 0 at the root port |
 | After a capture | the scanner is idle when the stream is closed; the preview is not restarted | there is no host-side emitter-off |
@@ -42,12 +60,18 @@ the owner's last two hand-held scans at 230 and 273 mm, the cue ball at
 inside the published range. Every tracking gate, the registration campaigns
 and the metric correction were tuned on that data. Two things in the code
 pointed the wrong way and should not be read as the envelope: the early
-"84-290 mm" constants came from nine frames of one capture, and the clip
-`DEPTH_CLIP_NEAR` / `DEPTH_CLIP_FAR` of 60-300 mm is a plausibility filter,
-not a recommendation. The registration depth band (the window's "depth band"
-control, default 130-275 mm, replacing the sensor's 60-300) is the band the
-registration uses; a subject 215 mm out made every frame agree inside it. Set
-it to bracket the subject with a margin, not to the clip.
+"84-290 mm" constants came from nine frames of one capture (the plausibility
+check now uses the published 100-200 mm, changed 2026-10-15, and says so about
+a frame outside it), and the clip `DEPTH_CLIP_NEAR` / `DEPTH_CLIP_FAR` of
+60-300 mm is a plausibility filter, not a recommendation. The registration
+depth band (the window's "depth band" control, replacing the sensor's 60-300;
+its default is that same 60-300) is the band the registration uses; with a
+subject 215 mm out, 130-275 made every frame agree where 60-300 did not. Set
+it to bracket the subject with a margin, not to the clip: for a subject at
+120-150 mm that is about 60-230. A new capture is meant to default to 60-230
+once every capture records its band and Reconstruct reads it back; until then
+set the far end by hand. The near end is not raised: raising it would hide the
+near-field phantoms.
 
 Field of view at median depth: about 33 degrees across and 25 degrees down,
 roughly 83 x 52 mm visible at 117 mm, proportionally more further out. The
@@ -55,18 +79,21 @@ principal point sits 6.6% across the frame from centre, so the view is lopsided
 (`docs/archive/principal-point.md`). A subject of 40-70 mm across fills the
 view at 150 mm; larger parts need the hand-held piece-by-piece workflow.
 
-The app has no distance readout. Until it does, the depth band control is
-the only on-screen number near the subject's distance; check the median depth
-in the log or with `scanner3d reconstruct` afterwards. For a wall or bench
-mount at 45 degrees, a 12 inch mount height puts the platform at about 431 mm,
-beyond what the sensor can represent; 8 inches gives 290 mm and is still too
-far; 6 inches gives about 212 mm.
+The application shows the median depth beside the rotation readout, under
+the preview, so the distance is on screen before Capture is pressed; keep it
+between 120 and 150 mm. (Before 2026-10-15 there was no distance readout, and
+the median had to be read from the log or from `scanner3d reconstruct`
+afterwards.) For a wall or bench mount at 45 degrees, a 12 inch mount height
+puts the platform at about 431 mm, beyond what the sensor can represent; 8
+inches gives 290 mm and is still too far; 6 inches gives about 212 mm.
 
 ## Exposure
 
-The sensor powers on at 20 ms and nothing in the app changed that until
-2026-09-24; the config file has never held `depth_exposure_ms` and no capture
-on disk records one, so every app capture to date ran at 20 ms.
+The sensor powers on at 20 ms. Until 2026-10-15 nothing in the window
+changed that (the config file had never held `depth_exposure_ms` and no
+capture on disk records one), so every window capture to date ran at 20 ms.
+Since then the default is 10 ms, for the window and for `scanner3d sweep`, and
+20 ms has to be asked for.
 
 | Exposure (2026-09-07, `/home/ben/scans/diagnostics/20260907-thorough/`) | Plane RMS, white PLA | Depth fps |
 | --- | --- | --- |
@@ -82,22 +109,31 @@ decode is biased by about +-0.5 mm with the fringe period, and the bias is in
 every frame, so it averages out neither over frames nor over a sweep (memory
 note, 2026-09-10; `exposure-saturation-ripple`). On the cue ball the plane RMS
 was 0.41 mm at 20 ms against 0.039 mm at 10 ms. 10 ms is the choice for white
-or light prints. Shorter exposure loses whole-image returns at the frame's
-edges on a moving fringe (edge retention 74.7% at 14 ms against 98.2% at 20 ms
-on the 2026-09-08 stopped comparison,
+or matte subjects, and the default. Shorter exposure loses whole-image returns
+at the frame's edges on a moving fringe (edge retention 74.7% at 14 ms against
+98.2% at 20 ms on the 2026-09-08 stopped comparison,
 `/home/ben/scans/diagnostics/20260908-stopped-timing-centered/`), and dark
 parts return little light at any exposure, so a dark unprepared part may still
 want 20 ms. Chalk it instead and use 10 ms.
 
 How to set it:
 
-- The window's capture exposure choice (7-20 ms in whole milliseconds). The
-  preview always runs at 20 ms; a capture at another value adds about 10 s
-  either side, discards the first 12 frames and 1 s while the sensor settles,
-  and turns the colour camera off for that capture.
-- `[captures] depth_exposure_ms` in the config file, read by the desktop app
-  only.
-- `scanner3d sweep --exposure-ms 10`, live-verified at 10 ms on 2026-09-24.
+- The window's capture exposure choice (7-20 ms in whole milliseconds). It
+  starts at the config file's value, or 10 ms. The preview always runs at 20
+  ms; a capture at another value adds about 10 s either side, discards the
+  first 12 frames and 1 s while the sensor settles, and turns the colour camera
+  off for that capture. The window's exposure path has been tested against a
+  fake scanner only, so the first live capture from it is a Phase 2 step with
+  the replug procedure at hand (docs/roadmap.md).
+- `[captures] depth_exposure_ms` in the config file, read by the window and by
+  `scanner3d sweep`. `scanner3d config --set-depth-exposure MS` writes it and
+  `--unset-depth-exposure` returns to the default 10 ms. Stating `20` keeps the
+  scanner's power-on exposure and sends no control at all.
+- `scanner3d sweep` uses the file's value, or 10 ms; `--exposure-ms MS`
+  overrides both, and `--exposure-ms 20` sends no control. 10 ms in-stream was
+  live-verified through `sweep` on 2026-09-24. `--rgb` cannot be combined with
+  a shortened exposure: named together they are refused, and a sweep that was
+  left to the default keeps 20 ms and says so on stderr.
 
 If the exposure fails to restore afterwards the app says so and asks for the
 scanner to be unplugged and replugged (the "Scanner unplugged and replugged"
@@ -179,10 +215,10 @@ be scanned in pieces.
   too slow or too fast with "Speed the rotation up." or "Slow the rotation
   down." It measures travel per frame against the 3-9 noise-floor band the
   registration works in. At the 4.5 fps of 20 ms a lap in 90-120 s gives about
-  2 degrees per frame; at 10 ms twice the frames, so the lap can be half as
-  long. Discrete steps over about 20 degrees fail; 24 frames at 15 degrees
-  work but drift 65 degrees over a lap at 7.8 degrees per frame against 23 at
-  3.9 (2026-09-02).
+  2 degrees per frame; at 10 ms (the default) the scanner delivers twice the
+  frames, so the lap can be half as long, 45-60 s. Discrete steps over about
+  20 degrees fail; 24 frames at 15 degrees work but drift 65 degrees over a lap
+  at 7.8 degrees per frame against 23 at 3.9 (2026-09-02).
 - Two laps. The second lap closed the held-out loop from 14.4 to 0.9 degrees
   and gives the joint refinement its revisit pairs.
 - The frame-spacing controller ("hold spacing", off by default) is for the
@@ -201,7 +237,7 @@ be scanned in pieces.
 - Keep every frame (the default since 2026-09-06). At one frame in three a
   hand moving at 2-5 cm/s put 6-36 mm and up to 11 degrees between kept
   frames and lost the object (2026-09-04).
-- Move at 2-3 cm/s and keep the subject 140-180 mm away. Start slowly: the
+- Move at 2-3 cm/s and keep the subject 120-150 mm away. Start slowly: the
   tracker's first fast step with nothing measured before it is a jump.
 - Scan across a corner so the next face shares surface with this one.
 - When the card says `TRACKING LOST - SEARCHING` or `Found it - confirming,
@@ -222,16 +258,18 @@ be scanned in pieces.
 
 | Shown | Where | Meaning |
 | --- | --- | --- |
+| Median depth | beside the rotation readout, under the preview | the median distance of the valid returns in the live frame, in mm; keep it at 120-150 |
 | Rotation speed verdict | under the preview | travel per frame against the registration band; turntable only |
 | Tracking status | the card | `TRACKING LOST - SEARCHING`, `Found it - confirming, hold still`, `PIECE n - NOT JOINED YET` with "keep scanning"; a piece is joined live only when two searches agree |
 | Frames kept, accepted and dropped | the card and the capture ending | the ending counts frames and says how many times the spacing moved |
-| Depth band | the window's control | the band the registration uses; default 130-275 mm |
-| Exposure | the capture control | 20 ms unless changed |
+| Depth band | the window's control | the band the registration uses; default the sensor's 60-300 mm (see Working distance) |
+| Exposure | the capture control | 10 ms unless changed (the config file's value, if it states one) |
 | Preview idle | message after a capture | "Preview was NOT restarted: the scanner is idle. Press Preview to look again." |
 
-Not shown: the subject's distance; the per-frame return fraction; whether the
-piece will join offline (only Reconstruct says); the exposure a past capture
-used (nothing records it). The idle message is the whole story on idling:
+Not shown: the per-frame return fraction; whether the piece will join offline
+(only Reconstruct says); the exposure a past capture used (a capture at a
+shortened exposure records it in `scan.scanner3d`; one at the 20 ms power-on
+records nothing). The idle message is the whole story on idling:
 there is no host-side emitter-off on this unit, a closed stream is the only
 idle, and since 2026-09-05 no capture ending restarts the preview (before
 that a finished capture restarted it and read as the scanner never shutting
@@ -277,9 +315,11 @@ install and must be restarted to pick up a change.
 
 1. Subject chalked if metal or dark; asymmetric feature in view; cue ball or
    upright cylinder on the platform if the scan is to be measured.
-2. Lens 140-180 mm from the subject; depth band bracketing it.
-3. Matte cloth or empty room behind; no sunlight or screens.
-4. Exposure 10 ms for a light part.
+2. Median depth readout at 120-150 mm; depth band bracketing the subject (far
+   end about 230).
+3. Empty room or matte black cloth behind; no sunlight or screens.
+4. Exposure 10 ms (the default) for a white or matte part; 20 ms only for a dark
+   or metallic one you have not chalked.
 5. Scanner on a root USB port; 2 s since the last stream.
 6. Turntable: speed readout good, two laps. Hand-held: every frame, 2-3 cm/s,
    start slow, scan across corners, pause over scanned surface after a loss.

@@ -1168,12 +1168,56 @@ def test_a_band_the_clip_could_not_apply_is_refused_before_the_file_is_touched(n
     assert config_path().read_text(encoding="utf-8") == before
 
 
-# --- the desktop application's capture depth exposure ----------------------------
+# --- the capture depth exposure ---------------------------------------------------
 
 
 def test_no_stated_depth_exposure_reads_as_not_stated():
     assert config_module.configured_depth_exposure_ms() is None
     assert config_module.depth_exposure_source() is None
+
+
+def test_the_default_depth_exposure_is_ten_milliseconds_and_one_the_control_accepts():
+    """10 ms, not the 20 the scanner powers on with, and not a value the control would refuse.
+
+    The 20 ms power-on exposure saturates white PLA (a fringe-periodic bias of
+    about 0.5 mm); 10 ms cuts plane RMS from 0.41 to 0.039 mm and doubles the
+    frame rate (docs/metric-accuracy.md).
+    """
+    from scanner3d.depth_exposure import POWER_ON_EXPOSURE_US, requested_exposure_us
+
+    assert config_module.DEFAULT_DEPTH_EXPOSURE_MS == 10
+    accepted = requested_exposure_us(config_module.DEFAULT_DEPTH_EXPOSURE_MS)
+    assert accepted == 10_000
+    assert accepted < POWER_ON_EXPOSURE_US, "a default that changes nothing is not a default"
+
+
+def test_an_unstated_depth_exposure_resolves_to_the_default_but_still_reads_as_not_stated():
+    assert config_module.effective_depth_exposure_ms() == config_module.DEFAULT_DEPTH_EXPOSURE_MS
+    # The readers answer different questions: what the file says, and what a capture uses.
+    assert config_module.configured_depth_exposure_ms() is None
+    assert config_module.depth_exposure_source() is None
+
+
+@pytest.mark.parametrize("stated", [7, 12, 20])
+def test_a_stated_depth_exposure_wins_over_the_default_including_the_power_on_20(stated):
+    """20 stays reachable: it is how a dark or metallic subject keeps the longer exposure."""
+    _write_config(f"[captures]\ndepth_exposure_ms = {stated}\n")
+    assert config_module.effective_depth_exposure_ms() == stated
+
+
+def test_a_depth_exposure_the_control_would_refuse_is_not_papered_over_by_the_default():
+    _write_config("[captures]\ndepth_exposure_ms = 25\n")
+    with pytest.raises(ConfigFileUnreadable) as caught:
+        config_module.effective_depth_exposure_ms()
+    assert "depth_exposure_ms" in str(caught.value)
+    assert f"default {config_module.DEFAULT_DEPTH_EXPOSURE_MS} ms" in str(caught.value)
+
+
+def test_clearing_the_depth_exposure_returns_captures_to_the_default():
+    assert config_module.set_depth_exposure_ms(20) is True
+    assert config_module.effective_depth_exposure_ms() == 20
+    assert config_module.clear_depth_exposure_ms() is True
+    assert config_module.effective_depth_exposure_ms() == config_module.DEFAULT_DEPTH_EXPOSURE_MS
 
 
 def test_the_depth_exposure_is_read_from_the_captures_table():

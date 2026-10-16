@@ -40,9 +40,9 @@ captures and each one cheap enough to run on every frame:
   group with an empty span between them. An object and its background are
   usually continuous; a 59 mm void with 4.6% of the frame stranded on the near
   side of it is a second thing in the room. See :func:`depth_profile`.
-* **Returns outside the working envelope.** Distances the sensor was never
-  characterised at, counted and located rather than silently clipped away by
-  :data:`~scanner3d.preparation.DEPTH_CLIP_NEAR`.
+* **Returns outside the working envelope.** Distances outside the 100 to
+  200 mm the sensor is specified for, counted and located rather than silently
+  clipped away by :data:`~scanner3d.preparation.DEPTH_CLIP_NEAR`.
 * **A region that will not move.** Held across frames by
   :class:`StaticRegionTracker`: on a capture where the scene is supposed to be
   turning, a patch whose depth does not change is fixed to the camera.
@@ -59,7 +59,8 @@ What it refuses to do
   appear on screen and in the log.
 * **It implies no unit.** Every distance here is raw code times depth scale, in
   whatever that produces. The envelope bounds are stated in the same scale and
-  are a characterisation of this unit, not a specification.
+  are the vendor's published range for this model, not a measurement of this
+  unit.
 
 Deterministic and allocation-bounded: the histogram is a fixed number of bins
 however many samples arrive, and :class:`StaticRegionTracker` holds at most
@@ -110,25 +111,35 @@ class PlausibilityEnvelopeUnusable(DepthPlausibilityError):
     """The working envelope offered is not an interval a return can fall inside."""
 
 
-# --- the envelope this unit was characterised at ----------------------------
+# --- the envelope this scanner is specified for ------------------------------
 
-#: The distance interval this scanner's returns were measured over, in the scale
-#: ``raw * depth_scale`` produces.
+#: The distance interval the original Revopoint MINI is specified for, 100 to
+#: 200 mm, in the scale ``raw * depth_scale`` produces. The vendor's published
+#: working range, not a measurement of this unit.
 #:
-#: From docs/capture-checklist.md's working envelope, itself the 1st and 99th
-#: percentile of the depth codes in the nine earliest committed frames: about 84
-#: to about 290. That provenance is thin and is stated here rather than hidden,
-#: because it is the weakest number in this module: it describes what one set of
-#: nine frames happened to contain, not a measured limit of the sensor.
+#: Changed on 2026-10-15 from 84 and 290. Those were the 1st and 99th percentile
+#: of the depth codes in the nine earliest committed frames (the former
+#: docs/capture-checklist.md, now under docs/archive/): what one set of frames
+#: happened to contain, not a limit of the sensor, and they described a range
+#: the device does not have. The audit of that day found every capture on disk
+#: at a median depth of 200 to 273 mm, at or past the far limit; the
+#: fringe-order alias law (docs/depth-processing.md) puts a background beyond
+#: that limit back inside the range as phantoms. With the old numbers none of
+#: those captures could be told apart from a well-placed one. The envelope is
+#: still the weakest number in this module (see :data:`LIMITATIONS`): the
+#: specification says where the unit is meant to work, and no sweep of this
+#: unit across it exists yet.
 #:
 #: Deliberately NOT the same numbers as
-#: :data:`~scanner3d.preparation.DEPTH_CLIP_NEAR` and ``DEPTH_CLIP_FAR``, which
-#: are 60 and 300. Those decide what is thrown away before a cloud is built;
-#: these decide what is worth REMARKING ON. A return between 60 and 84 is kept
-#: by the clip and is odd enough to mention, and keeping the two apart is what
-#: lets this module report on the clip's own behaviour instead of inheriting it.
-ENVELOPE_NEAR: Final = 84.0
-ENVELOPE_FAR: Final = 290.0
+#: :data:`~scanner3d.preparation.DEPTH_CLIP_NEAR` and ``DEPTH_CLIP_FAR``. Those
+#: decide what is thrown away before a cloud is built; these decide what is
+#: worth REMARKING ON. A return between the clip's near bound and
+#: :data:`ENVELOPE_NEAR`, or between :data:`ENVELOPE_FAR` and the clip's far
+#: bound, is kept by the clip and is odd enough to mention, and keeping the two
+#: apart is what lets this module report on the clip's own behaviour instead of
+#: inheriting it.
+ENVELOPE_NEAR: Final = 100.0
+ENVELOPE_FAR: Final = 200.0
 
 #: Bins in the depth histogram. Fixed, so the cost is a property of this module
 #: rather than of the frame: 128 bins over the clip interval is about 1.9 units
@@ -740,8 +751,10 @@ NO_RETURNS: Final = "no returns"
 WARNING_VERDICTS: Final = (DETACHED_CLUSTER, OUTSIDE_ENVELOPE, STATIC_REGION, NO_RETURNS)
 
 #: Share of returns outside the envelope before it is worth a sentence on its
-#: own. Two hundredths: the failing captures ran 2.3% and 4.7%, and every clean
-#: capture on record ran 0.0%.
+#: own. Two hundredths: against the former 84 to 290 envelope the failing
+#: captures ran 2.3% and 4.7%, and every clean capture on record ran 0.0%. The
+#: captures of September 2026 sit at 200 to 273 mm and so run far higher against
+#: 100 to 200, which is the point of the narrower envelope.
 ENVELOPE_WARN_FRACTION: Final = 0.02
 
 #: Share of a detached cluster that has to sit below the envelope before the
@@ -826,8 +839,8 @@ def plausibility(
                 verdict=DETACHED_CLUSTER,
                 detail=detail,
                 advice=(
-                    f"Most of that is nearer than the {ENVELOPE_NEAR:.0f} this scanner was "
-                    "characterised down to, so it was never measurable. Move the scanner back "
+                    f"Most of that is nearer than the {ENVELOPE_NEAR:.0f} this scanner is "
+                    "specified down to, so it cannot be relied on. Move the scanner back "
                     "until the whole object sits inside the working range."
                 ),
             )
@@ -851,12 +864,12 @@ def plausibility(
             detail=(
                 f"{profile.out_of_envelope} returns ({profile.out_of_envelope_fraction:.1%}) "
                 f"are outside the {ENVELOPE_NEAR:.0f}-{ENVELOPE_FAR:.0f} range this scanner "
-                f"was characterised over - {profile.below_envelope} nearer, "
+                f"is specified for - {profile.below_envelope} nearer, "
                 f"{profile.above_envelope} further"
             ),
             advice=(
                 "Move the object into the working range, or find what is sitting outside it. "
-                "Distances this far out were never measured on this unit."
+                "Returns outside that range are not specified for this unit."
             ),
         )
 
@@ -908,10 +921,11 @@ LIMITATIONS: Final = (
     "No cause is ever named. A near cluster can be an object, a cable, a hand, the projector's "
     "overexposed near field or a correlation failure on a dim far surface, and the bytes do "
     "not say which. Every sentence names what to look at instead.",
-    "The working envelope is the 1st and 99th percentile of the depth codes in nine early "
-    "frames, which describes what those frames contained rather than a measured limit of the "
-    "sensor. It is the weakest number in this module and the one most worth replacing with a "
-    "swept characterisation.",
+    "The working envelope is the vendor's published range for the original Revopoint MINI, "
+    "100 to 200 mm, not a sweep of this unit. Until 2026-10-15 it was 84 to 290, the 1st and "
+    "99th percentile of the depth codes in nine early frames, which described what those "
+    "frames contained rather than a limit of the sensor. It is still the weakest number in "
+    "this module and the one most worth replacing with a swept characterisation.",
     "The static-region test assumes the scene is supposed to be moving. It stays silent unless "
     "most of the view is changing, so it says nothing during framing, during a pause, or on a "
     "capture where the scanner and the object are both still.",

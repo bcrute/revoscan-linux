@@ -19,6 +19,7 @@ from scanner3d.config import (
     CAPTURES_DIR_ENV_VAR,
     CAPTURES_KEY,
     CAPTURES_TABLE,
+    DEFAULT_DEPTH_EXPOSURE_MS,
     DEPTH_BAND_KEY,
     DEPTH_EXPOSURE_KEY,
     GUI_CAPTURE_COMMAND,
@@ -39,6 +40,7 @@ from scanner3d.config import (
     configured_serial,
     depth_band_source,
     depth_exposure_source,
+    effective_depth_exposure_ms,
     serial_source,
     set_captures_dir,
     set_depth_band,
@@ -432,16 +434,16 @@ def _cmd_config(args: argparse.Namespace) -> int:
         if args.set_depth_exposure is not None:
             wrote = set_depth_exposure_ms(args.set_depth_exposure)
             exposure_change = (
-                "desktop capture depth exposure "
+                "capture depth exposure "
                 f"{'recorded as' if wrote else 'already recorded as'} "
                 f"{args.set_depth_exposure:g} ms in {config_path()}"
             )
         elif args.unset_depth_exposure:
             exposure_change = (
-                "desktop capture depth exposure cleared; the desktop application is back to the "
-                "scanner's power-on 20 ms and sends no control"
+                "capture depth exposure cleared; the desktop application and sweep are back to "
+                f"the default {DEFAULT_DEPTH_EXPOSURE_MS} ms"
                 if clear_depth_exposure_ms()
-                else "no desktop capture depth exposure was recorded, so nothing changed"
+                else "no capture depth exposure was recorded, so nothing changed"
             )
         if args.set_depth_band is not None:
             near, far = args.set_depth_band
@@ -482,6 +484,7 @@ def _cmd_config(args: argparse.Namespace) -> int:
         band_source = depth_band_source()
         exposure_ms = configured_depth_exposure_ms()
         exposure_source = depth_exposure_source()
+        effective_exposure_ms = effective_depth_exposure_ms()
     except ConfigFileUnreadable as exc:
         print(f"cannot read configuration: {exc}", file=sys.stderr)
         return EXIT_CODES[exc.status]
@@ -508,8 +511,15 @@ def _cmd_config(args: argparse.Namespace) -> int:
             "value": None if band is None else [band[0], band[1]],
             "source": band_source,
         },
-        # Read by the desktop application only; ``sweep`` takes --exposure-ms.
-        "desktop_depth_exposure": {"value_ms": exposure_ms, "source": exposure_source},
+        # Read by the desktop application and by ``sweep`` (whose --exposure-ms
+        # wins). ``value_ms`` is what the file states, None when it says nothing;
+        # ``effective_ms`` is what a capture then uses.
+        "capture_depth_exposure": {
+            "value_ms": exposure_ms,
+            "source": exposure_source,
+            "effective_ms": effective_exposure_ms,
+            "default_ms": DEFAULT_DEPTH_EXPOSURE_MS,
+        },
     }
     if band_change is not None:
         payload["depth_band_change"] = band_change
@@ -553,15 +563,13 @@ def _cmd_config(args: argparse.Namespace) -> int:
             print(f"  registration depth band: {band[0]:g}-{band[1]:g} (from {band_source})")
         if exposure_ms is None:
             print(
-                "  desktop capture depth exposure: not set - the scanner's power-on 20 ms, "
-                "no control is sent"
+                f"  capture depth exposure: not set - the default {DEFAULT_DEPTH_EXPOSURE_MS} ms "
+                "is used by the desktop application and sweep (20 is the scanner's power-on "
+                "value and sends no control)"
             )
         else:
             power_on = " - the power-on value, no control is sent" if exposure_ms == 20 else ""
-            print(
-                f"  desktop capture depth exposure: {exposure_ms} ms (from {exposure_source})"
-                f"{power_on}"
-            )
+            print(f"  capture depth exposure: {exposure_ms} ms (from {exposure_source}){power_on}")
         print("  capture output directories:")
         width = max(len(name) for name, _ in plan)
         for name, where in plan:
@@ -2561,14 +2569,13 @@ def _cmd_sweep(args: argparse.Namespace) -> int:
     from scanner3d.config import resolve_serial
     from scanner3d.v4l2_stream import stream_frames
 
-    # Checked before a directory is allocated or anything is opened. None - no
-    # exposure named, or the 20 ms the scanner powers on with - is the ordinary
-    # sweep, which sends no control of any kind.
-    exposure_us: int | None = None
-    if args.exposure_ms is not None:
-        exposure_us, refused = _sweep_exposure_request(args)
-        if refused is not None:
-            return refused
+    # Checked before a directory is allocated or anything is opened. None - the
+    # 20 ms the scanner powers on with, asked for, stated or fallen back to - is
+    # the sweep that sends no control of any kind. Anything shorter, which is
+    # what a sweep that names no exposure now gets, runs under a session.
+    exposure_us, refused = _sweep_exposure_request(args)
+    if refused is not None:
+        return refused
 
     output = args.output
     if output is None:
@@ -2836,9 +2843,19 @@ class SweepFrameNotWritten(ScannerError):
 def _sweep_exposure_request(args: argparse.Namespace) -> tuple[int | None, int | None]:
     """The exposure a sweep will set, or the exit status of a refusal.
 
-    ``(None, None)`` is the ordinary sweep: the 20 ms power-on value sends no
-    control, exactly as naming no exposure does. Everything refused here is
-    refused before a directory is allocated or a node is opened.
+    Which exposure is asked for, in order: ``--exposure-ms``; the config file's
+    ``[captures] depth_exposure_ms``; the default,
+    :data:`~scanner3d.config.DEFAULT_DEPTH_EXPOSURE_MS`. ``(None, None)`` is the
+    sweep that sends no control: the 20 ms power-on value, whether it was named,
+    stated in the file, or fallen back to. Everything refused here is refused
+    before a directory is allocated or a node is opened.
+
+    A default must not turn a command that worked into one that does not, so the
+    three things that cannot be combined with an exposure change - ``--rgb``, no
+    frames to keep, a frame budget the settle leaves no room in - are refused
+    only when the exposure was NAMED on the command line. When it was not, the
+    sweep runs at the power-on exposure as it always did, and says on stderr
+    that the exposure it would have used was not applied and why.
     """
     from scanner3d.depth_exposure import (
         DELIVERY_ALLOWANCE,
@@ -2850,8 +2867,21 @@ def _sweep_exposure_request(args: argparse.Namespace) -> tuple[int | None, int |
     )
     from scanner3d.v4l2_stream import MAX_FRAMES
 
+    named = args.exposure_ms is not None
+    wanted: float
+    if named:
+        wanted = args.exposure_ms
+        origin = "--exposure-ms"
+    else:
+        try:
+            wanted = effective_depth_exposure_ms()
+            stated_in = depth_exposure_source()
+        except ConfigFileUnreadable as exc:
+            print(f"no sweep was started: {exc}", file=sys.stderr)
+            return None, EXIT_CODES[exc.status]
+        origin = "the default" if stated_in is None else f"{DEPTH_EXPOSURE_KEY} in {stated_in}"
     try:
-        exposure_us = requested_exposure_us(args.exposure_ms)
+        exposure_us = requested_exposure_us(wanted)
     except DepthExposureRefused as exc:
         print(f"no sweep was started: {exc}", file=sys.stderr)
         return None, EXIT_CODES[exc.status]
@@ -2875,9 +2905,24 @@ def _sweep_exposure_request(args: argparse.Namespace) -> tuple[int | None, int |
             f"{SETTLE_DELIVERIES} settle discards and {DELIVERY_ALLOWANCE} spare come first, so "
             f"at most {MAX_FRAMES - delivery_ceiling(0)} frames can follow them"
         )
-    if reason is not None:
+    if reason is not None and named:
         print(f"no sweep was started: {reason}; nothing was opened", file=sys.stderr)
         return None, EXIT_CODES[DoctorStatus.UNSUPPORTED_MODE]
+    if reason is not None:
+        print(
+            f"depth exposure {wanted:g} ms ({origin}) was not applied: {reason}. Sweeping at "
+            "the scanner's power-on 20 ms with no control sent; --exposure-ms 20 asks for that "
+            "on purpose",
+            file=sys.stderr,
+        )
+        return None, None
+    if not named and not args.json:
+        print(
+            f"depth exposure {wanted:g} ms ({origin}); --exposure-ms 20 keeps the scanner's "
+            "power-on exposure and sends no control",
+            file=sys.stderr,
+            flush=True,
+        )
     return exposure_us, None
 
 
@@ -3603,18 +3648,19 @@ def build_parser() -> argparse.ArgumentParser:
         type=float,
         metavar="MS",
         help=(
-            f"record the desktop application's capture depth exposure, written as "
-            f"{DEPTH_EXPOSURE_KEY} under [{CAPTURES_TABLE}] in {config_path()}: whole "
-            "milliseconds from 7 to 20, where 20 is the scanner's power-on value and sends no "
-            "control. Only the desktop application reads it; sweep takes --exposure-ms"
+            f"record the capture depth exposure, written as {DEPTH_EXPOSURE_KEY} under "
+            f"[{CAPTURES_TABLE}] in {config_path()}: whole milliseconds from 7 to 20, where 20 "
+            "is the scanner's power-on value and sends no control. The desktop application and "
+            f"sweep read it (sweep's --exposure-ms wins); with none recorded they use "
+            f"{DEFAULT_DEPTH_EXPOSURE_MS} ms"
         ),
     )
     captures_setting.add_argument(
         "--unset-depth-exposure",
         action="store_true",
         help=(
-            "remove the recorded depth exposure; the desktop application returns to the "
-            "power-on 20 ms"
+            "remove the recorded depth exposure; the desktop application and sweep return to "
+            f"the default {DEFAULT_DEPTH_EXPOSURE_MS} ms"
         ),
     )
     configure.add_argument("--json", action="store_true", help="emit JSON instead of text")
@@ -4359,7 +4405,10 @@ def build_parser() -> argparse.ArgumentParser:
         metavar="MS",
         help=(
             "depth exposure in whole milliseconds, 7 to 20, at the fixed 20 ms frame time. "
-            "20 (the power-on value) or leaving this out sends no control at all, not even a "
+            "Leaving this out uses depth_exposure_ms from the config file, or "
+            f"{DEFAULT_DEPTH_EXPOSURE_MS} ms when that states nothing (with --rgb, or a --frames "
+            "too large to leave room for the settle, the sweep then keeps the power-on exposure "
+            "and says so). 20 (the power-on value) sends no control at all, not even a "
             "read. A shorter value waits 6 s for a stable USB identity and is refused unless "
             "the scanner then reads back 20/20 ms; it "
             "is then written on the streaming descriptor at the first frame and read back, the "
@@ -4367,7 +4416,7 @@ def build_parser() -> argparse.ArgumentParser:
             "frames delivered after them), and 20 ms is written back and read "
             "back in the same stream before it stops, then read again once the scanner has "
             "re-enumerated. The outcome goes in the project file and depth-exposure.json; a "
-            "restoration that cannot be verified exits 9. Not combinable with --rgb"
+            "restoration that cannot be verified exits 9. Named here, not combinable with --rgb"
         ),
     )
     sweep.add_argument("--json", action="store_true", help="emit JSON instead of text")

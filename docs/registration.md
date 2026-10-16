@@ -182,7 +182,7 @@ The fast tier (`tests/quality_harness.py` over ten JSON cases, a strict byte-ide
 | Verdict | Condition |
 | --- | --- |
 | `detached cluster` | the depth histogram splits into a near group and a far group with an empty span (20 noise widths) between them, and the near group is a minority (at most half, at least 1%); without the minority rule the first version called an object standing clear of a wall an intruder |
-| `outside envelope` | more than 2% of returns outside `ENVELOPE_NEAR` to `ENVELOPE_FAR`, 84 to 290 mm; deliberately not the clip (60 to 300), so the module can report on the clip's own behaviour |
+| `outside envelope` | more than 2% of returns outside `ENVELOPE_NEAR` to `ENVELOPE_FAR`, 100 to 200 mm, the sensor's published range (84 to 290 until 2026-10-15); deliberately not the clip (60 to 300), so the module can report on the clip's own behaviour |
 | `static region` | a cell of a 12 x 8 grid whose depth does not change across ten frames while most of the view moves: fixed to the camera, not the scene |
 
 It never names a cause, never decides anything and implies no unit. It warned on frame 0 of each bad capture and never on the clean ones (`20260827-152842`, `20260828-062457`). Its first wording, "something is in the scanner's view much closer than the object", was wrong on 2026-09-01: the near returns were the target's own ramp with the scanner too close (46.5% of the scene inside the near limit), so a cluster more than `TOO_CLOSE_BELOW_ENVELOPE` below the near bound now names the distance and says to move back. Verified live after moving the standoff: returns below 84 mm 46.5% to 1.04%, return rate 20.5% to 30.6%, verdict `PLAUSIBLE`, tracking 30 of 30 frames at decimate 1 and 58 of 60 at decimate 3.

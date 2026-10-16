@@ -62,10 +62,10 @@ Modules no product path imports but kept on purpose: `quality` and `validation` 
 | --- | --- | --- |
 | Which unit | `SCANNER3D_SERIAL`, then `[scanner] serial` in `$XDG_CONFIG_HOME/scanner3d/config.toml`, then the one attached unit | two units without a serial are refused |
 | Captures root | `SCANNER3D_CAPTURES_DIR`, then `[captures] directory` | one namespace per command (`depth-frame`, `rgb-frame`, `paired-capture`, `paired-rgb-series`, `sweep`, `scan`) with dated leaf directories |
-| Depth exposure | `scanner3d config --set-depth-exposure MS`; `scanner3d sweep --exposure-ms`; the GUI capture dialog | recorded in `depth-exposure.json` and `capture.depth_exposure` in `scan.scanner3d`; exit 9 means the device needs a power cycle |
+| Depth exposure | default 10 ms (`config.DEFAULT_DEPTH_EXPOSURE_MS`, resolved by `config.effective_depth_exposure_ms()`) unless `[captures] depth_exposure_ms` states one; `scanner3d config --set-depth-exposure MS`; `scanner3d sweep --exposure-ms` (wins over the file); the GUI capture dialog | 20 is the power-on value and sends no control; a shortened exposure is recorded in `depth-exposure.json` and `capture.depth_exposure` in `scan.scanner3d`; exit 9 means the device needs a power cycle |
 | Timing constants | `depth_exposure.py`: `TIMINGS_US` 7000..20000, `FRAME_TIME_US` and `POWER_ON_EXPOSURE_US` 20000, `SETTLE_DELIVERIES` 12, `QUIET_STOP_S` 6.0, `STABLE_IDENTITY_S` 2.0, `REOPEN_TIMEOUT_S` 10.0, `TRANSPORT_ERRNOS` | the safe close sequence in hardware.md section 7 |
 | Registration thresholds | `pipeline.py`: `NOISE_FLOOR`, `MIN_PLACED_FRAMES`; `tracking` and `relocalize` express theirs as multiples of `NOISE_FLOOR` | |
-| Depth band | `preparation.DEPTH_CLIP_NEAR`, the application's clip and envelope constants | the device's real envelope is 100 to 200 mm (hardware.md section 10) |
+| Depth band | `preparation.DEPTH_CLIP_NEAR` / `DEPTH_CLIP_FAR` (60 / 300) and the registration `DepthBand`; `depth_plausibility.ENVELOPE_NEAR` / `ENVELOPE_FAR` (100 / 200) | the device's real envelope is 100 to 200 mm (hardware.md section 10; the plausibility envelope since 2026-10-15); the clip stays 60 / 300 until each capture records its band |
 | Metric correction | `metric_correction.CUE_BALL_20260911` (x 0.9985, y 0.9945, z 0.9985, applied as fy x 0.996 and depth x 1.0015) | |
 | Per-capture record | `scan.scanner3d` beside the frames: settings, reconstruction runs, relative paths; `reconstruct` takes that file | |
 

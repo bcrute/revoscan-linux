@@ -130,6 +130,18 @@ PREPARATION_ORDER: Final[tuple[str, ...]] = (
 #: Nearer than the first is the scanner's own housing and the projector's
 #: overexposed near field; further than the second is whatever the room put
 #: behind the object.
+#:
+#: The far end stays 300 although the capture guide puts the subject at 120 to
+#: 150 mm and a NEW capture should clip at 230 (decided 2026-10-15, pending). It
+#: is not changed here because this is also the band every EXISTING capture
+#: reconstructs with: sweeps and adopted captures record no band, and nothing
+#: reads a recorded one back (the window's Reconstruct and the command both
+#: take the band from the spin boxes, the flag or the config), so a smaller
+#: default would silently re-clip them. It changes together with recording the
+#: band in every capture and reading it back at reconstruct, with 60 to 300
+#: kept for captures that record none. The near end is never raised: it is what
+#: lets the order-one fringe aliases of a far background be seen at all
+#: (docs/depth-processing.md).
 DEPTH_CLIP_NEAR: Final = 60.0
 DEPTH_CLIP_FAR: Final = 300.0
 

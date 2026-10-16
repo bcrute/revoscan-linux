@@ -672,8 +672,12 @@ def test_the_cli_sweep_writes_only_whole_frames(stream_kernel, tmp_path, capsys)
         )
     )
     output = tmp_path / "sweep"
+    # The power-on 20 ms sends no control, which keeps this the plain stream the
+    # test is about; a sweep that names no exposure runs at the default 10 ms
+    # since 2026-10-15 and would build an exposure session around it.
+    argv = ["sweep", str(output), "--frames", "3", "--decimate", "1", "--json"]
 
-    assert main(["sweep", str(output), "--frames", "3", "--decimate", "1", "--json"]) == 0
+    assert main([*argv, "--exposure-ms", "20"]) == 0
 
     written = sorted(output.glob("frame_*.raw"))
     assert [path.name for path in written] == ["frame_0000.raw", "frame_0001.raw"]

@@ -345,6 +345,13 @@ class _SweepResult:
     stop_reason = "frame budget reached"
 
 
+#: These sweeps are about where the frames go, not how the scanner is exposed.
+#: 20 ms is the power-on exposure and sends no control, so no exposure session
+#: (and no scanner) is involved; a sweep that names none runs at the default
+#: 10 ms since 2026-10-15 and would build one.
+_POWER_ON_EXPOSURE = ["--exposure-ms", "20"]
+
+
 def _stub_sweep(monkeypatch) -> None:
     import scanner3d.v4l2_stream as stream_module
 
@@ -359,7 +366,7 @@ def test_sweep_writes_into_a_dated_directory_of_its_own(
     capsys.readouterr()
     _stub_sweep(monkeypatch)
 
-    assert main(["sweep", "--json"]) == 0
+    assert main(["sweep", "--json", *_POWER_ON_EXPOSURE]) == 0
     payload = json.loads(capsys.readouterr().out)
     written = Path(str(payload["command"]["output"]))
     assert written.parent == tmp_path / "scans" / "sweep"
@@ -376,7 +383,7 @@ def test_two_sweeps_get_different_directories_however_fast_they_follow(
 
     outputs = []
     for _ in range(2):
-        assert main(["sweep", "--json"]) == 0
+        assert main(["sweep", "--json", *_POWER_ON_EXPOSURE]) == 0
         outputs.append(json.loads(capsys.readouterr().out)["command"]["output"])
     assert len(set(outputs)) == 2
 
@@ -394,7 +401,7 @@ def test_a_sweep_never_writes_into_a_directory_that_already_exists(
     occupied.mkdir(parents=True)
     (occupied / "frame_0000.raw").write_bytes(b"an earlier sweep")
 
-    assert main(["sweep", "--json"]) == 0
+    assert main(["sweep", "--json", *_POWER_ON_EXPOSURE]) == 0
     written = Path(str(json.loads(capsys.readouterr().out)["command"]["output"]))
     assert written != occupied
     assert (occupied / "frame_0000.raw").read_bytes() == b"an earlier sweep"
@@ -624,7 +631,7 @@ def test_a_sweep_writes_the_scans_project_file_beside_its_frames(
     capsys.readouterr()
     _stub_sweep(monkeypatch)
 
-    assert main(["sweep", "--json", "--frames", "40", "--decimate", "2"]) == 0
+    assert main(["sweep", "--json", "--frames", "40", "--decimate", "2", *_POWER_ON_EXPOSURE]) == 0
     payload = json.loads(capsys.readouterr().out)
     written = Path(str(payload["command"]["output"]))
     assert payload["project_file"] == str(written / PROJECT_NAME)
@@ -636,31 +643,51 @@ def test_a_sweep_writes_the_scans_project_file_beside_its_frames(
     assert project.capture["stop_reason"] == "frame budget reached"
 
 
-def test_recording_the_desktop_depth_exposure_is_read_back_by_the_command(capsys) -> None:
+def test_the_config_command_says_the_default_exposure_when_none_is_recorded(capsys) -> None:
+    """Not set no longer means the power-on 20 ms: it means 10, for the window and sweep."""
     assert main(["config"]) == 0
-    assert "desktop capture depth exposure: not set - the scanner's power-on 20 ms" in (
-        capsys.readouterr().out
-    )
-    assert main(["config", "--set-depth-exposure", "10"]) == 0
     out = capsys.readouterr().out
-    assert "desktop capture depth exposure recorded as 10 ms" in out
-    assert "desktop capture depth exposure: 10 ms (from " in out
+    assert "capture depth exposure: not set - the default 10 ms is used" in out
+    assert "desktop application and sweep" in out
     assert main(["config", "--json"]) == 0
     payload = json.loads(capsys.readouterr().out)
-    assert payload["desktop_depth_exposure"] == {"value_ms": 10, "source": str(config_path())}
-    assert main(["config", "--set-depth-exposure", "10"]) == 0
-    assert "already recorded as 10 ms" in capsys.readouterr().out
+    assert payload["capture_depth_exposure"] == {
+        "value_ms": None,
+        "source": None,
+        "effective_ms": 10,
+        "default_ms": 10,
+    }
+    assert "desktop_depth_exposure" not in payload
+
+
+def test_recording_the_capture_depth_exposure_is_read_back_by_the_command(capsys) -> None:
+    assert main(["config", "--set-depth-exposure", "12"]) == 0
+    out = capsys.readouterr().out
+    assert "capture depth exposure recorded as 12 ms" in out
+    assert "capture depth exposure: 12 ms (from " in out
+    assert main(["config", "--json"]) == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["capture_depth_exposure"] == {
+        "value_ms": 12,
+        "source": str(config_path()),
+        "effective_ms": 12,
+        "default_ms": 10,
+    }
+    assert main(["config", "--set-depth-exposure", "12"]) == 0
+    assert "already recorded as 12 ms" in capsys.readouterr().out
+    # 20 is the scanner's power-on value: it stays in the file, and sends no control.
     assert main(["config", "--set-depth-exposure", "20"]) == 0
     assert "20 ms (from " in (out := capsys.readouterr().out) and "no control is sent" in out
 
 
-def test_clearing_the_desktop_depth_exposure_returns_it_to_the_power_on_value(capsys) -> None:
-    assert main(["config", "--set-depth-exposure", "10"]) == 0
+def test_clearing_the_capture_depth_exposure_returns_it_to_the_default(capsys) -> None:
+    assert main(["config", "--set-depth-exposure", "20"]) == 0
     capsys.readouterr()
     assert main(["config", "--unset-depth-exposure"]) == 0
     out = capsys.readouterr().out
-    assert "desktop capture depth exposure cleared" in out
-    assert "desktop capture depth exposure: not set" in out
+    assert "capture depth exposure cleared" in out
+    assert "back to the default 10 ms" in out
+    assert "capture depth exposure: not set - the default 10 ms is used" in out
     assert main(["config", "--unset-depth-exposure"]) == 0
     assert "nothing changed" in capsys.readouterr().out
 

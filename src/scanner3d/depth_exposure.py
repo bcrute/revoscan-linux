@@ -62,8 +62,11 @@ What this does NOT do
 It measures no light. "Readback verified" means the DSP's own getter replies,
 read from the device's kernel log after the write, reported the values. It
 reads no temperature, and neither reads nor writes gain. It does not choose an
-exposure for a scene. A sweep at 20 ms, or with no exposure named, creates no
-session and issues no control at all - not even a read.
+exposure for a scene. A sweep at 20 ms - named, stated in the config file, or
+fallen back to because ``--rgb`` or the frame budget rules a shortened exposure
+out of a sweep that named none - creates no session and issues no control at
+all, not even a read. A sweep that names no exposure otherwise runs at
+:data:`~scanner3d.config.DEFAULT_DEPTH_EXPOSURE_MS` under a session.
 """
 
 from __future__ import annotations
