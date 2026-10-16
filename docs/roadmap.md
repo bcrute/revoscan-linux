@@ -166,6 +166,7 @@ group:
 
 All gates green on the fleet; the three harness jobs green or removed;
 status.md and architecture.md describe the pruned tree; tag `baseline-v1`.
+Done 2026-10-16: tag `baseline-v1` on `15a7c16` (see the status log).
 
 ## Phase 2: validation inside the envelope (owner present)
 
@@ -262,3 +263,16 @@ guide and status page updated; tag `working-v1`.
 - 2026-10-15, Phase 1.1 mypy: 0 errors on the whole tree (`d2b8bf2`).
 - 2026-10-15, Phase 1.5: 10 ms default, 100 to 200 mm envelope, the recipe
   in the capture guide (`d7f26e5`); the clip remainder is recorded above.
+- 2026-10-16, Phase 1.6 done. Gates on the fleet (heavy, CPython 3.14.7)
+  at `15a7c16`: ruff format 370 files clean, ruff check clean, mypy strict
+  0 errors in 230 files, pytest 5441 passed, 37 skipped, 0 failed, 0
+  errors in 29.5 minutes; every skip is a host fact (no captures on the
+  machine, no Tk display, no OpenGL context, no real depth frame, no
+  uvcvideo.ko, one metric fixture not on the manifest). The surface-oracle
+  job at the same commit: 7 of 7 cases pass, report byte-identical to the
+  pre-prune one (sha256 119797dd...). Tag `baseline-v1` on `15a7c16`,
+  local. Branch `baseline` is not merged or pushed; both are the owner's
+  calls. Left open on purpose: the clip remainder (Phase 1.5), item 7
+  (Phase 3), a cancel point for a running search, the
+  `as_reconstruction().converged` policy, and the first live 10 ms capture
+  from the application (Phase 2, owner present).

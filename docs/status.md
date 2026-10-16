@@ -122,7 +122,9 @@ the uncommitted code is [code-review-20261015.md](code-review-20261015.md).
 ## Housekeeping
 
 - The working tree carried 29 days of uncommitted work (about 22k lines) on
-  2026-10-15. Commit in small steps.
+  2026-10-15. Commit in small steps. Since 2026-10-16 branch `baseline`
+  (tag `baseline-v1`, local) holds the tree with every gate green on the
+  fleet; merging it and pushing are the owner's calls.
 - The documentation was consolidated on 2026-10-15; originals are under
   `archive/` and are not maintained.
 - Evidence lives outside git under `/home/ben/scans/` (59 GB); a clone does
