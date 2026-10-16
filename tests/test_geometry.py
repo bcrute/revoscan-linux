@@ -48,6 +48,7 @@ import struct
 from collections.abc import Iterator, Sequence
 from dataclasses import FrozenInstanceError
 from pathlib import Path
+from typing import cast
 
 import pytest
 
@@ -1547,9 +1548,12 @@ def test_validation_and_composition_give_the_numbers_they_always_gave() -> None:
             for i in range(3)
         )
         assert composed.rotation == _ensure_rotation_as_it_was(expected, repair_roundoff=True)
-        noisy = tuple(
-            tuple(value + generator.uniform(-2e-11, 2e-11) for value in row)
-            for row in composed.rotation
+        noisy = cast(
+            Matrix3,
+            tuple(
+                tuple(value + generator.uniform(-2e-11, 2e-11) for value in row)
+                for row in composed.rotation
+            ),
         )
         try:
             got = ensure_rotation(noisy, repair_roundoff=True)

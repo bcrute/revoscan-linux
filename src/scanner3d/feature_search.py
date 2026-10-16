@@ -142,6 +142,12 @@ if TYPE_CHECKING:
     import numpy as np
     from numpy.typing import NDArray
 
+    # A function that binds ``np = _np()`` has a local ``np`` that is an ``Any``,
+    # which hides the module above from the annotations in its own body; these
+    # two spell the types such a function's variables need without that name.
+    type BoolArray = NDArray[np.bool_]
+    type FloatArray = NDArray[np.float64]
+
 SCHEMA_VERSION: Final = 1
 
 #: The compute backend the search runs on. Only this one: see
@@ -539,7 +545,7 @@ class FreeSpace:
         saw = np.isfinite(seen)
         observed = saw.sum(axis=0, dtype=np.int64)
         behind = (saw & (depth < seen - self.margin)).sum(axis=0, dtype=np.int64)
-        verdict: NDArray[np.bool_] = (behind >= FREE_SPACE_MIN_VIEWS) & (
+        verdict: BoolArray = (behind >= FREE_SPACE_MIN_VIEWS) & (
             behind > FREE_SPACE_MAJORITY * observed
         )
         return verdict
@@ -563,7 +569,7 @@ class FreeSpace:
             saw = np.isfinite(seen)
             observed += saw
             behind += saw & (depth < seen - self.margin)
-        verdict: NDArray[np.bool_] = (behind >= FREE_SPACE_MIN_VIEWS) & (
+        verdict: BoolArray = (behind >= FREE_SPACE_MIN_VIEWS) & (
             behind > FREE_SPACE_MAJORITY * observed
         )
         return verdict
@@ -1351,9 +1357,7 @@ def _even_subset(points: NDArray[np.float64], limit: int) -> NDArray[np.float64]
 
     if len(points) <= limit:
         return points
-    subset: NDArray[np.float64] = points[
-        (np.arange(limit) * (len(points) / limit)).astype(np.int64)
-    ]
+    subset: FloatArray = points[(np.arange(limit) * (len(points) / limit)).astype(np.int64)]
     return subset
 
 
@@ -1382,7 +1386,7 @@ def _nearest_rotation(matrix: NDArray[np.float64]) -> NDArray[np.float64]:
     np = _np()
 
     u, _, vt = np.linalg.svd(matrix)
-    rotation: NDArray[np.float64] = u @ vt
+    rotation: FloatArray = u @ vt
     # Only the sign of the determinant is read, and ``u`` and ``vt`` are
     # orthogonal, so it is +1 or -1 to within 1e-15 whichever way it is
     # computed: the cofactor expansion reads the same sign as LAPACK's LU.

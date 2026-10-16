@@ -29,8 +29,12 @@ every finding below re-read and confirmed by the overseer unless marked
   test_depth_scale, test_illumination_shutdown, test_control, test_cli
   firmware-version: about 190 failures) fails identically at HEAD with
   `DEVICE_REPLACED` from `identity_drift` (ownership.py:898), i.e. the sysfs
-  fakes do not survive that host; not a tree regression. Also failing at
-  HEAD: test_packaging (2), test_reconstruction_export (1),
+  fakes do not survive that host; not a tree regression. Diagnosed later the
+  same day: the fakes return the literal descriptor 7, and `identity_drift`
+  fstats whatever the pytest process has on descriptor 7 (on the fleet,
+  `/dev/null`, device 1:3, against a regular-file snapshot of 0:0). A fake
+  that opens the stand-in node fixes it. Also failing at HEAD:
+  test_packaging (2), test_reconstruction_export (1),
   test_shell_discriminant_harness:780 regex, test_geometry (1).
 - Net change by this tree: fixes 1 test_preparation, 1
   test_reconstruction_readiness and 2 test_tracking_recovery failures; one
@@ -38,7 +42,8 @@ every finding below re-read and confirmed by the overseer unless marked
   (`assert [] == [9]`): the test monkeypatches `pipeline.reconstruct_sweep`,
   but pieces.py:91 imports the function by name, so the stub is never called
   on the pieces path. Test defect, not product, but it means the "joins by
-  evidence never through bridges" claim has no passing test.
+  evidence never through bridges" claim has no passing test. Fixed later the
+  same day: the test now patches `pieces.reconstruct_sweep` as well.
 - Fleet detail: ci-fleet's inspect output is capped near 16 KB, so jobs must
   print compact summaries.
 

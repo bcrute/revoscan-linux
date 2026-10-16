@@ -1064,7 +1064,7 @@ def test_the_cli_reconstruct_joins_a_scan_in_pieces_by_evidence_never_through_it
     halves of three, so it is left out, and the report says so - and names the
     frames on disk that are not in the scan.
     """
-    from scanner3d import pipeline, turntable
+    from scanner3d import pieces, pipeline, turntable
     from scanner3d.cli import DEPTH_SCALE_METRES, main
     from scanner3d.pipeline import SweepReconstruction
     from scanner3d.simulate import FACTORY_INTRINSICS, Sphere, render
@@ -1116,7 +1116,12 @@ def test_the_cli_reconstruct_joins_a_scan_in_pieces_by_evidence_never_through_it
     def refuse_turntable(*_args: object, **_kwargs: object) -> object:
         raise AssertionError("a capture with recorded bridges was offered to the turntable model")
 
+    # The one-chain path is stood in at pipeline, where the command imports it from. The
+    # pieces path registers each piece through the name scanner3d.pieces bound when it was
+    # first imported (at collection, once another module imports it), so that binding is
+    # stood in too, and put back after.
     monkeypatch.setattr(pipeline, "reconstruct_sweep", register)
+    monkeypatch.setattr(pieces, "reconstruct_sweep", register)
     monkeypatch.setattr(turntable, "register_turntable", refuse_turntable)
     out = tmp_path / "result.json"
 

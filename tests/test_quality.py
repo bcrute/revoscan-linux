@@ -1296,6 +1296,8 @@ def test_the_audit_reapplies_the_feature_search_gates_to_a_record_that_ran_it():
     assert "not the placement the search ranked first" in elsewhere.refusals[0]
 
     unrefined = _searched_record()
-    unrefined["search"]["best_misfit"] = 0.50  # a leader no recorded candidate came from
+    search = unrefined["search"]
+    assert isinstance(search, dict)
+    search["best_misfit"] = 0.50  # a leader no recorded candidate came from
     audit = quality.audit_bridge_record(unrefined, name="unrefined", source="tests")
     assert audit.refusals == ("the placement the search ranked first was not refined",)

@@ -1015,7 +1015,10 @@ def _background(
     """
     if pool is None:
         return None
-    return pool.submit(contextvars.copy_context().run, work, *args, **kwargs)
+    # ``Context.run`` is generic over its callable's own parameters (a ParamSpec),
+    # which mypy cannot match to ``*args: object``; as the plain callable it is, it can.
+    run: Callable[..., object] = contextvars.copy_context().run
+    return pool.submit(run, work, *args, **kwargs)
 
 
 def _prepared(

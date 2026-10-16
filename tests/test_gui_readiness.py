@@ -113,7 +113,7 @@ def capture_window(monkeypatch, **kwargs: object) -> CaptureWindow:
     so - the wait is not their subject. It is this module's, so it is put back.
     """
     window = CaptureWindow(**kwargs)  # type: ignore[arg-type]
-    window._previous_stream = None  # type: ignore[attr-defined]
+    window._previous_stream = None
     monkeypatch.setattr(
         window,
         "_await_device",
