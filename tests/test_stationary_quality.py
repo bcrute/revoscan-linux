@@ -6,6 +6,7 @@ import json
 import struct
 from pathlib import Path
 from types import SimpleNamespace
+from typing import Any
 
 import pytest
 
@@ -229,13 +230,14 @@ def test_endurance_stages_require_completed_cool_restored_predecessor(analyzer):
         thermal_samples=[dict(elapsed_s=295, cpu_c=67.3, npu_c=66.6)],
     )
     soak.validate_stage(900, previous)
-    for change in [
+    changes: list[dict[str, Any]] = [
         dict(status="failed"),
         dict(restoration_verified=False),
         dict(serial="other"),
         dict(duration_limit_s=900),
         dict(thermal_samples=[dict(elapsed_s=295, cpu_c=75, npu_c=67)]),
-    ]:
+    ]
+    for change in changes:
         with pytest.raises(ValueError, match="successful"):
             soak.validate_stage(900, {**previous, **change})
 
@@ -299,7 +301,7 @@ def test_soak_uses_requested_timing_and_restores_on_stream_failure(
         ["soak", "--execute", "--output", str(output), "--timing-us", str(timing)]
         + (["--quiet-after-stop"] if quiet else []),
     )
-    events = []
+    events: list[tuple[str, float] | str] = []
 
     class Witness:
         def __init__(self, *, hold):
@@ -324,7 +326,7 @@ def test_soak_uses_requested_timing_and_restores_on_stream_failure(
         soak, "resolve_capture_node", lambda serial: (SimpleNamespace(node_path="fake"), None)
     )
     monkeypatch.setattr(soak.os, "open", lambda *args: 919)
-    closed = []
+    closed: list[int] = []
     monkeypatch.setattr(soak.os, "close", closed.append)
     gain_reads = []
 
@@ -339,7 +341,7 @@ def test_soak_uses_requested_timing_and_restores_on_stream_failure(
     monkeypatch.setattr(soak, "gain", gain_read)
     monkeypatch.setattr(soak, "temperatures", lambda fd: dict(cpu_c=60, npu_c=59))
     settings = dict(soak.BASELINE)
-    writes = []
+    writes: list[tuple[int, int]] = []
 
     def set_timing(fd, frame, exposure):
         if writes and frame == 20000 and quiet:

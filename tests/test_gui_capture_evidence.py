@@ -1,6 +1,7 @@
 """Live evidence survives loss/Stop without altering the authoritative scan."""
 
 import json
+from pathlib import Path
 
 import pytest
 
@@ -10,6 +11,7 @@ from scanner3d import capture_evidence as evidence_module
 from scanner3d.capture_sequence import read_capture_sequence
 from scanner3d.geometry import Rigid
 from scanner3d.gui import TentativeSegment
+from scanner3d.v4l2_stream import StreamResult
 from tests.fake_v4l2 import short_frame, stream_kernel, stream_node, whole_frame
 from tests.gui_harness import (
     CaptureWindow,
@@ -57,6 +59,7 @@ def test_short_deliveries_have_metadata_but_never_fabricated_raw(stream_kernel, 
     shorts = [r for r in rows if r["event"] == "short_delivery"]
     assert len(shorts) == 1 and shorts[0]["record"]["index"] == 1
     assert not shorts[0]["record"]["complete"]
+    assert window._capture_dir is not None
     assert not list(window._capture_dir.rglob("delivery_*.raw"))
 
 
@@ -64,18 +67,20 @@ def test_diagnostic_open_failure_does_not_prevent_capture_or_cleanup(
     stream_kernel, capture_dir, live, monkeypatch
 ):
     live()
-    original = evidence_module.Path.open
+    original = Path.open
 
     def failed(path, *args, **kwargs):
         if path.name == evidence_module.JOURNAL_NAME:
             raise OSError("synthetic diagnostic disk failure")
         return original(path, *args, **kwargs)
 
-    monkeypatch.setattr(evidence_module.Path, "open", failed)
+    monkeypatch.setattr(Path, "open", failed)
     window = CaptureWindow(frames=3)
     stream_kernel([whole_frame(i) for i in range(3)])
     start_capture(window)
+    assert isinstance(window.result, StreamResult)
     assert window.result.delivered == 3
+    assert window._capture_dir is not None
     assert len(read_capture_sequence(window._capture_dir).paths) == 3
     assert any("diagnostics incomplete" in str(r) for r in window.worker.progress.emitted)
 
@@ -92,6 +97,7 @@ def test_operator_stop_keeps_delivery_mapping_and_does_not_relabel_validity(
     assert rows[-1]["outcome"]["stream_returned"]
     assert not rows[-1]["outcome"]["tracking_lost"]
     assert rows[-1]["deliveries_seen"] == 2
+    assert window._capture_dir is not None
     assert len(read_capture_sequence(window._capture_dir).paths) == 2
 
 

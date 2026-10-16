@@ -2,6 +2,7 @@
 
 import hashlib
 import json
+from pathlib import Path
 
 from scanner3d import capture_evidence as module
 from scanner3d.capture_sequence import read_capture_sequence
@@ -20,7 +21,7 @@ def rows(root):
 
 def test_failed_capture_keeps_host_timing_and_bounded_raw_but_no_scan(tmp_path, monkeypatch):
     monkeypatch.setattr(module, "MAX_RAW_FRAMES", 2)
-    notices = []
+    notices: list[str] = []
     raw = bytes(EXPECTED_FRAME_BYTES)
     evidence = module.CaptureEvidence(tmp_path, dict(device_settings_readback=None), notices.append)
     evidence.delivery(raw, record(0), "running")
@@ -42,7 +43,7 @@ def test_failed_capture_keeps_host_timing_and_bounded_raw_but_no_scan(tmp_path, 
 
 def test_event_limit_retains_a_footer_and_does_not_write_unindexed_raw(tmp_path, monkeypatch):
     monkeypatch.setattr(module, "MAX_EVENTS", 1)
-    notices = []
+    notices: list[str] = []
     evidence = module.CaptureEvidence(tmp_path, {}, notices.append)
     evidence.event("extra", arbitrary=1)
     evidence.delivery(bytes(EXPECTED_FRAME_BYTES), record(), "lost")
@@ -61,7 +62,7 @@ def test_existing_journal_is_never_replaced(tmp_path):
     first.close()
     path = tmp_path / "diagnostics" / module.JOURNAL_NAME
     before = path.read_bytes()
-    notices = []
+    notices: list[str] = []
     second = module.CaptureEvidence(tmp_path, {}, notices.append)
     second.delivery(bytes(EXPECTED_FRAME_BYTES), record(), "lost")
     second.close()
@@ -70,16 +71,16 @@ def test_existing_journal_is_never_replaced(tmp_path):
 
 
 def test_raw_write_failure_is_visible_and_does_not_raise_from_callback(tmp_path, monkeypatch):
-    notices = []
+    notices: list[str] = []
     evidence = module.CaptureEvidence(tmp_path, {}, notices.append)
-    original = module.Path.open
+    original = Path.open
 
     def failed(path, *args, **kwargs):
         if path.suffix == ".raw":
             raise OSError("synthetic disk full")
         return original(path, *args, **kwargs)
 
-    monkeypatch.setattr(module.Path, "open", failed)
+    monkeypatch.setattr(Path, "open", failed)
     evidence.delivery(bytes(EXPECTED_FRAME_BYTES), record(), "lost")
     evidence.close()
     assert evidence.failed and evidence.closed
@@ -88,7 +89,7 @@ def test_raw_write_failure_is_visible_and_does_not_raise_from_callback(tmp_path,
 
 
 def test_nonfinite_evidence_is_refused_without_relaxing_json(tmp_path):
-    notices = []
+    notices: list[str] = []
     evidence = module.CaptureEvidence(tmp_path, {}, notices.append)
     evidence.event("invalid", value=float("nan"))
     evidence.close()

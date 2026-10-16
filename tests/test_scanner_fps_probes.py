@@ -99,7 +99,8 @@ def test_timing_main_restores_on_capture_success_exception_and_interrupt(
         ["probe", "--execute", "--timings", "10000", "--frames", "16", "--output", str(output)],
     )
     device = dict(frame_time=20000, exposure_time=20000, auto_expo_mode=0)
-    closed, writes = [], []
+    closed: list[int] = []
+    writes: list[tuple[int, int]] = []
     monkeypatch.setattr(timing, "resolve_serial", lambda: "test-scanner")
     monkeypatch.setattr(
         timing, "resolve_capture_node", lambda _: (SimpleNamespace(node_path="fake"), None)
@@ -195,7 +196,7 @@ def test_acquisition_hashes_complete_frames_after_stream_closes(timing, monkeypa
     probe = importlib.import_module("scanner_fps_probe")
     record = probe.FrameRecord(0, 0, 0, 8, 1.0, None, True)
     second = probe.FrameRecord(1, 1, 1, 8, 1.1, 100.0, True)
-    closed = []
+    closed: list[bool] = []
     raw = struct.pack("<4H", 0, 42, 1234, 65535)
     real_hash = probe.hashlib.sha256
 
@@ -253,7 +254,7 @@ def test_motion_preserves_payloads_and_monotonic_times_after_stop_even_on_failur
     timing, monkeypatch, tmp_path, failure, frames, duration
 ):
     probe = importlib.import_module("scanner_fps_probe")
-    closed = []
+    closed: list[bool] = []
     raw = struct.pack("<4H", 0, 42, 1234, 65535)
     records = [
         probe.FrameRecord(i, i, 0, 8, 10 + i * 0.2, None if i == 0 else 200, True) for i in range(2)

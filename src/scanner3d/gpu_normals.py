@@ -87,8 +87,15 @@ class GpuNormals:
 
     def __init__(self, *, surface: Any = None) -> None:
         import numpy as np
-        from OpenGL import GL  # type: ignore[import-untyped]
-        from OpenGL.GL.shaders import compileProgram, compileShader  # type: ignore[import-untyped]
+
+        # PyOpenGL is the optional ``gpu`` extra and ships no types: not found in the locked
+        # development environment, found but untyped where the extra is installed.
+        # ``unused-ignore`` lets the one comment serve both.
+        from OpenGL import GL  # type: ignore[import-not-found, import-untyped, unused-ignore]
+        from OpenGL.GL.shaders import (  # type: ignore[import-not-found, import-untyped, unused-ignore]
+            compileProgram,
+            compileShader,
+        )
         from PySide6.QtGui import (
             QGuiApplication,
             QOffscreenSurface,

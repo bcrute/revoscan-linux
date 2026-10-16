@@ -2,6 +2,7 @@
 
 import importlib
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -38,7 +39,7 @@ def test_baseline_requires_its_own_clean_quiet_predecessor(soak):
     soak.validate_stage(300, None, 20000)
     previous = predecessor(soak)
     soak.validate_stage(900, previous, 20000)
-    changes = [
+    changes: list[dict[str, Any]] = [
         dict(quiet_after_stop=False),
         dict(first_transport_fault={"errno": 71}),
         dict(post_restore_usb={}),

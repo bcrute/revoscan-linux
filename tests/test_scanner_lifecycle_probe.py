@@ -92,7 +92,7 @@ def test_lifecycle_sequence_and_bounded_restoration(
         probe, "resolve_capture_node", lambda serial: (SimpleNamespace(node_path="fake"), None)
     )
     monkeypatch.setattr(probe.os, "open", lambda *args: 920)
-    closed = []
+    closed: list[int] = []
     monkeypatch.setattr(probe.os, "close", closed.append)
     monkeypatch.setattr(probe.fcntl, "ioctl", lambda *args: 0)
     monkeypatch.setattr(probe, "gain", lambda fd: (24, "synthetic gain log"))
@@ -312,8 +312,15 @@ def usb_tree(probe, monkeypatch, tmp_path):
 
 
 def test_usb_lease_exact_read_only_unclaimed_and_released_after_v4l2(probe, monkeypatch, usb_tree):
-    opened, closed, phases = [], [], []
-    monkeypatch.setattr(probe.os, "open", lambda *args: opened.append(args) or 930)
+    opened: list[tuple[object, ...]] = []
+    closed: list[int] = []
+    phases: list[tuple[str, float, int]] = []
+
+    def open_node(*args):
+        opened.append(args)
+        return 930
+
+    monkeypatch.setattr(probe.os, "open", open_node)
     monkeypatch.setattr(probe.os, "close", closed.append)
     monkeypatch.setattr(
         probe.os,
@@ -353,7 +360,7 @@ def test_usb_lease_refuses_ambiguous_or_wrong_identity(probe, monkeypatch, usb_t
 
 @pytest.mark.parametrize("failure", ["identity_change", "wrong_rdev", "regular_file", "observe"])
 def test_usb_lease_closes_on_failure(probe, monkeypatch, usb_tree, failure):
-    closed = []
+    closed: list[int] = []
     monkeypatch.setattr(probe.os, "open", lambda *args: 930)
     monkeypatch.setattr(probe.os, "close", closed.append)
 

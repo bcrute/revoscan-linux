@@ -203,7 +203,7 @@ def test_normal_provider_is_scoped_cached_and_thread_local():
 
 
 def test_gpu_initialization_failure_keeps_cpu_and_reports_reason():
-    messages = []
+    messages: list[str] = []
     with (
         patch.object(gpu_normals, "GpuNormals", side_effect=RuntimeError("no GL")),
         gpu_normals.live_normals(None, messages.append),
@@ -232,7 +232,7 @@ def test_gpu_dispatch_failure_falls_back_once_and_closes():
             self.closed = True
 
     fake = FakeGpu()
-    messages = []
+    messages: list[str] = []
     with (
         patch.object(gpu_normals, "GpuNormals", return_value=fake),
         gpu_normals.live_normals(None, messages.append),

@@ -7,6 +7,7 @@ test_gui_reconstruct_export and test_gui_preview_provenance.
 
 from __future__ import annotations
 
+import time
 from pathlib import Path
 from typing import cast
 from unittest.mock import Mock
@@ -111,7 +112,10 @@ def test_new_capture_clears_a_previous_reconstructed_surface(
     window = CaptureWindow(frames=8)
     window._show_coverage(published(surface=True, kind=SurfaceKind.RECONSTRUCTED_TSDF))
     window._toggle_surface(True)
-    assert window._cloud.show_surface
+    # Read into a local: asserting on the attribute itself would narrow it to True for
+    # the rest of the test, and the capture below is what must clear it.
+    showing_before = window._cloud.show_surface
+    assert showing_before
     before = len(window._cloud.surfaces)
     stream_kernel(frames(8))
     alignments(set())
@@ -139,7 +143,7 @@ def test_point_model_refreshes_remain_duty_limited(
     # Deterministic time: each model build advances the clock by one second.
     # No test depends on how quickly a real CPU renders the fixture.
     now = [100.0]
-    monkeypatch.setattr(gui.time, "monotonic", lambda: now[0])
+    monkeypatch.setattr(time, "monotonic", lambda: now[0])
     original = gui._live_snapshot
 
     def expensive(*args, **kwargs):

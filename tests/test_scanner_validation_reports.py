@@ -5,6 +5,7 @@ import importlib
 import json
 from pathlib import Path
 from types import SimpleNamespace
+from typing import Any
 
 import pytest
 
@@ -29,7 +30,7 @@ def test_actual_best_pair_is_used_instead_of_median_lag(
     for i in (0, 3, 5) if dense else (0, 5):
         Path(inputs[i]["path"]).write_bytes(raw)
     identity = dict(rotation=[[1, 0, 0], [0, 1, 0], [0, 0, 1]], translation=[0, 0, 0])
-    record = dict(
+    record: dict[str, Any] = dict(
         diagnostic_scene=True,
         diagnostic_reference_profile="retention64",
         tracking_policy={"max_keyframes": 64},
@@ -108,7 +109,7 @@ def test_dense_revisit_inconclusive_does_not_inherit_sparse_pass(revisit, tmp_pa
         path = tmp_path / f"frame_{i:04d}.raw"
         path.write_bytes(raw)
         rows.append(dict(path=str(path), sha256=hashlib.sha256(raw).hexdigest()))
-    record = dict(
+    record: dict[str, Any] = dict(
         capture=str(tmp_path),
         depth_band=dict(near=60, far=300),
         input_frames=rows,
