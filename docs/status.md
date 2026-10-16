@@ -78,17 +78,20 @@ the application never left its power-on exposure.
 The original Revopoint MINI is specified for 100 to 200 mm and up to 10 fps.
 The capture checklist had measured a 1.7x self-agreement gain at 140 mm over
 250 mm and set the median working distance at 117 mm; no capture applied it.
-The application has no distance readout, and its envelope constants (84 to
-290 mm) and default clip (60 to 300 mm) describe a range the device does not
-have. The fringe-order alias law found on 2026-09-04 (one order per 0.0054
+At the time of the audit the application had no distance readout, and its
+envelope constants (84 to 290 mm) and default clip (60 to 300 mm) described a
+range the device does not have. The same day the envelope became 100 to 200 mm
+and the exposure default 10 ms (`d7f26e5`); the clip stays 60 to 300 until every
+capture records its band and reconstruct reads it back (roadmap, Phase 1.5
+remainder). The fringe-order alias law found on 2026-09-04 (one order per 0.0054
 per mm of reciprocal depth) spans roughly 100 to 200 mm, so the phantom
 returns are what scanning beyond range looks like.
 
 Exposure is the second half. The 20 ms power-on exposure saturates white PLA
 with a fringe-periodic bias of about 0.5 mm; 10 ms cuts plane RMS from 0.41 to
 0.039 mm on the same pixels and takes delivery from 4.5 to 9 fps. The
-application config has never held `depth_exposure_ms` and no capture record
-carries one, so every application capture ran at 20 ms. The 2026-09-10
+application config had never held `depth_exposure_ms` and no capture record
+carried one, so every application capture to that day ran at 20 ms. The 2026-09-10
 full-turn test rejected 10 ms as undersized; that was an unconverged
 registration, not the exposure.
 
@@ -102,8 +105,9 @@ The plan with phases and exit criteria is [roadmap.md](roadmap.md); the
 list below is its Phase 1.5 and Phase 2 in brief. The 2026-10-15 review of
 the uncommitted code is [code-review-20261015.md](code-review-20261015.md).
 
-1. Set `depth_exposure_ms = 10` under `[captures]`, place the cue ball and the
-   printed platform at 120 to 150 mm, and capture both on the turntable.
+1. With the 10 ms default (since 2026-10-15; the window's exposure path is
+   fake-tested only, so have the replug procedure at hand), place the cue ball
+   and the printed platform at 120 to 150 mm, and capture both on the turntable.
    Compare per-frame noise, valid-pixel fraction and tracking survival against
    the existing 200+ mm captures before touching any registration code.
 2. Add a distance readout beside the rotation-speed readout in the

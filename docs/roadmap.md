@@ -67,8 +67,8 @@ asked to.
 | --- | --- | --- |
 | ruff check | green | green |
 | ruff format | 32 files (31 already at the parent) | green (done, `a37173b`) |
-| mypy strict | 289 errors in 41 files (284 at the parent) | 0 |
-| pytest on the fleet | 213 failed, 192 errors (217 and 189 at the parent) | 0 failed, 0 errors |
+| mypy strict | 289 errors in 41 files (284 at the parent) | 0 (done, `d2b8bf2`) |
+| pytest on the fleet | 213 failed, 192 errors (217 and 189 at the parent) | 0 failed, 0 errors (done: 5314 passed, 37 skipped at `b3e741d`) |
 
 ### 1.2 Make the suite portable
 
@@ -145,13 +145,22 @@ group:
 - A distance readout (median depth of the valid pixels) beside the rotation
   readout, coloured against the working range.
 - Envelope constants and the default clip set to the measured range
-  (today 84 to 290 mm and 60 to 300 mm against a 100 to 200 mm sensor).
-- `depth_exposure_ms = 10` as the documented default in the configuration;
-  the application's exposure path has been fake-tested only, so the first
-  live 10 ms capture from the application is a Phase 2 step with the owner
-  present and the replug procedure at hand.
+  (84 to 290 mm and 60 to 300 mm on 2026-10-15 against a 100 to 200 mm
+  sensor). Envelope done (`d7f26e5`, 100 to 200). The clip waits: sweeps
+  and adopted captures record no band and nothing reads a recorded one
+  back, so a smaller default would silently re-clip every existing capture.
+  Remainder, in order: record `capture.depth_band` in every capture block;
+  reconstruct reads it (flag, then recorded, then config, then 60 to 300
+  for captures that record none); then the far clip follows the recipe,
+  with the value itself decided on Phase 2 captures.
+- 10 ms as the default exposure for the window and `scanner3d sweep`
+  (`d7f26e5`; `depth_exposure_ms = 20` or `--exposure-ms 20` keeps the
+  power-on exposure and sends no control). The application's exposure path
+  has been fake-tested only, so the first live 10 ms capture from the
+  application is a Phase 2 step with the owner present and the replug
+  procedure at hand.
 - capture-guide.md states the recipe: subject at 120 to 150 mm, 10 ms,
-  empty or black background.
+  empty or black background (done, `d7f26e5`).
 
 ### 1.6 Exit and tag
 
@@ -217,7 +226,8 @@ guide and status page updated; tag `working-v1`.
   (`4dae434`). The USB-ownership family's 196 fleet failures were the fakes
   returning the literal descriptor 7, which `identity_drift` fstats: the
   fakes now open the stand-in node (`5d9abb7`). The 3.14.4 hypothesis held
-  for test_geometry only.
+  for test_geometry only. The full suite on the fleet at `b3e741d`: 5314
+  passed, 37 skipped, 0 failed, 0 errors, 29 minutes on heavy.
 - 2026-10-15, Phase 1.3 decisions, all under tag
   `backup/20261015-pre-baseline`: deleted rgb_project, coverage_view,
   support, keyframe, texture and the orphans they left (`fa6a665`); the
@@ -237,7 +247,14 @@ guide and status page updated; tag `working-v1`.
   refinement seams (`6ecae4e`), item 5 `--frames` and the error-path record
   (`3910695`), item 6 readiness (`f0a3030`: the review's "one open loss
   anywhere" was a misreading; the real defect was piece-closed losses not
-  counted, which refused honest hand-held captures). In progress: item 3
-  turntable convergence and observability, item 4 and the latch and Stop
-  wait in the GUI. Not started: the executor and dead handlers (item 6
-  remainder), item 7 (deferred to Phase 3 by design).
+  counted, which refused honest hand-held captures); item 4 and the latch
+  and Stop wait in the GUI (`6af2e39`: the capture ending goes to its own
+  project, Stop is honoured while waiting, the replug hold persists across
+  restarts); item 3 turntable convergence, divergence and observability
+  with the odd-frame pairing made visible (`8282b83`; the arithmetic is
+  unchanged where nothing is held, early stop exists but is off, and
+  `as_reconstruction().converged` still reflects the model rounds only).
+  Item 7 is deferred to Phase 3 by design.
+- 2026-10-15, Phase 1.1 mypy: 0 errors on the whole tree (`d2b8bf2`).
+- 2026-10-15, Phase 1.5: 10 ms default, 100 to 200 mm envelope, the recipe
+  in the capture guide (`d7f26e5`); the clip remainder is recorded above.
