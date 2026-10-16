@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
+from typing import cast
 
 import pytest
 
@@ -12,7 +13,7 @@ pytest.importorskip("PySide6")
 from scanner3d import gui
 from scanner3d.capture_sequence import FRAME_GLOB, TRACKING_LOSS_RECORD_NAME
 from scanner3d.gui import ScannerWindow
-from scanner3d.project import PROJECT_NAME, read_project
+from scanner3d.project import PROJECT_NAME, adopt_capture, read_project
 from scanner3d.reconstruction_export import OUTPUT_PREFIX, RECORD_NAME
 from tests.fake_v4l2 import stream_kernel, stream_node, whole_frame
 from tests.gui_harness import (
@@ -106,6 +107,88 @@ def test_the_folder_decides_that_tracking_was_lost(
     assert project.capture["frames_written"] == len(list(folder.glob(FRAME_GLOB)))
     assert project.capture["frames_written"] >= 1
     assert "reconstructable_frames" in project.capture  # left from the clean finish
+
+
+def test_stopping_a_reconstruction_writes_no_capture_ending_into_any_project(
+    tmp_path: Path, monkeypatch, clouds: list[int], stream_kernel
+) -> None:
+    """Capture A, reconstruct B, Stop: neither project file is touched (review item 7).
+
+    The window's project path is B's by then, and its capture folder and
+    tracking loss are still A's. Stop used to answer as though a capture had
+    been stopped: B's project file got ``stopped_early``, A's frame counts and
+    A's ``tracking_lost``, and the report quoted A's frames as the ones just
+    stopped. A reconstruction that is stopped has ended no capture.
+    """
+    window = CaptureWindow(frames=3, decimate=2, depth_near=90, depth_far=210)
+    stream_kernel([whole_frame(index) for index in range(3)])
+    monkeypatch.setattr(
+        ScannerWindow, "_capture_target", lambda self: _fresh(tmp_path), raising=True
+    )
+    start_capture(window)
+    scan_a = cast(Path, window._capture_dir)
+    project_a = scan_a / PROJECT_NAME
+    scan_b = capture_of(tmp_path, frames=4)
+    project_b = adopt_capture(scan_b)
+    before_a, before_b = project_a.read_bytes(), project_b.read_bytes()
+    assert read_project(project_a).capture["stopped_early"] is False
+    # What the last capture leaves in the window, and a Stop that is not its own.
+    window._tracking_loss = "tracking was lost at frame 3"
+    window.worker.cancel()
+    mark = len(window.logged)
+
+    start_reconstruct(window, scan_b, monkeypatch)
+
+    assert window.stopped == 1 and window._capturing is False
+    assert window._project_path == project_b
+    assert project_a.read_bytes() == before_a
+    assert project_b.read_bytes() == before_b
+    said = window.logged[mark:]
+    assert any(line.startswith("Reconstruction stopped.") for line in said)
+    assert not [line for line in said if "frames were already written" in line]
+    assert not [line for line in said if line.startswith("Stopped.")]
+    assert window._scan_status_title.text == "RECONSTRUCTION STOPPED"
+
+
+def test_a_capture_is_ended_in_its_own_project_whatever_the_window_points_at_by_then(
+    tmp_path: Path, monkeypatch, clouds: list[int], stream_kernel
+) -> None:
+    """The ending goes to the folder and project file the capture was started with.
+
+    The window's two fields are moved to another scan while the capture runs -
+    what Reconstruct does to ``_project_path`` - and the Stop that follows must
+    still land in the capture's own project file, with the capture's own frames.
+    """
+    window = CaptureWindow(frames=5, decimate=1, depth_near=90, depth_far=210)
+    stream_kernel([whole_frame(index) for index in range(5)])
+    monkeypatch.setattr(
+        ScannerWindow, "_capture_target", lambda self: _fresh(tmp_path), raising=True
+    )
+    other = capture_of(tmp_path, frames=2)
+    other_project = adopt_capture(other)
+    before_other = other_project.read_bytes()
+
+    def moved_then_stopped(saved: int) -> None:
+        if saved == 2:
+            window._project_path = other_project
+            window._capture_dir = other
+            window._stop()
+
+    window.worker.saved.connect(moved_then_stopped)
+
+    start_capture(window)
+
+    folder = _fresh(tmp_path)
+    written = len(list(folder.glob(FRAME_GLOB)))
+    assert window.stopped == 1 and written >= 2
+    project = read_project(folder / PROJECT_NAME)
+    assert project.capture["stopped_early"] is True
+    assert project.capture["frames_written"] == written
+    assert project.capture["reconstructable_frames"] == gui._frame_counts(folder).frames
+    assert other_project.read_bytes() == before_other
+    assert f"Stopped. {gui._frame_counts(folder).frames} frames were already written" in (
+        window.report
+    )
 
 
 def _fresh(tmp_path: Path) -> Path:

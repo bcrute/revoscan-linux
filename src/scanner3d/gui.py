@@ -113,6 +113,7 @@ from __future__ import annotations
 
 import json
 import math
+import os
 import re
 import sys
 import threading
@@ -120,9 +121,11 @@ import time
 import traceback
 from collections.abc import Callable, Mapping, Sequence
 from concurrent.futures import CancelledError, Executor, Future, ThreadPoolExecutor
+from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
+from datetime import UTC, datetime
 from pathlib import Path
-from typing import TYPE_CHECKING, Final, cast
+from typing import TYPE_CHECKING, Any, Final, cast
 
 import numpy as np
 from PySide6.QtCore import Qt, QThread, Signal
@@ -149,7 +152,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from scanner3d import preparation
+from scanner3d import depth_exposure, preparation
 from scanner3d.cadence import REFUSAL_REASON, CadenceController
 from scanner3d.capture_sequence import (
     FRAME_GLOB,
@@ -188,6 +191,8 @@ from scanner3d.depth_exposure import (
     TIMINGS_US,
     DepthExposureRefused,
     DepthExposureSession,
+    DeviceSeams,
+    IdentityWitness,
     Restoration,
     UsbIdentityUnavailable,
 )
@@ -391,8 +396,16 @@ EXPOSURE_ACKNOWLEDGE_TOOLTIP: Final = (
     "Press this only after unplugging the scanner and plugging it back in.\n\n"
     "Power-cycling is what returns its exposure to the 20 ms it starts with.\n"
     "Nothing is sent to the scanner to check: a 20 ms capture reads nothing\n"
-    "from it, which is exactly why captures are held until you say so."
+    "from it, which is exactly why captures are held until you say so.\n\n"
+    "The hold is remembered across restarts. This button only looks at the USB\n"
+    "bus: it releases the hold once the scanner is attached and has been\n"
+    "enumerated again since the failure, and refuses if it has not been."
 )
+
+#: The file that carries a failed restoration across restarts, beside the config
+#: file: the one per-user place this application already keeps state.
+EXPOSURE_LATCH_NAME: Final = "depth-exposure-latch.json"
+EXPOSURE_LATCH_SCHEMA: Final = 1
 
 #: The banner a failed restoration raises above the views. The error colour of
 #: the status card, and larger, because the next capture's frames are what is
@@ -420,6 +433,11 @@ COLOUR_THREAD_NAME: Final = "colour-pump"
 #: preview's own teardown can take a colour grab's 8 s capture deadline plus
 #: :data:`COLOUR_STOP_TIMEOUT_S`, so this outlasts both.
 PREVIOUS_STREAM_CLOSE_S: Final = 20.0
+
+#: How long a wait the operator can cut short sleeps between looks at Stop. A
+#: quarter of a second answers Stop at once as far as a person can tell, and is
+#: a twenty-fourth of the longest wait it slices: the six-second quiet window.
+STOP_POLL_S: Final = 0.25
 
 #: How long closing the window waits for a capture that shortened the exposure
 #: to put it back: the stream noticing the stop, the restore and its readback
@@ -2217,6 +2235,376 @@ def _colour_grabber_running() -> bool:
     )
 
 
+#: The check that makes the quiet window's waiting answerable to Stop, or
+#: ``None`` while nothing may interrupt it. Armed by
+#: :meth:`ScannerWindow._prepare_depth_exposure` around ``session.prepare()``
+#: and by nothing else: the same witnesses run the session's quiet boundary
+#: after the stream has closed, and a Stop must never cut short the restore
+#: that the Stop has itself made necessary. A context variable rather than a
+#: flag on the session, so it belongs to the worker thread that armed it.
+_STOP_CHECK: ContextVar[Callable[[], None] | None] = ContextVar("exposure_stop_check", default=None)
+
+
+def _look_for_stop() -> None:
+    """Raise :class:`Stopped` when the armed check says the operator pressed Stop."""
+    check = _STOP_CHECK.get()
+    if check is not None:
+        check()
+
+
+def _wait_unless_stopped(worker: Worker, finished: Callable[[int], bool], limit_s: float) -> bool:
+    """Wait up to ``limit_s`` for ``finished``, one :data:`STOP_POLL_S` at a time. WORKER THREAD.
+
+    ``finished`` is a Qt-style ``wait(msec)``: True once what it waits for has
+    happened, False when the slice it was given ran out. A plain
+    ``wait(20000)`` does not hear Stop for its whole length; this asks the same
+    question in short slices and looks at the worker before each.
+
+    Returns True when ``finished`` did, and False when the budget ran out or
+    the operator had pressed Stop: the caller's next ``worker.check()`` tells
+    the two apart, and raises for Stop first. The budget is a count of slices,
+    so a stand-in whose ``wait`` returns at once is asked as many times as the
+    budget allows instead of being spun on a clock.
+    """
+    for _ in range(max(1, math.ceil(limit_s / STOP_POLL_S))):
+        if worker.cancelled:
+            return False
+        if finished(round(STOP_POLL_S * 1000)):
+            return True
+    return False
+
+
+class _StoppableWitness:
+    """A USB identity witness whose observing Stop can cut short. WORKER THREAD.
+
+    Wraps whatever :attr:`DeviceSeams.witness` built and is that witness for
+    everything but ``observe``: ``report`` is the inner witness's own dict, and
+    any other attribute is the inner witness's too. While :data:`_STOP_CHECK` is
+    armed, ``observe`` is taken in :data:`STOP_POLL_S` slices with a look at
+    Stop before each and after the last. Otherwise it passes straight through,
+    unchanged, so the observation that follows a stream closing still runs to
+    its end whatever was pressed.
+
+    A sliced pass takes one reading more per slice than an unbroken one, since
+    each slice opens with a reading. That is a few more sysfs reads, and it
+    changes nothing the quiet window judges: it looks only at the last
+    seconds' worth.
+    """
+
+    def __init__(self, inner: IdentityWitness) -> None:
+        self._inner = inner
+        self.report: dict[str, Any] = inner.report
+
+    def observe(self, phase: str, seconds: float) -> None:
+        check = _STOP_CHECK.get()
+        if check is None:
+            self._inner.observe(phase, seconds)
+            return
+        slices = max(1, math.ceil(seconds / STOP_POLL_S))
+        for _ in range(slices):
+            check()
+            self._inner.observe(phase, seconds / slices)
+        check()
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._inner, name)
+
+
+def _stop_aware_seams(seams: DeviceSeams) -> DeviceSeams:
+    """``seams`` with the quiet window's waiting made answerable to Stop.
+
+    The six seconds before a session's first control are sysfs only: nothing
+    is sent in them, so a Stop has nothing to wait for. The window lives in
+    :mod:`scanner3d.depth_exposure`, which gives a Stop no way in, so this
+    supplies the seams instead. The witnesses it builds observe in slices, and
+    each quiet boundary looks at Stop before it starts and after it ends -
+    which also covers a boundary that does not observe through its witness.
+    None of it acts until :data:`_STOP_CHECK` is armed.
+    """
+    build_witness = seams.witness
+    quiet_boundary = seams.quiet_stop
+
+    def witness(serial: str) -> IdentityWitness:
+        return _StoppableWitness(build_witness(serial))
+
+    def quiet_stop(settled: Any) -> None:
+        _look_for_stop()
+        quiet_boundary(settled)
+        _look_for_stop()
+
+    return replace(seams, witness=witness, quiet_stop=quiet_stop)
+
+
+@dataclass(frozen=True, slots=True)
+class UsbPlace:
+    """Where a scanner sat on the USB bus: its bus, its device number and its port.
+
+    The device number is what changes when the scanner is enumerated again.
+    That happens after a replug, and also after every stream close - which is
+    why nothing in this application opens a stream while the hold stands.
+    """
+
+    bus: int
+    devnum: int
+    usb_path: str
+
+
+@dataclass(frozen=True, slots=True)
+class PlaceLookup:
+    """Where the scanner is now, or why that is not one answer."""
+
+    place: UsbPlace | None
+    reason: str = ""
+
+
+@dataclass(frozen=True, slots=True)
+class ExposureLatch:
+    """A restoration that could not be verified, as it is kept on disk.
+
+    The scanner keeps a shorter exposure until it loses power, and a 20 ms
+    capture reads nothing that would notice. So the hold that follows a failed
+    restoration has to outlive the window that raised it (code review
+    2026-10-15, item 10): this is that hold, written when it is raised and
+    removed when the operator acknowledges it with the scanner seen to have
+    been enumerated again.
+    """
+
+    #: The operator's sentence, which is also the banner's text.
+    message: str
+    #: The scanner that may still be at the shorter exposure, when known.
+    serial: str | None = None
+    exposure_us: int | None = None
+    #: UTC, ``YYYY-MM-DDTHH:MM:SSZ``.
+    latched_at: str | None = None
+    #: The capture folder whose restoration failed, when there was one.
+    capture: str | None = None
+    #: Where that scanner was on the bus when the hold was raised. The
+    #: acknowledgement is refused while it is still there. ``None`` when it was
+    #: not one answer - the scanner had gone, or two were attached.
+    place: UsbPlace | None = None
+
+    def as_json(self) -> dict[str, object]:
+        return {
+            "schema_version": EXPOSURE_LATCH_SCHEMA,
+            "message": self.message,
+            "serial": self.serial,
+            "exposure_us": self.exposure_us,
+            "latched_at": self.latched_at,
+            "capture": self.capture,
+            "place": None
+            if self.place is None
+            else {
+                "bus": self.place.bus,
+                "devnum": self.place.devnum,
+                "usb_path": self.place.usb_path,
+            },
+        }
+
+
+def exposure_latch_path() -> Path:
+    """Where the hold is kept: beside the config file. Not created, and need not exist."""
+    return config_path().parent / EXPOSURE_LATCH_NAME
+
+
+def _utc_stamp() -> str:
+    return datetime.now(UTC).isoformat(timespec="seconds").replace("+00:00", "Z")
+
+
+def save_exposure_latch(latch: ExposureLatch) -> Path:
+    """Write the hold so that the file is whole or absent, and say where. May raise OSError."""
+    target = exposure_latch_path()
+    target.parent.mkdir(parents=True, exist_ok=True)
+    temporary = target.with_name(f".{target.name}.tmp")
+    try:
+        with temporary.open("w", encoding="utf-8") as handle:
+            handle.write(json.dumps(latch.as_json(), indent=2, sort_keys=True) + "\n")
+            handle.flush()
+            os.fsync(handle.fileno())
+        temporary.replace(target)
+    except BaseException:
+        temporary.unlink(missing_ok=True)
+        raise
+    return target
+
+
+def remove_exposure_latch() -> None:
+    """Delete the hold. A file that is already gone is the same fact. May raise OSError."""
+    exposure_latch_path().unlink(missing_ok=True)
+
+
+def _unreadable_latch(path: Path, why: str) -> ExposureLatch:
+    """The hold for a file that is there and cannot be understood.
+
+    A file that cannot be read still says that something put it there, and the
+    cost of holding on a wrong guess is one button press where the cost of
+    releasing on one is a scan at the wrong exposure. So it holds, says why,
+    and knows nothing about where the scanner was.
+    """
+    return ExposureLatch(
+        message=(
+            f"DEPTH EXPOSURE NOT RESTORED: {path} records that an earlier capture may have left "
+            f"the scanner at a shorter exposure, but {why}. Unplug the scanner and plug it back "
+            "in before the next capture."
+        )
+    )
+
+
+def load_exposure_latch() -> ExposureLatch | None:
+    """The hold a previous run left, or ``None`` when there is none. Never raises."""
+    path = exposure_latch_path()
+    try:
+        text = path.read_text(encoding="utf-8")
+    except FileNotFoundError:
+        return None
+    except (OSError, UnicodeDecodeError) as exc:
+        return _unreadable_latch(path, f"it could not be read ({exc})")
+    try:
+        data = json.loads(text)
+    except ValueError as exc:
+        return _unreadable_latch(path, f"it is not valid JSON ({exc})")
+    if not isinstance(data, dict):
+        return _unreadable_latch(path, "it is not a JSON object")
+    message = data.get("message")
+    if data.get("schema_version") != EXPOSURE_LATCH_SCHEMA or not isinstance(message, str):
+        return _unreadable_latch(path, "it is not a version this window writes")
+
+    def text_of(key: str) -> str | None:
+        value = data.get(key)
+        return value if isinstance(value, str) else None
+
+    exposure_us = data.get("exposure_us")
+    raw_place = data.get("place")
+    place: UsbPlace | None = None
+    if isinstance(raw_place, dict):
+        bus, devnum, usb_path = (raw_place.get(key) for key in ("bus", "devnum", "usb_path"))
+        if isinstance(bus, int) and isinstance(devnum, int) and isinstance(usb_path, str):
+            place = UsbPlace(bus, devnum, usb_path)
+    return ExposureLatch(
+        message=message,
+        serial=text_of("serial"),
+        exposure_us=exposure_us if isinstance(exposure_us, int) else None,
+        latched_at=text_of("latched_at"),
+        capture=text_of("capture"),
+        place=place,
+    )
+
+
+def _look_up_scanner(serial: str | None) -> PlaceLookup:
+    """Where the scanner is on the USB bus right now, from sysfs alone. Never raises.
+
+    ``serial`` names the scanner when it is known. Without one, a single
+    attached scanner is taken to be it, and anything else is not one answer.
+    """
+    try:
+        devices = list(find_scanners())
+    except Exception as exc:
+        return PlaceLookup(None, f"the USB bus could not be listed: {exc}")
+    if serial is not None:
+        devices = [device for device in devices if device.serial == serial]
+        if not devices:
+            return PlaceLookup(None, f"no attached scanner has serial {serial}")
+    elif not devices:
+        return PlaceLookup(None, "no scanner is attached")
+    if len(devices) != 1:
+        return PlaceLookup(
+            None, f"{len(devices)} scanners are attached and the held one cannot be told apart"
+        )
+    device = devices[0]
+    if device.bus_number is None or device.device_number is None:
+        return PlaceLookup(None, "its bus or device number could not be read")
+    return PlaceLookup(UsbPlace(device.bus_number, device.device_number, device.usb_path))
+
+
+def _replug_not_seen(latch: ExposureLatch | None) -> str | None:
+    """Why the USB bus does not show the scanner replugged, or ``None`` when it does.
+
+    The bus is all that can be asked without touching the scanner, and it
+    cannot prove a power cycle: a stream close enumerates the scanner again
+    without one. What it can refuse is the acknowledgement that nothing at all
+    has happened since - the scanner not there, or exactly where it was.
+    """
+    where = _look_up_scanner(None if latch is None else latch.serial)
+    again = f'press "{EXPOSURE_ACKNOWLEDGE_TITLE}" again'
+    if where.place is None:
+        return (
+            f"The scanner cannot be seen on the USB bus ({where.reason}). Plug it back in, give "
+            f"it a few seconds, then {again}."
+        )
+    recorded = None if latch is None else latch.place
+    if recorded is not None and where.place == recorded:
+        return (
+            "The scanner has not been unplugged since its exposure failed to restore: it is "
+            f"still on bus {recorded.bus} as device {recorded.devnum} at port "
+            f"{recorded.usb_path}, and a replug gives it a new device number. Unplug it, plug it "
+            f"back in, then {again}. If it was power-cycled some other way, delete "
+            f"{exposure_latch_path()} and restart this window."
+        )
+    return None
+
+
+def _exposure_owed_message(session: DepthExposureSession) -> str | None:
+    """The operator's sentence when the scanner may still be at the shorter exposure, else None.
+
+    ``None`` for a session that never wrote - refused, stopped or failed before
+    the first delivery, so nothing could be left behind - and for one whose
+    restoration was read back.
+    """
+    if not session.written:
+        return None
+    if session.outcome in (Restoration.IN_STREAM_VERIFIED, Restoration.POST_QUIET_RESTORED):
+        return None
+    if session.outcome is Restoration.FAILED:
+        return session.failure_message()
+    return (
+        "DEPTH EXPOSURE NOT RESTORED: the capture ended before the scanner's exposure "
+        f"could be read back. The scanner may still be at the "
+        f"{session.exposure_us / 1000:g} ms exposure until it is power-cycled: unplug "
+        "it and plug it back in before the next capture."
+    )
+
+
+def _remember_unrestored_exposure(session: object, *, still_running: bool) -> None:
+    """Leave the hold behind for the next window when this one closes owing a restore.
+
+    Called with the window going away. Nothing after that point raises the
+    banner - the capture's endings are queued to a GUI thread that will not run
+    them - so this is the only chance to remember it. Best effort: a file that
+    cannot be written is logged, there being no one left to tell.
+
+    ``still_running`` is a capture that never returned in the time it was
+    given; otherwise the session is asked what its job left.
+    """
+    serial = getattr(session, "serial", None)
+    exposure_us = getattr(session, "exposure_us", None)
+    if still_running:
+        shorter = f"{exposure_us / 1000:g} ms" if isinstance(exposure_us, int) else "shorter"
+        message: str | None = (
+            "DEPTH EXPOSURE NOT RESTORED: the window was closed before the capture could read "
+            f"the scanner's exposure back. The scanner may still be at the {shorter} exposure "
+            "until it is power-cycled: unplug it and plug it back in before the next capture."
+        )
+    elif isinstance(session, DepthExposureSession):
+        message = _exposure_owed_message(session)
+    else:
+        message = None
+    if message is None:
+        return
+    serial = serial if isinstance(serial, str) else None
+    latch = ExposureLatch(
+        message=message,
+        serial=serial,
+        exposure_us=exposure_us if isinstance(exposure_us, int) else None,
+        latched_at=_utc_stamp(),
+        place=_look_up_scanner(serial).place,
+    )
+    try:
+        written = save_exposure_latch(latch)
+    except OSError as exc:
+        LOG.error("the depth exposure hold could not be saved on closing: %s", exc)
+    else:
+        LOG.error("window closing with the exposure owed; hold saved to %s: %s", written, message)
+
+
 def _reported_exposure_control(worker: Worker, session: DepthExposureSession) -> StreamControl:
     """The session's per-delivery control, telling the operator as each step lands.
 
@@ -2279,6 +2667,25 @@ def _reported_exposure_control(worker: Worker, session: DepthExposureSession) ->
             worker.exposure_state.emit(None)
 
     return control
+
+
+@dataclass(frozen=True, slots=True)
+class CaptureRun:
+    """The capture one Start began: its own folder and its own project file.
+
+    Made once, in :meth:`ScannerWindow._start_capture`, and assigned by nothing
+    else, so every ending of that capture finds the project it belongs to. The
+    window's ``_project_path`` is not that: Reconstruct points it at whichever
+    scan it was asked to open. A Stop that arrived during a reconstruction used
+    to write the capture ending into that other scan's project file -
+    ``stopped_early``, the frame counts of the last capture's folder and
+    possibly its ``tracking_lost`` (code review 2026-10-15, item 7).
+    """
+
+    directory: Path
+    #: ``None`` when the project file could not be written; the frames are
+    #: still captured, and there is then nothing for an ending to update.
+    project_path: Path | None
 
 
 @dataclass(frozen=True, slots=True)
@@ -2639,6 +3046,11 @@ class ScannerWindow(QMainWindow):
         #: The project file of the running capture, or of the capture last
         #: reconstructed; what the reconstruct chooser opens on.
         self._project_path: Path | None = None
+        #: The capture this window last began, with the folder and project file
+        #: THAT capture owns. Only :meth:`_start_capture` assigns it, so
+        #: Reconstruct repointing ``_project_path`` cannot redirect a capture's
+        #: ending; see :class:`CaptureRun`.
+        self._capture_run: CaptureRun | None = None
         self._firmware = "reading..."
         # The heartbeat's counters. All live on the GUI thread and are written
         # only by its slots; the worker sends numbers, not state.
@@ -2718,6 +3130,11 @@ class ScannerWindow(QMainWindow):
         #: it is still at the shorter exposure - until the operator says the
         #: scanner has been power-cycled. See :meth:`_hold_captures_for_replug`.
         self._exposure_unrestored: str | None = None
+        #: The same hold as the file :func:`exposure_latch_path` names, with
+        #: where the scanner sat when it was raised. ``None`` exactly when
+        #: nothing is held (or the stand-in that set the message did not make
+        #: one).
+        self._exposure_latch: ExposureLatch | None = None
 
         self._build_toolbar()
 
@@ -2763,8 +3180,17 @@ class ScannerWindow(QMainWindow):
         # fallen back - a PySide6 with no OpenGL module at all - reports itself
         # into that panel the moment it is asked.
         self._show_viewer_backend(self._cloud.backend_description)
+        # Before anything below touches the scanner. A hold from the last run
+        # stands until the operator has replugged it, and the firmware read
+        # that would otherwise follow borrows interface 0 - and the preview that
+        # follows that opens a stream, which enumerates the scanner again and
+        # would make the replug indistinguishable from this.
+        held = ScannerWindow._restore_exposure_latch(self)
+        if held:
+            self._firmware = "not read (captures are held until the scanner is replugged)"
         self._refresh_device()
-        self._start_firmware_read()
+        if not held:
+            self._start_firmware_read()
 
     # -- construction ------------------------------------------------------
     def _register_technical_widget(self, widget: QWidget | QAction) -> None:
@@ -3405,6 +3831,10 @@ class ScannerWindow(QMainWindow):
         """
         if self._preview_worker is not None and self._preview_worker.isRunning():
             return
+        held = getattr(self, "_exposure_unrestored", None)
+        if held is not None:
+            ScannerWindow._refuse_preview_while_held(self, held)
+            return
         if hasattr(self, "_scan_statuses"):
             ScannerWindow._replace_scan_statuses(
                 self,
@@ -3467,6 +3897,27 @@ class ScannerWindow(QMainWindow):
         worker.finished_ok.connect(self._preview_end_slot(self._depth_run, self._preview_ended))
         worker.start()
         self.statusBar().showMessage("previewing - nothing is being recorded", 4000)
+
+    def _refuse_preview_while_held(self, held: str) -> None:
+        """Untick Preview and say why nothing started. GUI THREAD.
+
+        A preview opens a stream, and closing it enumerates the scanner again -
+        the very change the acknowledgement reads as the operator's replug. It
+        would also show a scanner that may still be at the shorter exposure as
+        though it were ready.
+        """
+        LOG.warning("preview not started: captures are held for a replug")
+        self._preview_action.setChecked(False)
+        # Unticking stops a preview that is not running, which puts the idle
+        # card up over the hold. Put the hold back.
+        ScannerWindow._show_exposure_hold(self, held)
+        QMessageBox.warning(
+            self,
+            "3D Scanner",
+            f"{held}\n\nThe preview was not started: it would open a stream on the scanner. "
+            f'Unplug the scanner, plug it back in, then press "{EXPOSURE_ACKNOWLEDGE_TITLE}" '
+            "above the views.",
+        )
 
     def _stop_preview(self) -> None:
         """Ask the preview to stop. Does NOT wait for it.
@@ -3928,19 +4379,35 @@ class ScannerWindow(QMainWindow):
         up - projector lit, frames flowing - is indistinguishable from the button
         having done nothing. That is exactly how it read to the owner on
         2026-08-26.
+
+        Two kinds of job end this way and only one of them is a capture. A Stop
+        that ended a RECONSTRUCTION is answered with a reconstruction stop and
+        nothing else: it used to be answered as a capture's, written into the
+        project file Reconstruct had just pointed the window at, with the frame
+        counts and the tracking loss of whichever capture came last (code review
+        2026-10-15, item 7). So whether a capture is running is read first, and
+        a capture's ending goes to the folder and project file that capture was
+        started with - see :class:`CaptureRun` - never to what the window points
+        at by now.
         """
         # Ended before the rest, so a frame the stopping capture still has in
         # flight cannot be drawn against whatever comes next.
         self._end_depth_run()
         self._busy(False)
         resume = self._consume_preview_interrupted()
+        # Read BEFORE ``_finish_progress``, which is what clears it. Only a
+        # capture that is running makes a capture ending.
+        run = getattr(self, "_capture_run", None) if self._capturing else None
         self._finish_progress()
+        if run is None:
+            ScannerWindow._reconstruction_was_stopped(self)
+            return
         if self._tracking_loss is not None:
             # The ordinary way a scan ends when the object could not be
             # brought back into view: the recovery does not give up by itself,
             # so this Stop is what ended it. The loss is on disk, the frames
             # before it are handed over by the reader, and the ending says both.
-            counts = _frame_counts(self._capture_dir)
+            counts = _frame_counts(run.directory)
             LOG.info(
                 "capture stopped by the operator while tracking was lost: %d reconstructable "
                 "frame(s), %d excluded frame(s) kept as evidence",
@@ -3948,10 +4415,10 @@ class ScannerWindow(QMainWindow):
                 counts.excluded,
             )
             self._finish_project(frames=counts.frames or None, stopped=True, tracking_lost=True)
-            self._log(_tracking_loss_epilogue(self._capture_dir, "Stopped.", counts))
+            self._log(_tracking_loss_epilogue(run.directory, "Stopped.", counts))
             self._replace_scan_statuses(_lost_ending_status(counts, self._tracking_loss))
         else:
-            counts = _frame_counts(self._capture_dir)
+            counts = _frame_counts(run.directory)
             self._finish_project(frames=counts.frames, stopped=True)
             LOG.info(
                 "capture stopped by the operator with %d reconstructable frames written and "
@@ -3984,6 +4451,33 @@ class ScannerWindow(QMainWindow):
         if resume:
             self._log("Preview was NOT restarted. Press Preview when you want the live view back.")
         ScannerWindow._report_depth_exposure_ending(self)
+
+    def _reconstruction_was_stopped(self) -> None:
+        """The operator's Stop, when what it stopped was a reconstruction. GUI THREAD.
+
+        Says so and writes nothing. A reconstruction builds its export aside and
+        renames it into place only when every file has been verified, so a
+        stopped one leaves no partial export; the captured frames and every
+        project file are exactly what they were. There is no capture ending to
+        record, no frame count of a capture to quote and no tracking loss to
+        report: the window's capture fields describe the LAST capture, which
+        this job was not.
+        """
+        LOG.info("reconstruction stopped by the operator")
+        self._log(
+            "Reconstruction stopped. The captured frames were not changed, and a stopped run "
+            "leaves no partial export."
+        )
+        self._replace_scan_statuses(
+            ScanStatus(
+                source=SCAN_STATUS_CAPTURE_SOURCE,
+                title="RECONSTRUCTION STOPPED",
+                summary="The captured frames are unchanged and no partial export was left.",
+                action="Press Reconstruct to run it again, or start another capture.",
+                severity="info",
+                priority=20,
+            )
+        )
 
     def _fail(self, text: str) -> None:
         # Before anything else, and before any preview is put back: this run is
@@ -4710,21 +5204,26 @@ class ScannerWindow(QMainWindow):
         (the number the operator watched climb), and the reader's own count -
         the frames that form one reconstructable sequence - is recorded
         separately as ``reconstructable_frames`` when there is one.
+
+        The project file is the capture's OWN - the one :class:`CaptureRun`
+        carries from the Start that began it - and not the one ``_project_path``
+        points at, which Reconstruct moves to whichever scan it was asked to
+        open. Nothing is written when no capture has begun in this window.
         """
-        if self._project_path is None:
+        run = getattr(self, "_capture_run", None)
+        if run is None or run.project_path is None:
             return
-        folder = self._capture_dir
+        folder = run.directory
         lost = tracking_lost or _has_tracking_loss_record(folder)
         fields: dict[str, object] = {"stopped_early": stopped, "tracking_lost": lost}
-        if folder is not None:
-            fields["frames_written"] = _raw_frames_on_disk(folder)
-            times = _recorded_frame_times(folder)
-            if times is not None:
-                fields[FRAME_TIMES_KEY] = times
+        fields["frames_written"] = _raw_frames_on_disk(folder)
+        times = _recorded_frame_times(folder)
+        if times is not None:
+            fields[FRAME_TIMES_KEY] = times
         if frames is not None:
             fields["reconstructable_frames"] = frames
         try:
-            update_capture(self._project_path, **fields)
+            update_capture(run.project_path, **fields)
         except (ProjectError, OSError) as exc:
             LOG.error("project file not updated: %s", exc)
 
@@ -4853,7 +5352,9 @@ class ScannerWindow(QMainWindow):
         session: DepthExposureSession | None = None
         if reason is None and serial is not None:
             try:
-                session = DepthExposureSession(exposure_us, serial)
+                session = DepthExposureSession(
+                    exposure_us, serial, seams=_stop_aware_seams(depth_exposure.live_seams())
+                )
             except ScannerError as exc:
                 reason = str(exc)
         if session is None:
@@ -4880,7 +5381,7 @@ class ScannerWindow(QMainWindow):
             if colour is not None:
                 colour.setText(COLOUR_OFF_FOR_EXPOSURE)
 
-    def _await_previous_stream_closed(self) -> None:
+    def _await_previous_stream_closed(self, worker: Worker) -> None:
         """Wait until nothing else is streaming from the scanner. WORKER THREAD ONLY.
 
         Only a capture that will send controls calls this, and it must return
@@ -4894,8 +5395,16 @@ class ScannerWindow(QMainWindow):
         wait - it sends no control, and :meth:`_await_device` already waits for
         the node it opens.
 
-        Raises :class:`~scanner3d.depth_exposure.DepthExposureRefused`, having
-        sent nothing, when either is still running at the deadline.
+        Every wait here hears Stop within :data:`STOP_POLL_S`: the two thread
+        waits are taken in slices of that length with a look at the worker
+        between them, and the colour loop looks every 50 ms. They were three
+        unbroken waits of up to 20 s each, and a Stop pressed during them was
+        not heard until the last returned (code review 2026-10-15, item 14).
+        Nothing has been sent by then, so stopping costs nothing.
+
+        Raises :class:`Stopped` when the operator presses Stop, and
+        :class:`~scanner3d.depth_exposure.DepthExposureRefused` when either is
+        still running at the deadline - having sent nothing in both cases.
         """
         deadline = time.monotonic() + PREVIOUS_STREAM_CLOSE_S
         # The startup firmware read borrows interface 0 and sends a control of
@@ -4903,15 +5412,19 @@ class ScannerWindow(QMainWindow):
         # this never waits in practice - but nothing else may be talking to
         # the scanner while the quiet window runs, and now it provably is not.
         firmware = getattr(self, "_firmware_worker", None)
-        if firmware is not None and not firmware.wait(round(PREVIOUS_STREAM_CLOSE_S * 1000)):
-            raise DepthExposureRefused(
-                "the startup firmware read had not finished, so the depth exposure was not "
-                "changed and nothing was sent to the scanner. Start the capture again"
-            )
+        if firmware is not None:
+            read_over = _wait_unless_stopped(worker, firmware.wait, PREVIOUS_STREAM_CLOSE_S)
+            worker.check()
+            if not read_over:
+                raise DepthExposureRefused(
+                    "the startup firmware read had not finished, so the depth exposure was not "
+                    "changed and nothing was sent to the scanner. Start the capture again"
+                )
         previous = getattr(self, "_previous_stream", None)
         if previous is not None:
             with timed(LOG, "waiting for the preview's streams to close", warn_after=2.0):
-                ended = previous.wait(round(PREVIOUS_STREAM_CLOSE_S * 1000))
+                ended = _wait_unless_stopped(worker, previous.wait, PREVIOUS_STREAM_CLOSE_S)
+            worker.check()
             if not ended:
                 raise DepthExposureRefused(
                     f"the preview had not closed its streams within {PREVIOUS_STREAM_CLOSE_S:.0f} "
@@ -4920,6 +5433,7 @@ class ScannerWindow(QMainWindow):
                 )
             self._previous_stream = None
         while _colour_grabber_running():
+            worker.check()
             if time.monotonic() >= deadline:
                 raise DepthExposureRefused(
                     "the colour camera was still grabbing when the capture was due to start, so "
@@ -4943,26 +5457,41 @@ class ScannerWindow(QMainWindow):
         capture that started inside that moment has sent nothing yet - that
         refusal is raised before any descriptor is opened. Every other refusal
         is final.
+
+        Stop is heard within :data:`STOP_POLL_S` for as long as the window
+        runs (:func:`_stop_aware_seams`), having opened nothing, and between
+        the two attempts. The baseline read itself, once begun, is one short
+        exchange on a descriptor that is better read through than abandoned;
+        a Stop pressed during it is honoured when it returns.
         """
+        worker.check()
         requested = f"{session.exposure_us / 1000:g} ms"
         worker.progress.emit(
             f"\nDepth exposure {requested}: waiting {QUIET_STOP_S:.0f} s for the scanner to settle "
             "after the last stream closed, then reading its timing baseline. Nothing is written "
             "until the capture's own stream is running."
         )
-        for attempt in (1, 2):
-            try:
-                session.prepare()
-                break
-            except DepthExposureRefused as exc:
-                unsettled = isinstance(exc.__cause__, UsbIdentityUnavailable)
-                if attempt == 2 or not unsettled or session.baseline is not None:
-                    raise
-                LOG.info("the scanner's identity had not settled; waiting once more: %s", exc)
-                worker.progress.emit(
-                    "\nThe scanner was still re-enumerating after the last stream closed; "
-                    "waiting once more before anything is read."
-                )
+        # Armed for exactly this call and disarmed on every way out: the same
+        # witnesses run the session's quiet boundary after the stream, which a
+        # Stop must not cut short.
+        armed = _STOP_CHECK.set(worker.check)
+        try:
+            for attempt in (1, 2):
+                worker.check()
+                try:
+                    session.prepare()
+                    break
+                except DepthExposureRefused as exc:
+                    unsettled = isinstance(exc.__cause__, UsbIdentityUnavailable)
+                    if attempt == 2 or not unsettled or session.baseline is not None:
+                        raise
+                    LOG.info("the scanner's identity had not settled; waiting once more: %s", exc)
+                    worker.progress.emit(
+                        "\nThe scanner was still re-enumerating after the last stream closed; "
+                        "waiting once more before anything is read."
+                    )
+        finally:
+            _STOP_CHECK.reset(armed)
         baseline = ", ".join(f"{key} {value}" for key, value in (session.baseline or {}).items())
         worker.progress.emit(
             f"\nTiming baseline read back as the scanner's power-on values ({baseline}); "
@@ -5040,12 +5569,9 @@ class ScannerWindow(QMainWindow):
         self._exposure_session = None
         for line in session.summary_lines():
             self._log(line)
-        if not session.written:
-            # Refused, stopped or failed before the first delivery: no setting
-            # was ever written, so there is nothing that could be left behind.
-            return None
-        if session.outcome in (Restoration.IN_STREAM_VERIFIED, Restoration.POST_QUIET_RESTORED):
-            if session.identity_unstable_after_close:
+        message = _exposure_owed_message(session)
+        if message is None:
+            if session.written and session.identity_unstable_after_close:
                 warning = (
                     "WARNING: the scanner's USB identity changed within 2 s of the final "
                     "readback's descriptor closing, which the proven sequence never showed. Its "
@@ -5054,23 +5580,51 @@ class ScannerWindow(QMainWindow):
                 LOG.warning(warning)
                 self._log(warning)
             return None
-        if session.outcome is Restoration.FAILED:
-            message = session.failure_message()
-        else:
-            message = (
-                "DEPTH EXPOSURE NOT RESTORED: the capture ended before the scanner's exposure "
-                f"could be read back. The scanner may still be at the "
-                f"{session.exposure_us / 1000:g} ms exposure until it is power-cycled: unplug "
-                "it and plug it back in before the next capture."
-            )
-        ScannerWindow._hold_captures_for_replug(self, message)
+        ScannerWindow._hold_captures_for_replug(self, message, session=session)
         return message
 
-    def _hold_captures_for_replug(self, message: str) -> None:
-        """Raise the banner, and refuse captures until the operator acknowledges it."""
+    def _hold_captures_for_replug(
+        self, message: str, *, session: DepthExposureSession | None = None
+    ) -> None:
+        """Raise the banner, keep the hold on disk, and refuse captures until it is acknowledged.
+
+        The file is what makes it a hold rather than a mood: it outlives this
+        window, so closing and reopening after a failed restore no longer lets
+        a 20 ms capture - which reads nothing from the scanner - run against a
+        scanner that may still be at 10 ms (code review 2026-10-15, item 10).
+        It records where the scanner sat on the bus, which the acknowledgement
+        is checked against. A file that cannot be written does not lift the
+        hold; it is said loudly, and the hold stands in this window only.
+        """
         LOG.error("%s", message)
         self._exposure_unrestored = message
+        serial = None if session is None else session.serial
+        run = getattr(self, "_capture_run", None)
+        latch = ExposureLatch(
+            message=message,
+            serial=serial,
+            exposure_us=None if session is None else session.exposure_us,
+            latched_at=_utc_stamp(),
+            capture=None if run is None else str(run.directory),
+            place=_look_up_scanner(serial).place,
+        )
+        self._exposure_latch = latch
         self._log("\n" + message)
+        ScannerWindow._show_exposure_hold(self, message)
+        try:
+            written = save_exposure_latch(latch)
+        except OSError as exc:
+            LOG.error("the depth exposure hold could not be saved: %s", exc)
+            self._log(
+                f"The hold could not be saved to {exposure_latch_path()} ({exc}). It stands in "
+                "this window only: if the window is closed it is forgotten, so do not capture "
+                "from this scanner again until it has been unplugged and plugged back in."
+            )
+        else:
+            LOG.info("depth exposure hold saved to %s", written)
+
+    def _show_exposure_hold(self, message: str) -> None:
+        """Put the hold in front of the operator: the banner and the status card. GUI THREAD."""
         self._exposure_alert_text.setText(message)
         self._exposure_alert.setVisible(True)
         ScannerWindow._show_scan_status(
@@ -5085,6 +5639,28 @@ class ScannerWindow(QMainWindow):
             ),
         )
 
+    def _restore_exposure_latch(self) -> bool:
+        """Raise the hold a previous run left behind. GUI THREAD, once, at startup.
+
+        Returns whether there was one. The scanner is not touched either way;
+        what the caller does next is the difference.
+        """
+        latch = load_exposure_latch()
+        if latch is None:
+            return False
+        self._exposure_unrestored = latch.message
+        self._exposure_latch = latch
+        LOG.error("depth exposure hold restored from %s: %s", exposure_latch_path(), latch.message)
+        when = "" if latch.latched_at is None else f" It was raised at {latch.latched_at}"
+        where = "" if latch.capture is None else f", after the capture in {latch.capture}"
+        self._log(
+            "A previous session left the scanner's exposure unverified"
+            f"{where}.{when}. Captures and the preview are held until the scanner has been "
+            "unplugged and plugged back in.\n" + latch.message
+        )
+        ScannerWindow._show_exposure_hold(self, latch.message)
+        return True
+
     def _acknowledge_exposure_failure(self) -> None:
         """The operator says the scanner has been unplugged and replugged. GUI THREAD.
 
@@ -5092,11 +5668,37 @@ class ScannerWindow(QMainWindow):
         the timing back to 20/20 ms; the next shorter-exposure capture reads
         the baseline and refuses anything else anyway, and a 20 ms capture
         reads nothing - which is exactly why captures wait for this.
+
+        What is looked at is the USB bus, from sysfs alone: the hold is
+        released only with the scanner attached and no longer where it was when
+        the hold was raised. That cannot prove a power cycle - a stream close
+        enumerates the scanner again too, which is why the preview is held as
+        well - but it refuses a button pressed with nothing done. The file goes
+        first: a hold that came back at the next start would be worse than one
+        that stayed.
         """
         message = self._exposure_unrestored
         if message is None:
             return
+        latch: ExposureLatch | None = getattr(self, "_exposure_latch", None)
+        refusal = _replug_not_seen(latch)
+        if refusal is None:
+            try:
+                remove_exposure_latch()
+            except OSError as exc:
+                refusal = (
+                    f"{exposure_latch_path()} could not be removed ({exc}), so the hold would "
+                    "come back the next time the window opens. Remove it by hand, then press "
+                    f'"{EXPOSURE_ACKNOWLEDGE_TITLE}" again'
+                )
+        if refusal is not None:
+            LOG.warning("depth exposure hold not released: %s", refusal)
+            self._log(f"Not acknowledged: {refusal}")
+            self.statusBar().showMessage("captures are still held", 8000)
+            QMessageBox.warning(self, "3D Scanner", f"{refusal}\n\nCaptures stay held.")
+            return
         self._exposure_unrestored = None
+        self._exposure_latch = None
         self._exposure_alert.setVisible(False)
         self._exposure_alert_text.setText("")
         LOG.warning("the operator acknowledged power-cycling the scanner after: %s", message)
@@ -5277,6 +5879,10 @@ class ScannerWindow(QMainWindow):
         self._stop_preview()
         self._preview_interrupted = was_previewing
         self._capture_dir = target
+        # Withdrawn here and made again once the project file is written below,
+        # so a capture that does not get that far is never ended against the
+        # run before it.
+        self._capture_run = None
         # Same reason as the counters below: this capture's return health is
         # measured against this capture's own frames, starting with none - and
         # the preview just stopped above may still have a frame in flight, which
@@ -5351,6 +5957,10 @@ class ScannerWindow(QMainWindow):
             capture_record["depth_exposure"] = session.record()
         self._project_path = self._write_project(target, capture_record)
         project_path = self._project_path
+        # This capture's own folder and project file, fixed now and read by
+        # every ending it can have. ``_project_path`` above is only where the
+        # reconstruct chooser opens; Reconstruct moves it, and this does not.
+        self._capture_run = CaptureRun(directory=target, project_path=project_path)
         self._log(f"Registering depths from {band.describe()} mm only.")
         if session is not None:
             self._log(
@@ -5423,7 +6033,8 @@ class ScannerWindow(QMainWindow):
                 # colour grabber's - BEFORE the quiet window that precedes the
                 # first control can begin. See the note above
                 # DEPTH_EXPOSURE_CHOICES_US for why the order is the point.
-                ScannerWindow._await_previous_stream_closed(self)
+                ScannerWindow._await_previous_stream_closed(self, worker)
+                worker.check()
             try:
                 self._await_device(serial)
             except StreamDeviceNotReady:
@@ -5447,9 +6058,11 @@ class ScannerWindow(QMainWindow):
             if session is not None:
                 # Six seconds of sysfs only, then one READ of the timing on a
                 # control descriptor - nothing is written before the stream.
-                # A Stop pressed meanwhile is honoured once it has returned,
-                # before any stream is opened, so no write is made only to be
-                # restored a frame later.
+                # A Stop pressed in the six seconds is heard within a quarter
+                # of a second, having opened nothing; one pressed during the
+                # read is honoured once it has returned. Either way before any
+                # stream is opened, so no write is made only to be restored a
+                # frame later.
                 ScannerWindow._prepare_depth_exposure(self, worker, session)
                 worker.check()
 
@@ -7401,6 +8014,9 @@ class ScannerWindow(QMainWindow):
         self._busy(False)
         interrupted = self._consume_preview_interrupted()
         self._finish_progress()
+        # This capture's own folder, as it was started with.
+        run = getattr(self, "_capture_run", None)
+        directory = None if run is None else run.directory
         # A capture can reach its full frame count with tracking still lost -
         # the 2026-08-28 sweep ran on for another 120-odd frames, and since
         # 2026-09-24 a recovery that never found the object runs on until the
@@ -7408,15 +8024,15 @@ class ScannerWindow(QMainWindow):
         # say nothing about the loss, so the loss owns this ending too: what
         # will reconstruct, what was left out, and where the evidence is.
         if self._tracking_loss is not None:
-            counts = _frame_counts(self._capture_dir)
+            counts = _frame_counts(directory)
             self._finish_project(frames=counts.frames or None, stopped=False, tracking_lost=True)
-            self._log(_tracking_loss_epilogue(self._capture_dir, "\nThe capture ended.", counts))
+            self._log(_tracking_loss_epilogue(directory, "\nThe capture ended.", counts))
             self._replace_scan_statuses(_lost_ending_status(counts, self._tracking_loss))
             ScannerWindow._report_depth_exposure_ending(self)
             return
-        counts = _frame_counts(self._capture_dir)
+        counts = _frame_counts(directory)
         self._finish_project(frames=counts.frames, stopped=False)
-        self._log(f"\nCaptured {counts.frames} frames to {self._capture_dir}")
+        self._log(f"\nCaptured {counts.frames} frames to {directory}")
         if interrupted:
             self._log(
                 "Preview was NOT restarted: the scanner is idle. Press Preview to look again."
@@ -7991,7 +8607,9 @@ class ScannerWindow(QMainWindow):
         for worker in workers:
             if worker is not None and worker.isRunning():
                 worker.cancel()
-        restoring = getattr(self, "_exposure_session", None) is not None
+        owing = getattr(self, "_exposure_session", None)
+        restoring = owing is not None
+        unfinished = False
         for worker in workers:
             if worker is not None and worker.isRunning():
                 owes = restoring and worker is self._worker
@@ -7999,10 +8617,17 @@ class ScannerWindow(QMainWindow):
                     LOG.info("waiting for the capture to put the scanner's 20 ms exposure back")
                 worker.wait(EXPOSURE_CLOSE_WAIT_MS if owes else 4000)
                 if owes and worker.isRunning():
+                    unfinished = True
                     LOG.error(
                         "the window closed before the capture could put the scanner's exposure "
                         "back; unplug the scanner and plug it back in before the next capture"
                     )
+        if restoring:
+            # Whether it finished or not: the capture's endings are queued to
+            # a GUI thread that is about to stop running them, so a restoration
+            # that failed inside this wait would otherwise never raise the
+            # banner, and the next window would not know.
+            _remember_unrestored_exposure(owing, still_running=unfinished)
 
 
 def main(argv: list[str] | None = None) -> int:
