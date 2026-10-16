@@ -278,7 +278,7 @@ outright (`20260906-171316`, 359/359 tracked, point-model builds 97 ms median
 against about 700 ms with the mesh). Median live tracking time is 120-175 ms
 a frame on CPU. Batched normal eigensolves on the RX 9070 XT through OpenGL
 compute cut tracking to about 90 ms a frame with zero pose difference against
-CPU on identical recordings (`tools/gpu_tracking_probe.py`); nearest-neighbour
+CPU on identical recordings (measured with the since-removed gpu_tracking_probe); nearest-neighbour
 offload was slower and is not used. All accelerations were held to identical
 decisions and poses on `20260828-105933` and the turntable captures; none
 widened a gate. Changing the V4L2 frame interval (15, 10, 5 fps requested)
@@ -611,8 +611,8 @@ sweep is refused only when fewer than three place.
 | --- | --- | --- | --- |
 | 2026-09 | Accepting a distinctly tighter member of tied consensus groups at once; treating a near-equal PCA extent as proof of ambiguity | both turned instability into false losses; recovery now arbitrates the tie first, the PCA extent is a warning | 20260831-202514, -175352 |
 | 2026-09-06 | Live occupancy meshing during capture | point-model builds 700 ms, 2.86 fps; removed outright | 20260906-165225, -171316 |
-| 2026-09-06 | GPU nearest-neighbour offload | slightly slower (3.16 vs 3.05 s); batched normal eigensolves kept instead | tools/gpu_tracking_probe.py reports |
-| 2026-09-06 | V4L2 frame-interval requests at 15, 10, 5 fps | delivery unchanged at 4.475 fps | tools/camera_cadence_probe.py |
+| 2026-09-06 | GPU nearest-neighbour offload | slightly slower (3.16 vs 3.05 s); batched normal eigensolves kept instead | gpu_tracking_probe reports (tool removed 2026-10-15, in tag backup/20261015-pre-baseline) |
+| 2026-09-06 | V4L2 frame-interval requests at 15, 10, 5 fps | delivery unchanged at 4.475 fps | camera_cadence_probe (tool removed 2026-10-15, in the backup tag) |
 | 2026-09-07 | Retaining 64 keyframes / 96 clouds (`retention64`) | 58.3% to 90.2% on the development recording, but 6.4% to 1.0% on the 2,703-frame recording and 76.1% to 30.8% on a fresh six-minute one | 20260907-tracking-reliability |
 | 2026-09-07 | `stable64` eviction, keyframe-first preference, no model candidate, untrimmed ICP (keep 1.0), point-to-point fitting | every one fails the 75%-within-1.5 mm dense revisit gate on at least one recording; the model candidate removed gives 0% | 20260907-tracking-reliability |
 | 2026-09-07 | 14 ms / gain 24 as a faster default | clean-reference gates met narrowly on three stationary views (edge retention 95.2-96.9%, MAD at 1.5x) but edge returns fall 18 points on a moving fringe and the revisit test at 14 ms scored 64.6%; kept as a provisional finalist, 20 ms retained | 20260907-thorough, 20260908-stopped-timing-centered, 20260908-moving-low-abba |

@@ -44,7 +44,7 @@ Details: [metric-accuracy.md](metric-accuracy.md).
   0.50 mm RMS. [registration.md](registration.md).
 - Hand-held in slow stretches, with loss recovery and scan-in-pieces whose
   joins are made offline. [tracking.md](tracking.md).
-- TSDF fusion, mesh export, texturing.
+- TSDF fusion and mesh export (no colour: nothing in the product textures a mesh).
 
 ## What does not work yet
 

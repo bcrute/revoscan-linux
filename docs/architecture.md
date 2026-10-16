@@ -54,7 +54,7 @@ Step by step:
 
 `cli.py` does not import `tracking`, `relocalize`, `multiview`, `joint_refinement` or `feature_search`; they reach the CLI through `pipeline`, `pieces` and `turntable`. `reconstruction_export` is imported only by the GUI; the CLI's `reconstruct` writes through `pipeline`, `turntable` and `pieces` with `reconstruction_readiness`.
 
-Modules imported by nothing but tests, kept for the experiments that produced them: `posegraph_lm`, `quality`, `keyframe`, `support`, `texture`, `coverage_view`, `rgb_project`, `usbmon_evidence`. `paired_capture` is reached only by the CLI's `paired-capture` command.
+Modules no product path imports but kept on purpose: `quality` and `validation` are the measurement instruments (plane, sphere and cylinder fits, dimension errors, cloud agreement) the surface-oracle CI job and the Phase 2 dimension checks use; `usbmon_evidence` is the decoder for the scanner-014 evidence that protocol-archaeology.md cites. `paired_capture` is reached only by the CLI's `paired-capture` command. The rejected experiment modules (`posegraph_lm`, `keyframe`, `support`, `texture`, `coverage_view`, `rgb_project`) were removed on 2026-10-15; tag `backup/20261015-pre-baseline` holds them.
 
 ## Where the tunables live
 

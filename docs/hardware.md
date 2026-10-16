@@ -186,7 +186,7 @@ Anything sent to the device inside that window can hang it:
 - 2026-09-08 20:01 UTC: the pocket-exposure wrapper got `EPROTO` then `ENODEV`; device 21 disconnected and enumerations 22 to 25 failed.
 - 2026-08-24 (scanner-073): a wireless probe ran an unbounded `grep -rl` on the device over a 1,000 ms channel timeout and wedged the UVC control handler (`-71 EPROTO`); `USBDEVFS_RESET` produced no re-enumeration; replug. Lesson: bound every command's runtime on the device side as well as the host's.
 
-The sequence that has never hung the unit (`depth_exposure.py`, `tools/quiet_capture.py`):
+The sequence that has never hung the unit (`depth_exposure.py`; the original `quiet_capture.py` script lives in the pocket evidence root under `/home/ben/scans/`, not in the repository):
 
 1. Open one stream and keep it open for the whole session of control writes.
 2. Write registers only through `UVCIOC_CTRL_QUERY` on the streaming file descriptor.
