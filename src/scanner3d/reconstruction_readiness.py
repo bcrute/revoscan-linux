@@ -39,7 +39,7 @@ Everything measured here is **internal consistency**. Not one number in this
 module is a dimensional accuracy result, and nothing here has seen an
 independent measurement of the object. A reconstruction this module calls ready
 can still be the wrong size, the wrong shape, or a beautiful model of the wrong
-thing - see :doc:`../docs/quality-harness` for what would and would not catch
+thing - see ``docs/registration.md`` for what would and would not catch
 that, and :data:`LIMITATIONS` for the same sentence in the record itself.
 
 Nor is it a watertightness requirement. A physical scan of one side of an
