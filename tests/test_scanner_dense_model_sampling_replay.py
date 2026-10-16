@@ -152,9 +152,11 @@ def test_changed_tracker_parameters_refuse(dense, kwargs):
         dense.DenseModelSamplingTracker(
             **(
                 dict(
-                    backend="scipy", sampling_profile="stratified-model",
+                    backend="scipy",
+                    sampling_profile="stratified-model",
                     policy=dense.EXPECTED_POLICY,
-                ) | kwargs
+                )
+                | kwargs
             )
         )
 

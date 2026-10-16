@@ -20,14 +20,24 @@ _ACTIVE: ContextVar[bool] = ContextVar("m17_voxel_normal_adapter", default=False
 
 
 def run(
-    capture: Path, output: Path, factors: Factors, *, capacity_profile: str,
-    normal_profile: str, solver_profile: str, static: bool, frames: int,
-    skip_complete: int = 0, depth_band: tuple[float, float] | None = None,
+    capture: Path,
+    output: Path,
+    factors: Factors,
+    *,
+    capacity_profile: str,
+    normal_profile: str,
+    solver_profile: str,
+    static: bool,
+    frames: int,
+    skip_complete: int = 0,
+    depth_band: tuple[float, float] | None = None,
 ) -> None:
     target, policy, source = voxel_settings(
-        capacity_profile, MODEL_PROFILE, factors, solver_profile)
+        capacity_profile, MODEL_PROFILE, factors, solver_profile
+    )
     normal_target, normal_policy, _ = normal_settings(
-        capacity_profile, normal_profile, factors, solver_profile)
+        capacity_profile, normal_profile, factors, solver_profile
+    )
     if target != normal_target or policy != normal_policy:
         raise RuntimeError("M17 component capacities disagree")
     if output.exists() or _ACTIVE.get():
@@ -37,23 +47,46 @@ def run(
     if not 100 <= frames <= 3000:
         raise ValueError("M17 requires 100..3000 original input frames")
     experiment = NormalScaleExperiment(normal_profile)
-    report: dict[str, Any] = dict(scope=__doc__, status="running",
-        quality_qualification_allowed=False, capacity_profile=capacity_profile,
-        sampling_profile=MODEL_PROFILE, normal_profile=normal_profile,
-        diagnostic_solver_profile=solver_profile, diagnostic_source_profile=source,
-        diagnostic_model_profile=None, configuration=factors.identifier,
-        diagnostic_factors=factors.as_dict(), preparation_target_points=target,
-        tracking_policy=policy.as_dict(), capture=str(capture), requested_frames=frames,
-        static=static, fit_records=experiment.records, underlying_reports=[],
-        limitations=["Unchanged component code does not guarantee the combination's geometry.",
-                     "Read original replay, model companion and outer normal companion together.",
-                     "Concurrent development timings do not qualify live speed or reliability."])
+    report: dict[str, Any] = dict(
+        scope=__doc__,
+        status="running",
+        quality_qualification_allowed=False,
+        capacity_profile=capacity_profile,
+        sampling_profile=MODEL_PROFILE,
+        normal_profile=normal_profile,
+        diagnostic_solver_profile=solver_profile,
+        diagnostic_source_profile=source,
+        diagnostic_model_profile=None,
+        configuration=factors.identifier,
+        diagnostic_factors=factors.as_dict(),
+        preparation_target_points=target,
+        tracking_policy=policy.as_dict(),
+        capture=str(capture),
+        requested_frames=frames,
+        static=static,
+        fit_records=experiment.records,
+        underlying_reports=[],
+        limitations=[
+            "Unchanged component code does not guarantee the combination's geometry.",
+            "Read original replay, model companion and outer normal companion together.",
+            "Concurrent development timings do not qualify live speed or reliability.",
+        ],
+    )
     token = _ACTIVE.set(True)
     try:
         with experiment.active():
-            voxel_replay.run(capture, output, factors, sampling_profile=MODEL_PROFILE,
-                capacity_profile=capacity_profile, solver_profile=solver_profile,
-                static=static, frames=frames, skip_complete=skip_complete, depth_band=depth_band)
+            voxel_replay.run(
+                capture,
+                output,
+                factors,
+                sampling_profile=MODEL_PROFILE,
+                capacity_profile=capacity_profile,
+                solver_profile=solver_profile,
+                static=static,
+                frames=frames,
+                skip_complete=skip_complete,
+                depth_band=depth_band,
+            )
         if not experiment.records:
             raise RuntimeError("M17 requires actual tracker fit records")
         required = {"report.json", "model-sampling-report.json"}
@@ -91,11 +124,18 @@ def main() -> None:
     parser.add_argument("--skip-complete", type=int, default=0)
     parser.add_argument("--depth-band", type=float, nargs=2)
     args = parser.parse_args()
-    run(args.capture, args.output, Factors(*args.configuration.split("-")),
-        capacity_profile=args.capacity, normal_profile=args.normal_scale,
-        solver_profile=args.mechanism, static=args.static, frames=args.frames,
+    run(
+        args.capture,
+        args.output,
+        Factors(*args.configuration.split("-")),
+        capacity_profile=args.capacity,
+        normal_profile=args.normal_scale,
+        solver_profile=args.mechanism,
+        static=args.static,
+        frames=args.frames,
         skip_complete=args.skip_complete,
-        depth_band=None if args.depth_band is None else tuple(args.depth_band))
+        depth_band=None if args.depth_band is None else tuple(args.depth_band),
+    )
 
 
 if __name__ == "__main__":

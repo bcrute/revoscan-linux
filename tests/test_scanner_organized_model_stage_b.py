@@ -378,12 +378,24 @@ def test_cli_requires_explicit_profiles(module, monkeypatch, tmp_path, absent):
     calls = []
     monkeypatch.setattr(module, "run", lambda *a, **k: calls.append((a, k)))
     args = [
-        "replay", str(tmp_path / "capture"), "--output", str(tmp_path / "output"),
-        "--capacity", "ordinary-900", "--mechanism", "centered", "--frames", "100",
-        "--radius", "5", "--maximum-weight", "1.0",
+        "replay",
+        str(tmp_path / "capture"),
+        "--output",
+        str(tmp_path / "output"),
+        "--capacity",
+        "ordinary-900",
+        "--mechanism",
+        "centered",
+        "--frames",
+        "100",
+        "--radius",
+        "5",
+        "--maximum-weight",
+        "1.0",
     ]
     required = {
-        "framing": "legacy-project", "normal-profile": "organized-confidence",
+        "framing": "legacy-project",
+        "normal-profile": "organized-confidence",
         "reverse-seed": "reverse-forward",
     }
     monkeypatch.setattr(

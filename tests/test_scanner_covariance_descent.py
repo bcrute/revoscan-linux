@@ -21,8 +21,11 @@ def module(monkeypatch):
 @pytest.mark.parametrize("nonidentity", [False, True])
 def test_analytic_full_gradient_matches_central_differences(module, angle, nonidentity):
     matched, _ = pairs_for(angle)
-    current = (Rigid.of(rotation_about_axis((1, 2, 3), 0.12).rotation, (0.4, -0.2, 0.3))
-               if nonidentity else Rigid.identity())
+    current = (
+        Rigid.of(rotation_about_axis((1, 2, 3), 0.12).rotation, (0.4, -0.2, 0.3))
+        if nonidentity
+        else Rigid.identity()
+    )
     terms = module.system(matched, current)
     assert terms["cost"] == module.objective(matched, current)
     numerical = []
@@ -31,8 +34,9 @@ def test_analytic_full_gradient_matches_central_differences(module, angle, nonid
         step = 1e-6 if component < 3 else 1e-5
         positive = module.increment(current, terms["centre"], direction, step)
         negative = module.increment(current, terms["centre"], direction, -step)
-        numerical.append((module.objective(matched, positive) -
-                          module.objective(matched, negative)) / (2 * step))
+        numerical.append(
+            (module.objective(matched, positive) - module.objective(matched, negative)) / (2 * step)
+        )
     np.testing.assert_allclose(2 * terms["half_gradient"], numerical, rtol=2e-5, atol=2e-5)
 
 
@@ -58,9 +62,15 @@ def test_known_transform_and_every_accepted_step_descends(module, angle):
 
 def test_normal_sign_and_magnitude_preserve_gradient_and_step(module):
     matched, _ = pairs_for(0.045)
-    changed = [(p, q, tuple(v * (-3 if i % 2 else 2) for v in sn),
-                tuple(v * (-2 if i % 3 else 3) for v in tn))
-               for i, (p, q, sn, tn) in enumerate(matched)]
+    changed = [
+        (
+            p,
+            q,
+            tuple(v * (-3 if i % 2 else 2) for v in sn),
+            tuple(v * (-2 if i % 3 else 3) for v in tn),
+        )
+        for i, (p, q, sn, tn) in enumerate(matched)
+    ]
     original, _ = module.descent_step(matched, Rigid.identity())
     transformed, _ = module.descent_step(changed, Rigid.identity())
     assert distance(original, transformed, [p for p, _, _, _ in matched]) < 1e-9
@@ -68,11 +78,12 @@ def test_normal_sign_and_magnitude_preserve_gradient_and_step(module):
 
 def test_rigid_coordinate_change_commutes_with_step(module):
     matched, _ = pairs_for(0.045)
-    frame = Rigid.of(rotation_about_axis((1, 2, 3), 0.71).rotation,
-                     (10000.0, -20000.0, 40000.0))
+    frame = Rigid.of(rotation_about_axis((1, 2, 3), 0.71).rotation, (10000.0, -20000.0, 40000.0))
     normal_frame = Rigid.of(frame.rotation, (0.0, 0.0, 0.0))
-    changed = [(frame.apply(p), frame.apply(q), normal_frame.apply(sn), normal_frame.apply(tn))
-               for p, q, sn, tn in matched]
+    changed = [
+        (frame.apply(p), frame.apply(q), normal_frame.apply(sn), normal_frame.apply(tn))
+        for p, q, sn, tn in matched
+    ]
     original, _ = module.descent_step(matched, Rigid.identity())
     transformed, _ = module.descent_step(changed, Rigid.identity())
     expected = frame.compose(original).compose(frame.inverse())
@@ -104,7 +115,7 @@ def test_exhaustion_preserves_all_trials_and_refuses(module, monkeypatch, cost):
     with pytest.raises(icp_plane.IcpPlaneNotAllowed, match="exhausted"):
         module.descent_step(matched, Rigid.identity(), trace=trace)
     assert len(trace["trials"]) == 16
-    assert [row["alpha"] for row in trace["trials"]] == [2.0 ** -i for i in range(16)]
+    assert [row["alpha"] for row in trace["trials"]] == [2.0**-i for i in range(16)]
     assert not any(row["accepted"] for row in trace["trials"])
     assert "covariance_cost_after" not in trace
 
@@ -119,8 +130,11 @@ def test_exact_zero_gradient_returns_actual_pose_object(module):
 
 
 def test_plane_information_refusal_not_regularized_away(module):
-    matched = [((float(x), float(y), 8.0), (float(x), float(y), 9.0),
-                (0.0, 0.0, 1.0), (0.0, 0.0, 1.0)) for x in range(5) for y in range(5)]
+    matched = [
+        ((float(x), float(y), 8.0), (float(x), float(y), 9.0), (0.0, 0.0, 1.0), (0.0, 0.0, 1.0))
+        for x in range(5)
+        for y in range(5)
+    ]
     with pytest.raises(icp_plane.IcpPlaneGeometryUnusable):
         module.descent_step(matched, Rigid.identity())
 
@@ -134,9 +148,12 @@ def test_invalid_input_refused(module, invalid):
         matched = matched[:5]
     else:
         p, q, sn, tn = matched[0]
-        matched[0] = ((float("nan"), p[1], p[2]) if invalid == "nan" else p, q,
-                      (0.0, 0.0, 0.0) if invalid == "zero_source" else sn,
-                      (0.0, 0.0, 0.0) if invalid == "zero_target" else tn)
+        matched[0] = (
+            (float("nan"), p[1], p[2]) if invalid == "nan" else p,
+            q,
+            (0.0, 0.0, 0.0) if invalid == "zero_source" else sn,
+            (0.0, 0.0, 0.0) if invalid == "zero_target" else tn,
+        )
     with pytest.raises(ValueError):
         module.descent_step(matched, Rigid.identity())
 
@@ -158,8 +175,9 @@ def test_inherited_step_records_keep_failure_and_profile(module, monkeypatch):
 @pytest.mark.parametrize("profile", ["generalized-covariance", "rotation-aware-covariance"])
 @pytest.mark.parametrize("static", [False, True])
 @pytest.mark.parametrize("failure", [False, True])
-def test_adapter_exact_delegation_and_hash_binding(module, monkeypatch, tmp_path, profile,
-                                                  static, failure):
+def test_adapter_exact_delegation_and_hash_binding(
+    module, monkeypatch, tmp_path, profile, static, failure
+):
     import hashlib
     import json
 
@@ -183,8 +201,11 @@ def test_adapter_exact_delegation_and_hash_binding(module, monkeypatch, tmp_path
             assert kwargs["diagnostic_factors"] == factors.values
             assert kwargs["skip_complete"] == 12 and kwargs["depth_band"] == (60, 300)
         experiment = adapter.scanner_solver_registry.create_experiment(profile)
-        expected_type = (adapter.GeneralizedExperiment if profile == "generalized-covariance"
-                         else adapter.RotationAwareExperiment)
+        expected_type = (
+            adapter.GeneralizedExperiment
+            if profile == "generalized-covariance"
+            else adapter.RotationAwareExperiment
+        )
         assert type(experiment) is expected_type and experiment.profile == profile
         output.mkdir()
         (output / "report.json").write_bytes(content)
@@ -194,8 +215,13 @@ def test_adapter_exact_delegation_and_hash_binding(module, monkeypatch, tmp_path
             raise RuntimeError("injected")
 
     monkeypatch.setattr(replay, "run_static" if static else "run", delegated)
-    options = dict(solver_profile=profile, static=static, frames=320,
-                   skip_complete=0 if static else 12, depth_band=None if static else (60, 300))
+    options = dict(
+        solver_profile=profile,
+        static=static,
+        frames=320,
+        skip_complete=0 if static else 12,
+        depth_band=None if static else (60, 300),
+    )
     if failure:
         with pytest.raises(RuntimeError, match="injected"):
             adapter.run(capture, output, factors, **options)
@@ -216,8 +242,9 @@ def test_adapter_exact_delegation_and_hash_binding(module, monkeypatch, tmp_path
     if not static:
         expected_reports.add(str(output / "stride-1.json"))
     assert {r["path"] for r in metadata["underlying_reports"]} == expected_reports
-    assert all(r["sha256"] == hashlib.sha256(content).hexdigest()
-               for r in metadata["underlying_reports"])
+    assert all(
+        r["sha256"] == hashlib.sha256(content).hexdigest() for r in metadata["underlying_reports"]
+    )
 
 
 @pytest.mark.parametrize("all_missing", [False, True])
@@ -283,25 +310,41 @@ def test_factory_missing_or_repeated_is_explicit_failure(module, monkeypatch, tm
 
     monkeypatch.setattr(adapter.static_replay, "run_static", delegated)
     with pytest.raises(RuntimeError):
-        adapter.run(tmp_path / "capture", tmp_path / "output",
+        adapter.run(
+            tmp_path / "capture",
+            tmp_path / "output",
             adapter.Factors("grid", "pooled", "residual"),
-            solver_profile="rotation-aware-covariance", static=True, frames=320)
+            solver_profile="rotation-aware-covariance",
+            static=True,
+            frames=320,
+        )
     assert not adapter._ACTIVE.get()
     assert adapter.scanner_solver_registry.create_experiment is adapter.ORIGINAL_FACTORY
 
 
-@pytest.mark.parametrize("base,profile,frames,skip,band", [
-    ("rank-pooled-residual", "rotation-aware-covariance", 320, 0, None),
-    ("grid-pooled-residual", "centered", 320, 0, None),
-    ("grid-pooled-residual", "rotation-aware-covariance", 319, 0, None),
-    ("grid-pooled-residual", "rotation-aware-covariance", 320, 12, None),
-    ("grid-pooled-residual", "rotation-aware-covariance", 320, 0, (60, 300)),
-])
+@pytest.mark.parametrize(
+    "base,profile,frames,skip,band",
+    [
+        ("rank-pooled-residual", "rotation-aware-covariance", 320, 0, None),
+        ("grid-pooled-residual", "centered", 320, 0, None),
+        ("grid-pooled-residual", "rotation-aware-covariance", 319, 0, None),
+        ("grid-pooled-residual", "rotation-aware-covariance", 320, 12, None),
+        ("grid-pooled-residual", "rotation-aware-covariance", 320, 0, (60, 300)),
+    ],
+)
 def test_closed_adapter_roster(module, tmp_path, base, profile, frames, skip, band):
     adapter = importlib.import_module("scanner_covariance_descent_replay")
     with pytest.raises(ValueError):
-        adapter.run(tmp_path / "capture", tmp_path / "output", adapter.Factors(*base.split("-")),
-            solver_profile=profile, static=True, frames=frames, skip_complete=skip, depth_band=band)
+        adapter.run(
+            tmp_path / "capture",
+            tmp_path / "output",
+            adapter.Factors(*base.split("-")),
+            solver_profile=profile,
+            static=True,
+            frames=frames,
+            skip_complete=skip,
+            depth_band=band,
+        )
     assert not (tmp_path / "output").exists()
 
 
@@ -320,8 +363,14 @@ def test_adapter_does_not_overwrite_or_nest(module, monkeypatch, tmp_path, guard
         monkeypatch.setattr(adapter.static_replay, "IncrementalTracker", lambda *a: None)
     try:
         with pytest.raises((ValueError, RuntimeError)):
-            adapter.run(tmp_path / "capture", output, adapter.Factors("grid", "pooled", "residual"),
-                solver_profile="rotation-aware-covariance", static=True, frames=320)
+            adapter.run(
+                tmp_path / "capture",
+                output,
+                adapter.Factors("grid", "pooled", "residual"),
+                solver_profile="rotation-aware-covariance",
+                static=True,
+                frames=320,
+            )
     finally:
         if token is not None:
             adapter._ACTIVE.reset(token)
@@ -332,12 +381,29 @@ def test_cli_preserves_true_solver_profile(module, monkeypatch, tmp_path, profil
     adapter = importlib.import_module("scanner_covariance_descent_replay")
     captured = []
     monkeypatch.setattr(adapter, "run", lambda *a, **k: captured.append((a, k)))
-    monkeypatch.setattr("sys.argv", ["replay", str(tmp_path / "capture"),
-        "--output", str(tmp_path / "output"), "--configuration", "rank-pooled-settling",
-        "--mechanism", profile, "--frames", "628", "--skip-complete", "12",
-        "--depth-band", "60", "300"])
+    monkeypatch.setattr(
+        "sys.argv",
+        [
+            "replay",
+            str(tmp_path / "capture"),
+            "--output",
+            str(tmp_path / "output"),
+            "--configuration",
+            "rank-pooled-settling",
+            "--mechanism",
+            profile,
+            "--frames",
+            "628",
+            "--skip-complete",
+            "12",
+            "--depth-band",
+            "60",
+            "300",
+        ],
+    )
     adapter.main()
     args, kwargs = captured[0]
     assert args[2].identifier == "rank-pooled-settling"
-    assert kwargs == dict(solver_profile=profile, static=False, frames=628,
-                         skip_complete=12, depth_band=(60.0, 300.0))
+    assert kwargs == dict(
+        solver_profile=profile, static=False, frames=628, skip_complete=12, depth_band=(60.0, 300.0)
+    )

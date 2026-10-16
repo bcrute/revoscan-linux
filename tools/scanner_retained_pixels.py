@@ -26,7 +26,8 @@ def settings(
     profile: str, normal: str, factors: Factors, solver: str
 ) -> tuple[int, TrackingPolicy]:
     if (
-        profile not in PROFILES or normal not in ("observe-10", "normal-20")
+        profile not in PROFILES
+        or normal not in ("observe-10", "normal-20")
         or factors.values != ("grid", "pooled", "residual")
         or solver not in ("observe-origin", "centered")
     ):
@@ -40,10 +41,13 @@ class RetainedPixelTracker(IncrementalTracker):
     def __init__(self, *, retention_profile: str, **kwargs: Any) -> None:
         super().__init__(**kwargs)
         if (
-            retention_profile not in PROFILES or self._policy != EXPECTED_POLICY
-            or self._backend != "scipy" or not self._point_to_plane
-            or self._voxel_size != 1.5 or self._max_correspondence_distance != 12.0
-            or self._keep_fraction != .8
+            retention_profile not in PROFILES
+            or self._policy != EXPECTED_POLICY
+            or self._backend != "scipy"
+            or not self._point_to_plane
+            or self._voxel_size != 1.5
+            or self._max_correspondence_distance != 12.0
+            or self._keep_fraction != 0.8
         ):
             raise ValueError("M14 requires exact declared policy and original alignment settings")
         self.retention_profile = retention_profile
@@ -54,13 +58,17 @@ class RetainedPixelTracker(IncrementalTracker):
         self, index: int, points: tuple[Point, ...], pose: Rigid, *, overlap: float, anchor: bool
     ) -> tuple[KeyframeDecision, ...]:
         if (
-            self._inside_retention or len(self.retention_records) >= 3000
+            self._inside_retention
+            or len(self.retention_records) >= 3000
             or tracking._sampled is not ORIGINAL_SAMPLED
         ):
             raise RuntimeError("M14 refuses nested admission, nonoriginal sampler or overflow")
         record: dict[str, Any] = dict(
-            status="running", profile=self.retention_profile, accepted_frame_index=index,
-            prepared_points=len(points), sampler_calls=0,
+            status="running",
+            profile=self.retention_profile,
+            accepted_frame_index=index,
+            prepared_points=len(points),
+            sampler_calls=0,
         )
         self.retention_records.append(record)
         self._inside_retention = True
@@ -68,9 +76,7 @@ class RetainedPixelTracker(IncrementalTracker):
         selected: tuple[int, ...] = ()
         replacement: tuple[Point, ...] = ()
 
-        def sampled(
-            cloud: tuple[Point, ...], limit: int, *, offset: int = 0
-        ) -> tuple[Point, ...]:
+        def sampled(cloud: tuple[Point, ...], limit: int, *, offset: int = 0) -> tuple[Point, ...]:
             nonlocal returned
             record["sampler_calls"] += 1
             if record["sampler_calls"] != 1 or cloud is not points or limit != 900 or offset != 0:
@@ -80,7 +86,8 @@ class RetainedPixelTracker(IncrementalTracker):
                 raise RuntimeError("M14 retained sample counts differ")
             returned = before if self.retention_profile == "retained-stride" else replacement
             record.update(
-                original_retained_points=len(before), returned_points=len(returned),
+                original_retained_points=len(before),
+                returned_points=len(returned),
                 proposed_retained_points=len(replacement),
                 selected_indices_sha256=hashlib.sha256(
                     ",".join(map(str, selected)).encode("ascii")

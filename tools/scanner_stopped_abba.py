@@ -36,9 +36,10 @@ def settled_window(stamps: list[float]) -> list[int]:
 
 def load_stage(path: Path, timing: int) -> tuple[np.ndarray, dict[str, Any]]:
     validity = path / "quality-validity.json"
-    if validity.exists() and json.loads(validity.read_text()).get(
-        "quality_qualification_allowed"
-    ) is not True:
+    if (
+        validity.exists()
+        and json.loads(validity.read_text()).get("quality_qualification_allowed") is not True
+    ):
         raise ValueError("Flagged scene requires a newly confirmed replacement block")
     report_bytes = (path / "report.json").read_bytes()
     report = json.loads(report_bytes)

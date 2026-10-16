@@ -226,7 +226,10 @@ def run(
         report["hooks_restored"] = experiment.hooks_restored
         if output.is_dir():
             for name in (
-                "report.json", "stride-1.json", "reverse-seed-report.json", "framing-report.json"
+                "report.json",
+                "stride-1.json",
+                "reverse-seed-report.json",
+                "framing-report.json",
             ):
                 path = output / name
                 if path.is_file():

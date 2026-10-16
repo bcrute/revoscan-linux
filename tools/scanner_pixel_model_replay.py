@@ -93,7 +93,10 @@ def run(
         with patch.object(replay, "IncrementalTracker", tracker):
             if static:
                 static_replay.run_static(
-                    capture, output, factors, diagnostic_solver_profile=solver_profile,
+                    capture,
+                    output,
+                    factors,
+                    diagnostic_solver_profile=solver_profile,
                     diagnostic_source_profile=source_profile,
                 )
             else:
@@ -136,9 +139,7 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("capture", type=Path)
     parser.add_argument("--output", type=Path, required=True)
-    parser.add_argument(
-        "--configuration", choices=("grid-pooled-residual",), required=True
-    )
+    parser.add_argument("--configuration", choices=("grid-pooled-residual",), required=True)
     parser.add_argument("--mechanism", choices=("observe-origin", "centered"), required=True)
     parser.add_argument("--model-sampling", choices=PROFILES, required=True)
     parser.add_argument("--capacity", choices=CAPACITIES, required=True)

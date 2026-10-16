@@ -11,8 +11,11 @@ from scanner3d.icp_plane import NORMAL_CACHE_MAX_POINTS
 from scanner3d.tracking import DEFAULT_POLICY, TrackingPolicy
 
 PROFILES = (
-    "observe-900", "source-1800", "prepared-1800-source-900-retained-900",
-    "prepared-1800-source-1800-retained-900", "prepared-1800-source-900-retained-1800",
+    "observe-900",
+    "source-1800",
+    "prepared-1800-source-900-retained-900",
+    "prepared-1800-source-1800-retained-900",
+    "prepared-1800-source-900-retained-1800",
 )
 ORIGINAL_SETTINGS = scanner_source_capacity.settings
 
@@ -21,8 +24,10 @@ def settings(
     profile: str, factors: Factors, solver_profile: str | None, model_profile: str | None
 ) -> tuple[int, TrackingPolicy]:
     if (
-        profile not in PROFILES or factors.values != ("grid", "pooled", "residual")
-        or solver_profile not in ("observe-origin", "centered") or model_profile is not None
+        profile not in PROFILES
+        or factors.values != ("grid", "pooled", "residual")
+        or solver_profile not in ("observe-origin", "centered")
+        or model_profile is not None
     ):
         raise ValueError("M12 requires its closed preparation/source/retention/solver roster")
     if profile in ("observe-900", "source-1800"):
@@ -34,5 +39,6 @@ def settings(
         "prepared-1800-source-1800-retained-900": (1800, 900),
         "prepared-1800-source-900-retained-1800": (900, 1800),
     }[profile]
-    return 1800, replace(DEFAULT_POLICY, candidate_source_points=source,
-                         retained_cloud_points=retained)
+    return 1800, replace(
+        DEFAULT_POLICY, candidate_source_points=source, retained_cloud_points=retained
+    )

@@ -25,8 +25,14 @@ _ACTIVE: ContextVar[bool] = ContextVar("m16_covariance_factory", default=False)
 
 
 def run(
-    capture: Path, output: Path, factors: Factors, *, solver_profile: str,
-    static: bool, frames: int, skip_complete: int = 0,
+    capture: Path,
+    output: Path,
+    factors: Factors,
+    *,
+    solver_profile: str,
+    static: bool,
+    frames: int,
+    skip_complete: int = 0,
     depth_band: tuple[float, float] | None = None,
 ) -> None:
     if factors.identifier not in BASES or solver_profile not in PROFILES:
@@ -38,19 +44,33 @@ def run(
     if not 100 <= frames <= 3000:
         raise ValueError("M16 requires 100..3000 original input frames")
     replay = static_replay if static else motion_replay
-    if (scanner_solver_registry.create_experiment is not ORIGINAL_FACTORY
-        or replay.IncrementalTracker is not IncrementalTracker):
+    if (
+        scanner_solver_registry.create_experiment is not ORIGINAL_FACTORY
+        or replay.IncrementalTracker is not IncrementalTracker
+    ):
         raise RuntimeError("M16 requires the original unpatched solver factory and tracker")
-    report: dict[str, Any] = dict(scope=__doc__, status="running",
-        quality_qualification_allowed=False, diagnostic_solver_profile=solver_profile,
-        configuration=factors.identifier, diagnostic_factors=factors.as_dict(),
-        diagnostic_model_profile=None, diagnostic_source_profile=None,
-        capture=str(capture), requested_frames=frames, static=static,
-        tracking_policy=DEFAULT_POLICY.as_dict(), preparation_target_points=900,
-        convergence_rule=factors.convergence_rule, underlying_reports=[],
-        limitations=["Descent is not physical pose accuracy or full inner optimization.",
-                     "Original replay and hash-bound companion must be read together.",
-                     "Concurrent development timings are not live performance."])
+    report: dict[str, Any] = dict(
+        scope=__doc__,
+        status="running",
+        quality_qualification_allowed=False,
+        diagnostic_solver_profile=solver_profile,
+        configuration=factors.identifier,
+        diagnostic_factors=factors.as_dict(),
+        diagnostic_model_profile=None,
+        diagnostic_source_profile=None,
+        capture=str(capture),
+        requested_frames=frames,
+        static=static,
+        tracking_policy=DEFAULT_POLICY.as_dict(),
+        preparation_target_points=900,
+        convergence_rule=factors.convergence_rule,
+        underlying_reports=[],
+        limitations=[
+            "Descent is not physical pose accuracy or full inner optimization.",
+            "Original replay and hash-bound companion must be read together.",
+            "Concurrent development timings are not live performance.",
+        ],
+    )
     calls = 0
 
     def factory(profile: str) -> SymmetricExperiment:
@@ -69,12 +89,22 @@ def run(
     try:
         with patch.object(scanner_solver_registry, "create_experiment", factory):
             if static:
-                static_replay.run_static(capture, output, factors,
-                                        diagnostic_solver_profile=solver_profile)
+                static_replay.run_static(
+                    capture, output, factors, diagnostic_solver_profile=solver_profile
+                )
             else:
-                motion_replay.run(capture, output, frames, (1,), skip_complete=skip_complete,
-                    depth_band=depth_band, diagnostic_scene=True, normals_backend="gpu",
-                    diagnostic_factors=factors.values, diagnostic_solver_profile=solver_profile)
+                motion_replay.run(
+                    capture,
+                    output,
+                    frames,
+                    (1,),
+                    skip_complete=skip_complete,
+                    depth_band=depth_band,
+                    diagnostic_scene=True,
+                    normals_backend="gpu",
+                    diagnostic_factors=factors.values,
+                    diagnostic_solver_profile=solver_profile,
+                )
         if calls != 1:
             raise RuntimeError("M16 declared solver-factory hook was not called")
         report["status"] = "completed"
@@ -106,10 +136,16 @@ def main() -> None:
     parser.add_argument("--skip-complete", type=int, default=0)
     parser.add_argument("--depth-band", type=float, nargs=2)
     args = parser.parse_args()
-    run(args.capture, args.output, Factors(*args.configuration.split("-")),
-        solver_profile=args.mechanism, static=args.static, frames=args.frames,
+    run(
+        args.capture,
+        args.output,
+        Factors(*args.configuration.split("-")),
+        solver_profile=args.mechanism,
+        static=args.static,
+        frames=args.frames,
         skip_complete=args.skip_complete,
-        depth_band=None if args.depth_band is None else tuple(args.depth_band))
+        depth_band=None if args.depth_band is None else tuple(args.depth_band),
+    )
 
 
 if __name__ == "__main__":

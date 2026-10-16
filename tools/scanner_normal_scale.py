@@ -26,7 +26,8 @@ def settings(
     capacity: str, profile: str, factors: Factors, solver: str
 ) -> tuple[int, TrackingPolicy, str]:
     if (
-        capacity not in CAPACITIES or profile not in PROFILES
+        capacity not in CAPACITIES
+        or profile not in PROFILES
         or factors.values != ("grid", "pooled", "residual")
         or solver not in ("observe-origin", "centered")
     ):
@@ -55,8 +56,11 @@ class NormalScaleExperiment:
         if len(self.records) >= 90000:
             raise RuntimeError("M13 exceeds the declared 90000 fit-call bound")
         record: dict[str, Any] = dict(
-            ordinal=len(self.records), profile=self.profile, status="running",
-            source_points=len(source), target_points=len(target),
+            ordinal=len(self.records),
+            profile=self.profile,
+            status="running",
+            source_points=len(source),
+            target_points=len(target),
             requested_normal_neighbours=kwargs.get("normal_neighbours", 10),
             actual_normal_neighbours=self.neighbours,
         )
@@ -68,8 +72,8 @@ class NormalScaleExperiment:
                 or icp_plane._NORMAL_ACCELERATOR.get() is None
             ):
                 raise RuntimeError("M13 requires original ten-neighbor request and GPU provider")
-            effective = kwargs if self.profile == "observe-10" else (
-                kwargs | dict(normal_neighbours=20)
+            effective = (
+                kwargs if self.profile == "observe-10" else (kwargs | dict(normal_neighbours=20))
             )
             result = self._original(source, target, **effective)
             if result.normal_neighbours != self.neighbours:
@@ -86,7 +90,8 @@ class NormalScaleExperiment:
     @contextmanager
     def active(self) -> Iterator[None]:
         if (
-            _ACTIVE.get() or self._original is not None
+            _ACTIVE.get()
+            or self._original is not None
             or vars(tracking)["icp_point_to_plane"] is not ORIGINAL_ICP
         ):
             raise RuntimeError("M13 refuses nested context or a nonoriginal tracker ICP hook")

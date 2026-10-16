@@ -40,8 +40,10 @@ def test_exact_count_original_order_and_fixed_grid_keys(pixel, size):
         assert actual == tuple(sorted(set(actual)))
         expected = sorted(range(size), key=lambda i: int(keys[i]))[:limit]
         assert set(actual) == set(expected)
-        assert all(points[i] == point(pixel, native[i] % 640, native[i] // 640, points[i][2])
-                   for i in actual)
+        assert all(
+            points[i] == point(pixel, native[i] % 640, native[i] // 640, points[i][2])
+            for i in actual
+        )
 
 
 def test_pixel_selection_is_depth_and_input_order_invariant(pixel):
@@ -49,8 +51,10 @@ def test_pixel_selection_is_depth_and_input_order_invariant(pixel):
     selected = pixel.indices(points, 900, capacity=1800)
     native = pixel.pixels(points, capacity=1800)
     expected = {native[i] for i in selected}
-    changed = tuple(point(pixel, native[i] % 640, native[i] // 640, 80.0 + (i % 83))
-                    for i in reversed(range(len(points))))
+    changed = tuple(
+        point(pixel, native[i] % 640, native[i] // 640, 80.0 + (i % 83))
+        for i in reversed(range(len(points)))
+    )
     actual = pixel.indices(changed, 900, capacity=1800)
     reordered = pixel.pixels(changed, capacity=1800)
     assert {reordered[i] for i in actual} == expected
@@ -62,7 +66,7 @@ def test_losing_one_native_pixel_can_replace_only_that_one_selected_pixel(pixel)
     selected = pixel.indices(points, 900, capacity=1800)
     original = {before[i] for i in selected}
     for removed in (0, 77, 899, 1777, 1799):
-        changed = points[:removed] + points[removed + 1:]
+        changed = points[:removed] + points[removed + 1 :]
         native = pixel.pixels(changed, capacity=1800)
         after = {native[i] for i in pixel.indices(changed, 900, capacity=1800)}
         assert len(after) == 900 and len(original & after) >= 899
@@ -81,8 +85,10 @@ def test_invalid_native_pixel_provenance_refuses(pixel, failure):
         pixel.indices(invalid, 900, capacity=1800)
 
 
-@pytest.mark.parametrize("overrides", [dict(capacity=901), dict(capacity=True),
-                                     dict(limit=0), dict(limit=1801), dict(limit=True)])
+@pytest.mark.parametrize(
+    "overrides",
+    [dict(capacity=901), dict(capacity=True), dict(limit=0), dict(limit=1801), dict(limit=True)],
+)
 def test_closed_capacity_and_integer_budget_refuse(pixel, overrides):
     with pytest.raises(ValueError):
         pixel.indices(cloud(pixel, 900), **(dict(limit=900, capacity=900) | overrides))

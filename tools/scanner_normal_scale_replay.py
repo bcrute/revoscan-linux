@@ -20,9 +20,17 @@ _ACTIVE: ContextVar[bool] = ContextVar("m13_replay_adapter", default=False)
 
 
 def run(
-    capture: Path, output: Path, factors: Factors, *, normal_profile: str,
-    capacity_profile: str, solver_profile: str, static: bool, frames: int,
-    skip_complete: int = 0, depth_band: tuple[float, float] | None = None,
+    capture: Path,
+    output: Path,
+    factors: Factors,
+    *,
+    normal_profile: str,
+    capacity_profile: str,
+    solver_profile: str,
+    static: bool,
+    frames: int,
+    skip_complete: int = 0,
+    depth_band: tuple[float, float] | None = None,
 ) -> None:
     preparation_target, policy, source_profile = settings(
         capacity_profile, normal_profile, factors, solver_profile
@@ -38,30 +46,54 @@ def run(
         raise RuntimeError("M13 requires the original unpatched tracker factory")
     experiment = NormalScaleExperiment(normal_profile)
     report: dict[str, Any] = dict(
-        scope=__doc__, status="running", quality_qualification_allowed=False,
-        normal_profile=normal_profile, capacity_profile=capacity_profile,
-        diagnostic_source_profile=source_profile, diagnostic_model_profile=None,
-        diagnostic_solver_profile=solver_profile, configuration=factors.identifier,
-        diagnostic_factors=factors.as_dict(), capture=str(capture), requested_frames=frames,
-        static=static, tracking_policy=policy.as_dict(),
+        scope=__doc__,
+        status="running",
+        quality_qualification_allowed=False,
+        normal_profile=normal_profile,
+        capacity_profile=capacity_profile,
+        diagnostic_source_profile=source_profile,
+        diagnostic_model_profile=None,
+        diagnostic_solver_profile=solver_profile,
+        configuration=factors.identifier,
+        diagnostic_factors=factors.as_dict(),
+        capture=str(capture),
+        requested_frames=frames,
+        static=static,
+        tracking_policy=policy.as_dict(),
         preparation_target_points=preparation_target,
         actual_normal_neighbours=experiment.neighbours,
-        fit_records=experiment.records, underlying_reports=[],
-        limitations=["Original trajectory and hash-bound normal-scale report form paired evidence.",
-                     "Reused recordings and concurrent timings do not qualify accuracy or speed."],
+        fit_records=experiment.records,
+        underlying_reports=[],
+        limitations=[
+            "Original trajectory and hash-bound normal-scale report form paired evidence.",
+            "Reused recordings and concurrent timings do not qualify accuracy or speed.",
+        ],
     )
     token = _ACTIVE.set(True)
     try:
         with experiment.active():
             if static:
-                static_replay.run_static(capture, output, factors,
+                static_replay.run_static(
+                    capture,
+                    output,
+                    factors,
                     diagnostic_solver_profile=solver_profile,
-                    diagnostic_source_profile=source_profile)
+                    diagnostic_source_profile=source_profile,
+                )
             else:
-                motion_replay.run(capture, output, frames, (1,), skip_complete=skip_complete,
-                    depth_band=depth_band, diagnostic_scene=True, normals_backend="gpu",
-                    diagnostic_factors=factors.values, diagnostic_solver_profile=solver_profile,
-                    diagnostic_source_profile=source_profile)
+                motion_replay.run(
+                    capture,
+                    output,
+                    frames,
+                    (1,),
+                    skip_complete=skip_complete,
+                    depth_band=depth_band,
+                    diagnostic_scene=True,
+                    normals_backend="gpu",
+                    diagnostic_factors=factors.values,
+                    diagnostic_solver_profile=solver_profile,
+                    diagnostic_source_profile=source_profile,
+                )
         if not experiment.records or any(
             row["status"] not in ("completed", "refused") for row in experiment.records
         ):
@@ -96,11 +128,18 @@ def main() -> None:
     parser.add_argument("--skip-complete", type=int, default=0)
     parser.add_argument("--depth-band", type=float, nargs=2)
     args = parser.parse_args()
-    run(args.capture, args.output, Factors(*args.configuration.split("-")),
-        normal_profile=args.normal_scale, capacity_profile=args.capacity,
-        solver_profile=args.mechanism, static=args.static, frames=args.frames,
+    run(
+        args.capture,
+        args.output,
+        Factors(*args.configuration.split("-")),
+        normal_profile=args.normal_scale,
+        capacity_profile=args.capacity,
+        solver_profile=args.mechanism,
+        static=args.static,
+        frames=args.frames,
         skip_complete=args.skip_complete,
-        depth_band=None if args.depth_band is None else tuple(args.depth_band))
+        depth_band=None if args.depth_band is None else tuple(args.depth_band),
+    )
 
 
 if __name__ == "__main__":

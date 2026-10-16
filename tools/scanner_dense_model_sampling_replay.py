@@ -85,7 +85,10 @@ def run(
         with patch.object(replay, "IncrementalTracker", tracker):
             if static:
                 static_replay.run_static(
-                    capture, output, factors, diagnostic_solver_profile=solver_profile,
+                    capture,
+                    output,
+                    factors,
+                    diagnostic_solver_profile=solver_profile,
                     diagnostic_source_profile="source-1800",
                 )
             else:

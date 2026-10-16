@@ -20,8 +20,12 @@ from scanner3d.geometry import IDENTITY_MATRIX, MIN_VECTOR_NORM, Point, Rigid, r
 ARMIJO = 1e-4
 MAX_LINE_SEARCH = 16
 PROFILES = ("generalized-covariance", "rotation-aware-covariance")
-BASES = ("stride-pooled-residual", "rank-pooled-settling",
-         "grid-pooled-residual", "rank-native-residual")
+BASES = (
+    "stride-pooled-residual",
+    "rank-pooled-settling",
+    "grid-pooled-residual",
+    "rank-native-residual",
+)
 Match = tuple[Point, Point, Point, Point]
 
 
@@ -59,8 +63,11 @@ def system(matched: Sequence[Match], current: Rigid) -> dict[str, Any]:
     local = moved - centre
     residual = moved - target
     weighted = (precision @ residual[:, :, None])[:, :, 0]
-    covariance_term = (COVARIANCE_EPSILON - 1) * np.sum(
-        normals * weighted, axis=1)[:, None] * np.cross(normals, weighted)
+    covariance_term = (
+        (COVARIANCE_EPSILON - 1)
+        * np.sum(normals * weighted, axis=1)[:, None]
+        * np.cross(normals, weighted)
+    )
     rows = np.concatenate((np.cross(local, weighted) - covariance_term, weighted), axis=1)
     gradient = np.add.accumulate(rows, axis=0)[-1] / len(source)
     jacobian = np.zeros((len(source), 3, 6))
@@ -81,8 +88,11 @@ def system(matched: Sequence[Match], current: Rigid) -> dict[str, Any]:
 def increment(current: Rigid, centre: np.ndarray, direction: np.ndarray, alpha: float) -> Rigid:
     vector = tuple(float(v) for v in direction[:3] * alpha)
     angle = math.hypot(*vector)
-    rotation = (IDENTITY_MATRIX if angle < MIN_VECTOR_NORM else
-                rotation_about_axis((vector[0], vector[1], vector[2]), angle).rotation)
+    rotation = (
+        IDENTITY_MATRIX
+        if angle < MIN_VECTOR_NORM
+        else rotation_about_axis((vector[0], vector[1], vector[2]), angle).rotation
+    )
     translation = direction[3:] * alpha + centre - np.asarray(rotation) @ centre
     point = (float(translation[0]), float(translation[1]), float(translation[2]))
     return Rigid.of(rotation, point).compose(current)
@@ -92,36 +102,54 @@ def descent_step(
     matched: Sequence[Match], current: Rigid, *, trace: dict[str, Any] | None = None
 ) -> tuple[Rigid, dict[str, Any]]:
     details: dict[str, Any] = {} if trace is None else trace
-    details.update(matched=len(matched), covariance_epsilon=COVARIANCE_EPSILON,
-                   armijo_coefficient=ARMIJO, line_search_limit=MAX_LINE_SEARCH, trials=[])
+    details.update(
+        matched=len(matched),
+        covariance_epsilon=COVARIANCE_EPSILON,
+        armijo_coefficient=ARMIJO,
+        line_search_limit=MAX_LINE_SEARCH,
+        trials=[],
+    )
     terms = system(matched, current)
     # Retain M5's plane-information refusal; discard this diagnostic finite step.
     centered_step([(p, q, n) for p, q, _, n in matched], current)
     gradient, before = terms["half_gradient"], terms["cost"]
-    details.update(original_plane_information_guard_passed=True,
-        covariance_cost_before=before, half_gradient=gradient.tolist(),
-        source_centre=terms["centre"].tolist())
+    details.update(
+        original_plane_information_guard_passed=True,
+        covariance_cost_before=before,
+        half_gradient=gradient.tolist(),
+        source_centre=terms["centre"].tolist(),
+    )
     if np.all(gradient == 0):
-        details.update(step_status="exact_zero_gradient", covariance_cost_after=before,
-                       directional_derivative=0.0, selected_alpha=0.0)
+        details.update(
+            step_status="exact_zero_gradient",
+            covariance_cost_after=before,
+            directional_derivative=0.0,
+            selected_alpha=0.0,
+        )
         return current, details
-    direction = np.asarray(icp_plane._solve_6x6(
-        terms["matrix"].tolist(), (-gradient).tolist()))
+    direction = np.asarray(icp_plane._solve_6x6(terms["matrix"].tolist(), (-gradient).tolist()))
     derivative = float(2 * gradient @ direction)
     if not np.isfinite(direction).all() or not math.isfinite(derivative) or derivative >= 0:
         raise icp_plane.IcpPlaneNotAllowed("Covariance direction is not a finite descent direction")
     details.update(direction=direction.tolist(), directional_derivative=derivative)
     for ordinal in range(MAX_LINE_SEARCH):
-        alpha = 2.0 ** -ordinal
+        alpha = 2.0**-ordinal
         proposed = increment(current, terms["centre"], direction, alpha)
         after = objective(matched, proposed)
         bound = before + ARMIJO * alpha * derivative
         acceptable = math.isfinite(after) and 0 <= after <= bound
-        details["trials"].append(dict(alpha=alpha, cost=after if math.isfinite(after) else None,
-                                     armijo_bound=bound, accepted=acceptable))
+        details["trials"].append(
+            dict(
+                alpha=alpha,
+                cost=after if math.isfinite(after) else None,
+                armijo_bound=bound,
+                accepted=acceptable,
+            )
+        )
         if acceptable:
-            details.update(step_status="armijo_descent", covariance_cost_after=after,
-                           selected_alpha=alpha)
+            details.update(
+                step_status="armijo_descent", covariance_cost_after=after, selected_alpha=alpha
+            )
             return proposed, details
     raise icp_plane.IcpPlaneNotAllowed("Covariance line search exhausted without accepted descent")
 
@@ -132,15 +160,19 @@ class RotationAwareExperiment(GeneralizedExperiment):
     profile = "rotation-aware-covariance"
 
     def step(
-        self, matched: Sequence[tuple[Point, Point, Point]], current: Rigid,
-        *, accelerated: bool = False,
+        self,
+        matched: Sequence[tuple[Point, Point, Point]],
+        current: Rigid,
+        *,
+        accelerated: bool = False,
     ) -> Rigid:
         if self._normals is None:
             raise RuntimeError("Rotation-aware covariance step outside source-normal context")
         row = self._record(kind="step", status="running")
         try:
             result, _ = descent_step(
-                [(p, q, self._normals[p], n) for p, q, n in matched], current, trace=row)
+                [(p, q, self._normals[p], n) for p, q, n in matched], current, trace=row
+            )
             row["status"] = "completed"
             return result
         except BaseException as error:

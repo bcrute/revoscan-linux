@@ -24,25 +24,37 @@ def setup(request, monkeypatch):
         request.param, "pixel-grid-model", module.Factors("grid", "pooled", "residual"), "centered"
     )
     tracker = module.PixelModelTracker if capacity == 900 else module.DensePixelModelTracker
-    return SimpleNamespace(module=module, capacity=capacity, policy=policy,
-                           source=source, name=request.param, tracker=tracker)
+    return SimpleNamespace(
+        module=module,
+        capacity=capacity,
+        policy=policy,
+        source=source,
+        name=request.param,
+        tracker=tracker,
+    )
 
 
 def native_cloud(size):
     fx, fy, cx, cy = ensure_intrinsics_usable(FACTORY_INTRINSICS)
-    return tuple(((i % 90 - cx) * (100.0 + i % 7) / fx,
-                  (i // 90 - cy) * (100.0 + i % 7) / fy,
-                  100.0 + i % 7) for i in range(size))
+    return tuple(
+        ((i % 90 - cx) * (100.0 + i % 7) / fx, (i // 90 - cy) * (100.0 + i % 7) / fy, 100.0 + i % 7)
+        for i in range(size)
+    )
 
 
 def make_tracker(setup, monkeypatch, profile="pixel-grid-model"):
     tracker = setup.tracker(backend="scipy", sampling_profile=profile, policy=setup.policy)
     sizes = (751, 773, 797) if setup.capacity == 900 else (1251, 1373, 1597)
     clouds = [native_cloud(n) for n in sizes]
-    poses = [Rigid.identity(), replace(Rigid.identity(), translation=(1.0, 2.0, 3.0)),
-             replace(Rigid.identity(), translation=(-1.0, 1.0, 2.0))]
-    tracker._accepted = [SimpleNamespace(index=i, cloud=cloud, pose=pose)
-                         for i, (cloud, pose) in enumerate(zip(clouds, poses, strict=True))]
+    poses = [
+        Rigid.identity(),
+        replace(Rigid.identity(), translation=(1.0, 2.0, 3.0)),
+        replace(Rigid.identity(), translation=(-1.0, 1.0, 2.0)),
+    ]
+    tracker._accepted = [
+        SimpleNamespace(index=i, cloud=cloud, pose=pose)
+        for i, (cloud, pose) in enumerate(zip(clouds, poses, strict=True))
+    ]
     monkeypatch.setattr(tracker, "_reference_frames", lambda *args, **kwargs: [0, 1, 2])
     return tracker, clouds, poses
 
@@ -65,9 +77,13 @@ def test_native_model_preserves_exact_members_coordinates_and_original_order(
     if profile == "observe-stride":
         assert actual is originals[0]
     else:
-        expected = tuple(point for cloud, pose in zip(clouds, poses, strict=True)
-                         for point in pose.apply_all(tuple(cloud[i] for i in
-                             setup.module.indices(cloud, 600, capacity=setup.capacity))))
+        expected = tuple(
+            point
+            for cloud, pose in zip(clouds, poses, strict=True)
+            for point in pose.apply_all(
+                tuple(cloud[i] for i in setup.module.indices(cloud, 600, capacity=setup.capacity))
+            )
+        )
         assert actual == (expected, (0, 1, 2)) and len(expected) == 1800
     record = tracker.model_sampling_records[0]
     assert record["original_reference_verified"] and record["status"] == "completed"
@@ -88,8 +104,9 @@ def test_world_frame_changes_do_not_change_native_pixel_selection(setup, monkeyp
         accepted.pose = world.compose(accepted.pose)
     second = tracker._model_reference(tracker._accepted[-1], world)
     assert second[1] == first[1]
-    assert all(math.dist(a, b) < 1e-12 for a, b in
-               zip(second[0], world.apply_all(first[0]), strict=True))
+    assert all(
+        math.dist(a, b) < 1e-12 for a, b in zip(second[0], world.apply_all(first[0]), strict=True)
+    )
 
 
 @pytest.mark.parametrize("failure", ["missing", "oversized", "duplicate", "nonpixel"])
@@ -147,16 +164,26 @@ def test_adapter_preserves_report_bytes_and_actual_capacity_metadata(
         tracker = replay.IncrementalTracker(backend="scipy", policy=setup.policy)
         assert type(tracker) is setup.tracker
         assert tracker.sampling_profile == "pixel-grid-model"
-        tracker.model_sampling_records.append(dict(profile="pixel-grid-model",
-            status="failed" if failure else "completed", original_reference_verified=not failure))
+        tracker.model_sampling_records.append(
+            dict(
+                profile="pixel-grid-model",
+                status="failed" if failure else "completed",
+                original_reference_verified=not failure,
+            )
+        )
         output.mkdir()
         (output / "report.json").write_bytes(content)
         if failure:
             raise RuntimeError("injected underlying failure")
 
     monkeypatch.setattr(replay, "run_static" if static else "run", delegated)
-    parameters = dict(sampling_profile="pixel-grid-model", capacity_profile=setup.name,
-                      solver_profile="centered", static=static, frames=320)
+    parameters = dict(
+        sampling_profile="pixel-grid-model",
+        capacity_profile=setup.name,
+        solver_profile="centered",
+        static=static,
+        frames=320,
+    )
     factors = setup.module.Factors("grid", "pooled", "residual")
     if failure:
         with pytest.raises(RuntimeError, match="injected underlying failure"):
@@ -173,22 +200,41 @@ def test_adapter_preserves_report_bytes_and_actual_capacity_metadata(
     assert metadata["preparation_target_points"] == setup.capacity
     assert metadata["diagnostic_source_profile"] == setup.source
     assert not metadata["quality_qualification_allowed"]
-    assert metadata["underlying_reports"] == [dict(path=str(output / "report.json"),
-        sha256=hashlib.sha256(content).hexdigest())]
+    assert metadata["underlying_reports"] == [
+        dict(path=str(output / "report.json"), sha256=hashlib.sha256(content).hexdigest())
+    ]
 
 
-@pytest.mark.parametrize("kwargs", [dict(capacity_profile="unknown"),
-                                   dict(sampling_profile="stratified-model"),
-                                   dict(solver_profile="symmetric"), dict(frames=99),
-                                   dict(static=True, frames=319),
-                                   dict(static=True, skip_complete=12)])
+@pytest.mark.parametrize(
+    "kwargs",
+    [
+        dict(capacity_profile="unknown"),
+        dict(sampling_profile="stratified-model"),
+        dict(solver_profile="symmetric"),
+        dict(frames=99),
+        dict(static=True, frames=319),
+        dict(static=True, skip_complete=12),
+    ],
+)
 def test_adapter_refuses_undeclared_controls_before_loading(setup, tmp_path, kwargs):
     adapter = importlib.import_module("scanner_pixel_model_replay")
-    parameters = dict(sampling_profile="pixel-grid-model", capacity_profile=setup.name,
-                      solver_profile="centered", static=False, frames=320) | kwargs
+    parameters = (
+        dict(
+            sampling_profile="pixel-grid-model",
+            capacity_profile=setup.name,
+            solver_profile="centered",
+            static=False,
+            frames=320,
+        )
+        | kwargs
+    )
     with pytest.raises(ValueError):
-        adapter.run(tmp_path / "absent", tmp_path / "output",
-                    setup.module.Factors("grid", "pooled", "residual"), **parameters)
+        adapter.run(
+            tmp_path / "absent",
+            tmp_path / "output",
+            setup.module.Factors("grid", "pooled", "residual"),
+            **parameters,
+        )
     assert not (tmp_path / "output").exists()
 
 
@@ -196,10 +242,20 @@ def test_adapter_cli_requires_explicit_capacity(setup, monkeypatch, tmp_path):
     adapter = importlib.import_module("scanner_pixel_model_replay")
     calls = []
     monkeypatch.setattr(adapter, "run", lambda *args, **kwargs: calls.append((args, kwargs)))
-    arguments = ["scanner_pixel_model_replay.py", str(tmp_path / "capture"), "--output",
-                 str(tmp_path / "output"), "--configuration", "grid-pooled-residual",
-                 "--mechanism", "centered", "--model-sampling", "pixel-grid-model",
-                 "--frames", "320"]
+    arguments = [
+        "scanner_pixel_model_replay.py",
+        str(tmp_path / "capture"),
+        "--output",
+        str(tmp_path / "output"),
+        "--configuration",
+        "grid-pooled-residual",
+        "--mechanism",
+        "centered",
+        "--model-sampling",
+        "pixel-grid-model",
+        "--frames",
+        "320",
+    ]
     monkeypatch.setattr("sys.argv", arguments)
     with pytest.raises(SystemExit):
         adapter.main()

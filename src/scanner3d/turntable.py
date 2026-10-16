@@ -579,7 +579,7 @@ def _align(
             fit = icp_point_to_plane(
                 source, target, initial=initial, max_correspondence_distance=reach, backend=backend
             )
-    except (IcpPlaneGeometryUnusable, IcpPlaneCorrespondencesInsufficient):
+    except IcpPlaneGeometryUnusable, IcpPlaneCorrespondencesInsufficient:
         return None
     return fit.transform
 

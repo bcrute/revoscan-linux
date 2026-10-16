@@ -16,44 +16,61 @@ def module(monkeypatch):
     return importlib.import_module("scanner_capacity_split")
 
 
-@pytest.mark.parametrize("profile,prepare,source,retained", [
-    ("observe-900", 900, 900, 900), ("source-1800", 1800, 1800, 1800),
-    ("prepared-1800-source-900-retained-900", 1800, 900, 900),
-    ("prepared-1800-source-1800-retained-900", 1800, 1800, 900),
-    ("prepared-1800-source-900-retained-1800", 1800, 900, 1800),
-])
+@pytest.mark.parametrize(
+    "profile,prepare,source,retained",
+    [
+        ("observe-900", 900, 900, 900),
+        ("source-1800", 1800, 1800, 1800),
+        ("prepared-1800-source-900-retained-900", 1800, 900, 900),
+        ("prepared-1800-source-1800-retained-900", 1800, 1800, 900),
+        ("prepared-1800-source-900-retained-1800", 1800, 900, 1800),
+    ],
+)
 @pytest.mark.parametrize("solver", ["observe-origin", "centered"])
 def test_exact_caps_and_every_other_policy_field(
     module, profile, prepare, source, retained, solver
 ):
-    target, policy = module.settings(profile, module.Factors("grid", "pooled", "residual"),
-                                     solver, None)
-    expected = DEFAULT_POLICY.as_dict() | dict(candidate_source_points=source,
-                                              retained_cloud_points=retained)
+    target, policy = module.settings(
+        profile, module.Factors("grid", "pooled", "residual"), solver, None
+    )
+    expected = DEFAULT_POLICY.as_dict() | dict(
+        candidate_source_points=source, retained_cloud_points=retained
+    )
     assert target == prepare and policy.as_dict() == expected
     if profile == "observe-900":
         assert policy is DEFAULT_POLICY
     if profile in ("observe-900", "source-1800"):
-        assert (target, policy) == module.ORIGINAL_SETTINGS(profile,
-            module.Factors("grid", "pooled", "residual"), solver, None)
+        assert (target, policy) == module.ORIGINAL_SETTINGS(
+            profile, module.Factors("grid", "pooled", "residual"), solver, None
+        )
 
 
-@pytest.mark.parametrize("profile,base,solver,model", [
-    ("unknown", "grid-pooled-residual", "centered", None),
-    ("source-1800", "stride-pooled-residual", "centered", None),
-    ("source-1800", "grid-native-residual", "centered", None),
-    ("source-1800", "grid-pooled-settling", "centered", None),
-    ("source-1800", "grid-pooled-residual", "symmetric", None),
-    ("source-1800", "grid-pooled-residual", "centered", "measured-voxel"),
-])
+@pytest.mark.parametrize(
+    "profile,base,solver,model",
+    [
+        ("unknown", "grid-pooled-residual", "centered", None),
+        ("source-1800", "stride-pooled-residual", "centered", None),
+        ("source-1800", "grid-native-residual", "centered", None),
+        ("source-1800", "grid-pooled-settling", "centered", None),
+        ("source-1800", "grid-pooled-residual", "symmetric", None),
+        ("source-1800", "grid-pooled-residual", "centered", "measured-voxel"),
+    ],
+)
 def test_nonclosed_roster_refused(module, profile, base, solver, model):
     with pytest.raises(ValueError):
         module.settings(profile, module.Factors(*base.split("-")), solver, model)
 
 
-@pytest.mark.parametrize("profile", ["observe-900", "source-1800",
-    "prepared-1800-source-900-retained-900", "prepared-1800-source-1800-retained-900",
-    "prepared-1800-source-900-retained-1800"])
+@pytest.mark.parametrize(
+    "profile",
+    [
+        "observe-900",
+        "source-1800",
+        "prepared-1800-source-900-retained-900",
+        "prepared-1800-source-1800-retained-900",
+        "prepared-1800-source-900-retained-1800",
+    ],
+)
 @pytest.mark.parametrize("static", [False, True])
 @pytest.mark.parametrize("failure", [False, True])
 def test_adapter_exact_parameters_report_bytes_and_cleanup(
@@ -76,9 +93,9 @@ def test_adapter_exact_parameters_report_bytes_and_cleanup(
         else:
             assert args == (320, (1,)) and kwargs["diagnostic_scene"]
             assert kwargs["normals_backend"] == "gpu"
-        assert module.scanner_source_capacity.settings(
-            profile, factors, "centered", None
-        ) == expected
+        assert (
+            module.scanner_source_capacity.settings(profile, factors, "centered", None) == expected
+        )
         output.mkdir()
         (output / "report.json").write_bytes(content)
         if failure:
@@ -101,8 +118,9 @@ def test_adapter_exact_parameters_report_bytes_and_cleanup(
     assert report["tracking_policy"] == expected[1].as_dict()
     assert report["preparation_target_points"] == expected[0]
     assert report["diagnostic_source_profile"] == profile
-    assert report["underlying_reports"] == [dict(path=str(output / "report.json"),
-        sha256=hashlib.sha256(content).hexdigest())]
+    assert report["underlying_reports"] == [
+        dict(path=str(output / "report.json"), sha256=hashlib.sha256(content).hexdigest())
+    ]
     assert not report["quality_qualification_allowed"]
 
 
@@ -117,8 +135,14 @@ def test_missing_or_repeated_capacity_hook_fails_and_restores(module, monkeypatc
 
     monkeypatch.setattr(adapter.static_replay, "run_static", delegated)
     with pytest.raises(RuntimeError):
-        adapter.run(tmp_path / "capture", tmp_path / "output", factors,
-                    capacity_profile="observe-900", solver_profile="centered",
-                    static=True, frames=320)
+        adapter.run(
+            tmp_path / "capture",
+            tmp_path / "output",
+            factors,
+            capacity_profile="observe-900",
+            solver_profile="centered",
+            static=True,
+            frames=320,
+        )
     assert not adapter._ACTIVE.get()
     assert module.scanner_source_capacity.settings is module.ORIGINAL_SETTINGS

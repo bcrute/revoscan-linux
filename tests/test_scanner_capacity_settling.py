@@ -24,21 +24,25 @@ def test_exact_caps_and_original_policy(module, profile, limit, solver, stopping
     target, policy = module.settings(profile, factors, solver, None)
     assert target == limit
     assert policy.as_dict() == DEFAULT_POLICY.as_dict() | dict(
-        candidate_source_points=limit, retained_cloud_points=limit)
+        candidate_source_points=limit, retained_cloud_points=limit
+    )
     if profile == "observe-900":
         assert policy is DEFAULT_POLICY
     if stopping == "residual":
         assert (target, policy) == module.ORIGINAL_SETTINGS(profile, factors, solver, None)
 
 
-@pytest.mark.parametrize("profile,base,solver,model", [
-    ("unknown", "grid-pooled-settling", "centered", None),
-    ("source-1800", "stride-pooled-settling", "centered", None),
-    ("source-1800", "grid-native-settling", "centered", None),
-    ("source-1800", "rank-pooled-residual", "centered", None),
-    ("source-1800", "grid-pooled-settling", "symmetric", None),
-    ("source-1800", "grid-pooled-settling", "centered", "measured-voxel"),
-])
+@pytest.mark.parametrize(
+    "profile,base,solver,model",
+    [
+        ("unknown", "grid-pooled-settling", "centered", None),
+        ("source-1800", "stride-pooled-settling", "centered", None),
+        ("source-1800", "grid-native-settling", "centered", None),
+        ("source-1800", "rank-pooled-residual", "centered", None),
+        ("source-1800", "grid-pooled-settling", "symmetric", None),
+        ("source-1800", "grid-pooled-settling", "centered", "measured-voxel"),
+    ],
+)
 def test_nonclosed_roster_refused(module, profile, base, solver, model):
     with pytest.raises(ValueError):
         module.settings(profile, module.Factors(*base.split("-")), solver, model)
@@ -70,18 +74,23 @@ def test_adapter_exact_delegation_report_and_cleanup(
             assert kwargs["normals_backend"] == "gpu"
             assert kwargs["diagnostic_factors"] == factors.values
             assert kwargs["skip_complete"] == 12 and kwargs["depth_band"] == (60, 300)
-        assert module.scanner_source_capacity.settings(
-            profile, factors, "centered", None
-        ) == expected
+        assert (
+            module.scanner_source_capacity.settings(profile, factors, "centered", None) == expected
+        )
         output.mkdir()
         (output / "report.json").write_bytes(content)
         if failure:
             raise RuntimeError("injected failure")
 
     monkeypatch.setattr(replay, "run_static" if static else "run", delegated)
-    arguments = dict(capacity_profile=profile, solver_profile="centered", static=static,
-                     frames=320, skip_complete=0 if static else 12,
-                     depth_band=None if static else (60, 300))
+    arguments = dict(
+        capacity_profile=profile,
+        solver_profile="centered",
+        static=static,
+        frames=320,
+        skip_complete=0 if static else 12,
+        depth_band=None if static else (60, 300),
+    )
     if failure:
         with pytest.raises(RuntimeError, match="injected failure"):
             adapter.run(tmp_path / "capture", output, factors, **arguments)
@@ -99,8 +108,9 @@ def test_adapter_exact_delegation_report_and_cleanup(
     assert report["diagnostic_source_profile"] == profile
     assert report["diagnostic_factors"] == factors.as_dict()
     assert report["convergence_rule"] == factors.convergence_rule
-    assert report["underlying_reports"] == [dict(path=str(output / "report.json"),
-        sha256=hashlib.sha256(content).hexdigest())]
+    assert report["underlying_reports"] == [
+        dict(path=str(output / "report.json"), sha256=hashlib.sha256(content).hexdigest())
+    ]
     assert not report["quality_qualification_allowed"]
 
 
@@ -115,9 +125,15 @@ def test_missing_or_repeated_hook_fails(module, monkeypatch, tmp_path, calls):
 
     monkeypatch.setattr(adapter.static_replay, "run_static", delegated)
     with pytest.raises(RuntimeError):
-        adapter.run(tmp_path / "capture", tmp_path / "output", factors,
-                    capacity_profile="source-1800", solver_profile="centered",
-                    static=True, frames=320)
+        adapter.run(
+            tmp_path / "capture",
+            tmp_path / "output",
+            factors,
+            capacity_profile="source-1800",
+            solver_profile="centered",
+            static=True,
+            frames=320,
+        )
     assert not adapter._ACTIVE.get()
     assert module.scanner_source_capacity.settings is module.ORIGINAL_SETTINGS
 
@@ -135,8 +151,7 @@ def test_actual_settling_solver_composition_and_restoration(module, profile):
     truth = se3_exp([0.3, -0.2, 0.1, 0.001, -0.002, 0.001])
     source = tuple(truth.inverse().apply_all(target))
     with settling.pose_settling():
-        reference = icp_plane.icp_point_to_plane(
-            source, target, backend="scipy", voxel_size=1.5)
+        reference = icp_plane.icp_point_to_plane(source, target, backend="scipy", voxel_size=1.5)
     experiment = mechanisms.SolverExperiment(profile)
     experiment.mark_frame(0)
     with settling.pose_settling(), experiment.active():
@@ -152,17 +167,30 @@ def test_actual_settling_solver_composition_and_restoration(module, profile):
         assert result == reference
 
 
-@pytest.mark.parametrize("static,frames,skip,band", [
-    (True, 319, 0, None), (True, 320, 1, None), (True, 320, 0, (60, 300)),
-    (False, 99, 0, None), (False, 3001, 0, None),
-])
+@pytest.mark.parametrize(
+    "static,frames,skip,band",
+    [
+        (True, 319, 0, None),
+        (True, 320, 1, None),
+        (True, 320, 0, (60, 300)),
+        (False, 99, 0, None),
+        (False, 3001, 0, None),
+    ],
+)
 def test_input_bounds_fail_before_delegation(module, tmp_path, static, frames, skip, band):
     adapter = importlib.import_module("scanner_capacity_settling_replay")
     with pytest.raises(ValueError):
-        adapter.run(tmp_path / "capture", tmp_path / "output",
-            module.Factors("grid", "pooled", "settling"), capacity_profile="source-1800",
-            solver_profile="centered", static=static, frames=frames,
-            skip_complete=skip, depth_band=band)
+        adapter.run(
+            tmp_path / "capture",
+            tmp_path / "output",
+            module.Factors("grid", "pooled", "settling"),
+            capacity_profile="source-1800",
+            solver_profile="centered",
+            static=static,
+            frames=frames,
+            skip_complete=skip,
+            depth_band=band,
+        )
     assert not (tmp_path / "output").exists()
 
 
@@ -181,9 +209,15 @@ def test_existing_state_and_foreign_hooks_refused(module, monkeypatch, tmp_path,
         monkeypatch.setattr(adapter.static_replay, "IncrementalTracker", lambda *a: None)
     try:
         with pytest.raises((ValueError, RuntimeError)):
-            adapter.run(tmp_path / "capture", output,
-                module.Factors("grid", "pooled", "settling"), capacity_profile="source-1800",
-                solver_profile="centered", static=True, frames=320)
+            adapter.run(
+                tmp_path / "capture",
+                output,
+                module.Factors("grid", "pooled", "settling"),
+                capacity_profile="source-1800",
+                solver_profile="centered",
+                static=True,
+                frames=320,
+            )
     finally:
         if token is not None:
             adapter._ACTIVE.reset(token)
@@ -194,12 +228,36 @@ def test_cli_preserves_explicit_stopping_and_capacity(module, monkeypatch, tmp_p
     adapter = importlib.import_module("scanner_capacity_settling_replay")
     captured = []
     monkeypatch.setattr(adapter, "run", lambda *a, **k: captured.append((a, k)))
-    monkeypatch.setattr("sys.argv", ["replay", str(tmp_path / "capture"),
-        "--output", str(tmp_path / "output"), "--configuration", f"grid-pooled-{stopping}",
-        "--mechanism", "centered", "--capacity", "source-1800", "--frames", "628",
-        "--skip-complete", "12", "--depth-band", "60", "300"])
+    monkeypatch.setattr(
+        "sys.argv",
+        [
+            "replay",
+            str(tmp_path / "capture"),
+            "--output",
+            str(tmp_path / "output"),
+            "--configuration",
+            f"grid-pooled-{stopping}",
+            "--mechanism",
+            "centered",
+            "--capacity",
+            "source-1800",
+            "--frames",
+            "628",
+            "--skip-complete",
+            "12",
+            "--depth-band",
+            "60",
+            "300",
+        ],
+    )
     adapter.main()
     args, kwargs = captured[0]
     assert args[2].convergence == stopping
-    assert kwargs == dict(capacity_profile="source-1800", solver_profile="centered",
-        static=False, frames=628, skip_complete=12, depth_band=(60.0, 300.0))
+    assert kwargs == dict(
+        capacity_profile="source-1800",
+        solver_profile="centered",
+        static=False,
+        frames=628,
+        skip_complete=12,
+        depth_band=(60.0, 300.0),
+    )

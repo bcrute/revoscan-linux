@@ -22,21 +22,28 @@ def setup(request, monkeypatch):
         request.param, "voxel-first-model", module.Factors("grid", "pooled", "residual"), "centered"
     )
     tracker = module.VoxelModelTracker if capacity == 900 else module.DenseVoxelModelTracker
-    return SimpleNamespace(module=module, capacity=capacity, policy=policy,
-                           source=source, name=request.param, tracker=tracker)
+    return SimpleNamespace(
+        module=module,
+        capacity=capacity,
+        policy=policy,
+        source=source,
+        name=request.param,
+        tracker=tracker,
+    )
 
 
 def cloud(size):
-    return tuple((i % 40 * 1.7, (i // 40) % 40 * 1.7, 100.0 + i // 1600 * 1.7)
-                 for i in range(size))
+    return tuple((i % 40 * 1.7, (i // 40) % 40 * 1.7, 100.0 + i // 1600 * 1.7) for i in range(size))
 
 
 def make_tracker(setup, monkeypatch, profile="voxel-first-model"):
     tracker = setup.tracker(backend="scipy", policy=setup.policy, sampling_profile=profile)
     clouds = [cloud(setup.capacity - 20 * i) for i in range(3)]
     poses = [replace(Rigid.identity(), translation=(0.0, 0.0, 5.0 * i)) for i in range(3)]
-    tracker._accepted = [SimpleNamespace(index=i, cloud=c, pose=p)
-                         for i, (c, p) in enumerate(zip(clouds, poses, strict=True))]
+    tracker._accepted = [
+        SimpleNamespace(index=i, cloud=c, pose=p)
+        for i, (c, p) in enumerate(zip(clouds, poses, strict=True))
+    ]
     monkeypatch.setattr(tracker, "_reference_frames", lambda *args, **kwargs: [0, 1, 2])
     return tracker, clouds, poses
 
@@ -47,12 +54,17 @@ def test_exact_midpoint_budget_and_order(setup, size):
     assert len(selected) == min(size, 1800)
     assert selected == tuple(sorted(set(selected)))
     assert all(0 <= i < size for i in selected)
-    assert selected == (tuple(range(size)) if size <= 1800 else
-                        tuple(((2 * j + 1) * size) // 3600 for j in range(1800)))
+    assert selected == (
+        tuple(range(size))
+        if size <= 1800
+        else tuple(((2 * j + 1) * size) // 3600 for j in range(1800))
+    )
 
 
-@pytest.mark.parametrize("size,limit", [(True, 1800), (-1, 1800), (14401, 1800),
-                                       (900.0, 1800), (900, 900), (900, 1800.0)])
+@pytest.mark.parametrize(
+    "size,limit",
+    [(True, 1800), (-1, 1800), (14401, 1800), (900.0, 1800), (900, 900), (900, 1800.0)],
+)
 def test_nonclosed_budgets_refused(setup, size, limit):
     with pytest.raises(ValueError):
         setup.module.indices(size, limit)
@@ -98,8 +110,10 @@ def test_empty_and_shared_voxels_retain_truthful_frame_provenance(setup, monkeyp
         item.pose = Rigid.identity()
     result = tracker._model_reference(tracker._accepted[-1], Rigid.identity())
     assert len(result[0]) == 1 and result[1] == (0, 1, 2)
-    assert all(c["selected_voxel_contributions"] == 1
-               for c in tracker.model_sampling_records[-1]["contributors"])
+    assert all(
+        c["selected_voxel_contributions"] == 1
+        for c in tracker.model_sampling_records[-1]["contributors"]
+    )
     monkeypatch.setattr(tracker, "_reference_frames", lambda *args, **kwargs: [])
     assert tracker._model_reference(tracker._accepted[-1], Rigid.identity()) == ((), ())
 
@@ -131,8 +145,12 @@ def test_profile_policy_and_settings_are_closed(setup):
     with pytest.raises(ValueError):
         setup.tracker(backend="scipy", policy=setup.policy, sampling_profile="pixel-grid-model")
     with pytest.raises(ValueError):
-        setup.module.settings(setup.name, "voxel-first-model",
-                              setup.module.Factors("stride", "pooled", "residual"), "centered")
+        setup.module.settings(
+            setup.name,
+            "voxel-first-model",
+            setup.module.Factors("stride", "pooled", "residual"),
+            "centered",
+        )
 
 
 def test_missing_selected_reference_support_is_not_counted(setup, monkeypatch):
@@ -182,16 +200,26 @@ def test_adapter_preserves_report_bytes_and_actual_capacity_metadata(
         tracker = replay.IncrementalTracker(backend="scipy", policy=setup.policy)
         assert type(tracker) is setup.tracker
         assert tracker.sampling_profile == "voxel-first-model"
-        tracker.model_sampling_records.append(dict(profile="voxel-first-model",
-            status="failed" if failure else "completed", original_reference_verified=not failure))
+        tracker.model_sampling_records.append(
+            dict(
+                profile="voxel-first-model",
+                status="failed" if failure else "completed",
+                original_reference_verified=not failure,
+            )
+        )
         output.mkdir()
         (output / "report.json").write_bytes(content)
         if failure:
             raise RuntimeError("injected underlying failure")
 
     monkeypatch.setattr(replay, "run_static" if static else "run", delegated)
-    parameters = dict(sampling_profile="voxel-first-model", capacity_profile=setup.name,
-                      solver_profile="centered", static=static, frames=320)
+    parameters = dict(
+        sampling_profile="voxel-first-model",
+        capacity_profile=setup.name,
+        solver_profile="centered",
+        static=static,
+        frames=320,
+    )
     factors = setup.module.Factors("grid", "pooled", "residual")
     if failure:
         with pytest.raises(RuntimeError, match="injected underlying failure"):
@@ -208,22 +236,41 @@ def test_adapter_preserves_report_bytes_and_actual_capacity_metadata(
     assert metadata["preparation_target_points"] == setup.capacity
     assert metadata["diagnostic_source_profile"] == setup.source
     assert not metadata["quality_qualification_allowed"]
-    assert metadata["underlying_reports"] == [dict(path=str(output / "report.json"),
-        sha256=hashlib.sha256(content).hexdigest())]
+    assert metadata["underlying_reports"] == [
+        dict(path=str(output / "report.json"), sha256=hashlib.sha256(content).hexdigest())
+    ]
 
 
-@pytest.mark.parametrize("kwargs", [dict(capacity_profile="unknown"),
-                                   dict(sampling_profile="stratified-model"),
-                                   dict(solver_profile="symmetric"), dict(frames=99),
-                                   dict(static=True, frames=319),
-                                   dict(static=True, skip_complete=12)])
+@pytest.mark.parametrize(
+    "kwargs",
+    [
+        dict(capacity_profile="unknown"),
+        dict(sampling_profile="stratified-model"),
+        dict(solver_profile="symmetric"),
+        dict(frames=99),
+        dict(static=True, frames=319),
+        dict(static=True, skip_complete=12),
+    ],
+)
 def test_adapter_refuses_undeclared_controls_before_loading(setup, tmp_path, kwargs):
     adapter = importlib.import_module("scanner_voxel_model_replay")
-    parameters = dict(sampling_profile="voxel-first-model", capacity_profile=setup.name,
-                      solver_profile="centered", static=False, frames=320) | kwargs
+    parameters = (
+        dict(
+            sampling_profile="voxel-first-model",
+            capacity_profile=setup.name,
+            solver_profile="centered",
+            static=False,
+            frames=320,
+        )
+        | kwargs
+    )
     with pytest.raises(ValueError):
-        adapter.run(tmp_path / "absent", tmp_path / "output",
-                    setup.module.Factors("grid", "pooled", "residual"), **parameters)
+        adapter.run(
+            tmp_path / "absent",
+            tmp_path / "output",
+            setup.module.Factors("grid", "pooled", "residual"),
+            **parameters,
+        )
     assert not (tmp_path / "output").exists()
 
 
@@ -231,10 +278,20 @@ def test_adapter_cli_requires_explicit_capacity(setup, monkeypatch, tmp_path):
     adapter = importlib.import_module("scanner_voxel_model_replay")
     calls = []
     monkeypatch.setattr(adapter, "run", lambda *args, **kwargs: calls.append((args, kwargs)))
-    arguments = ["scanner_voxel_model_replay.py", str(tmp_path / "capture"), "--output",
-                 str(tmp_path / "output"), "--configuration", "grid-pooled-residual",
-                 "--mechanism", "centered", "--model-sampling", "voxel-first-model",
-                 "--frames", "320"]
+    arguments = [
+        "scanner_voxel_model_replay.py",
+        str(tmp_path / "capture"),
+        "--output",
+        str(tmp_path / "output"),
+        "--configuration",
+        "grid-pooled-residual",
+        "--mechanism",
+        "centered",
+        "--model-sampling",
+        "voxel-first-model",
+        "--frames",
+        "320",
+    ]
     monkeypatch.setattr("sys.argv", arguments)
     with pytest.raises(SystemExit):
         adapter.main()

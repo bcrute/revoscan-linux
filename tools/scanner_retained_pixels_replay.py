@@ -24,9 +24,17 @@ _ACTIVE: ContextVar[bool] = ContextVar("m14_retained_pixel_replay", default=Fals
 
 
 def run(
-    capture: Path, output: Path, factors: Factors, *, retention_profile: str,
-    normal_profile: str, solver_profile: str, static: bool, frames: int,
-    skip_complete: int = 0, depth_band: tuple[float, float] | None = None,
+    capture: Path,
+    output: Path,
+    factors: Factors,
+    *,
+    retention_profile: str,
+    normal_profile: str,
+    solver_profile: str,
+    static: bool,
+    frames: int,
+    skip_complete: int = 0,
+    depth_band: tuple[float, float] | None = None,
 ) -> None:
     target, policy = settings(retention_profile, normal_profile, factors, solver_profile)
     if output.exists() or _ACTIVE.get():
@@ -45,16 +53,29 @@ def run(
     instances: list[RetainedPixelTracker] = []
     calls = 0
     report: dict[str, Any] = dict(
-        scope=__doc__, status="running", quality_qualification_allowed=False,
-        retention_profile=retention_profile, normal_profile=normal_profile,
-        diagnostic_source_profile=SOURCE_PROFILE, diagnostic_model_profile=None,
-        diagnostic_solver_profile=solver_profile, configuration=factors.identifier,
-        diagnostic_factors=factors.as_dict(), capture=str(capture), requested_frames=frames,
-        static=static, tracking_policy=policy.as_dict(), preparation_target_points=target,
-        actual_normal_neighbours=normal.neighbours, fit_records=normal.records,
-        retention_records=[], underlying_reports=[],
-        limitations=["Original trajectory and hash-bound companion must be read together.",
-                     "Reused recordings and concurrent timings do not establish qualification."],
+        scope=__doc__,
+        status="running",
+        quality_qualification_allowed=False,
+        retention_profile=retention_profile,
+        normal_profile=normal_profile,
+        diagnostic_source_profile=SOURCE_PROFILE,
+        diagnostic_model_profile=None,
+        diagnostic_solver_profile=solver_profile,
+        configuration=factors.identifier,
+        diagnostic_factors=factors.as_dict(),
+        capture=str(capture),
+        requested_frames=frames,
+        static=static,
+        tracking_policy=policy.as_dict(),
+        preparation_target_points=target,
+        actual_normal_neighbours=normal.neighbours,
+        fit_records=normal.records,
+        retention_records=[],
+        underlying_reports=[],
+        limitations=[
+            "Original trajectory and hash-bound companion must be read together.",
+            "Reused recordings and concurrent timings do not establish qualification.",
+        ],
     )
 
     def capacity(
@@ -63,7 +84,10 @@ def run(
         nonlocal calls
         calls += 1
         if calls != 1 or (profile, actual_factors, solver, model) != (
-            SOURCE_PROFILE, factors, solver_profile, None
+            SOURCE_PROFILE,
+            factors,
+            solver_profile,
+            None,
         ):
             raise RuntimeError("M14 requires exactly one declared capacity call")
         return target, policy
@@ -80,21 +104,38 @@ def run(
     try:
         with (
             patch.object(scanner_source_capacity, "settings", capacity),
-            patch.object(replay, "IncrementalTracker", tracker), normal.active()
+            patch.object(replay, "IncrementalTracker", tracker),
+            normal.active(),
         ):
             if static:
-                static_replay.run_static(capture, output, factors,
+                static_replay.run_static(
+                    capture,
+                    output,
+                    factors,
                     diagnostic_solver_profile=solver_profile,
-                    diagnostic_source_profile=SOURCE_PROFILE)
+                    diagnostic_source_profile=SOURCE_PROFILE,
+                )
             else:
-                motion_replay.run(capture, output, frames, (1,), skip_complete=skip_complete,
-                    depth_band=depth_band, diagnostic_scene=True, normals_backend="gpu",
-                    diagnostic_factors=factors.values, diagnostic_solver_profile=solver_profile,
-                    diagnostic_source_profile=SOURCE_PROFILE)
-        if calls != 1 or len(instances) != 1 or not normal.records or any(
-            r["status"] not in ("completed", "refused") for r in normal.records
-        ) or not report["retention_records"] or any(
-            r["status"] != "completed" for r in report["retention_records"]
+                motion_replay.run(
+                    capture,
+                    output,
+                    frames,
+                    (1,),
+                    skip_complete=skip_complete,
+                    depth_band=depth_band,
+                    diagnostic_scene=True,
+                    normals_backend="gpu",
+                    diagnostic_factors=factors.values,
+                    diagnostic_solver_profile=solver_profile,
+                    diagnostic_source_profile=SOURCE_PROFILE,
+                )
+        if (
+            calls != 1
+            or len(instances) != 1
+            or not normal.records
+            or any(r["status"] not in ("completed", "refused") for r in normal.records)
+            or not report["retention_records"]
+            or any(r["status"] != "completed" for r in report["retention_records"])
         ):
             raise RuntimeError("M14 actual capacity/tracker/fit/retention evidence is incomplete")
         report["status"] = "completed"
@@ -128,11 +169,18 @@ def main() -> None:
     parser.add_argument("--skip-complete", type=int, default=0)
     parser.add_argument("--depth-band", type=float, nargs=2)
     args = parser.parse_args()
-    run(args.capture, args.output, Factors(*args.configuration.split("-")),
-        retention_profile=args.retention, normal_profile=args.normal_scale,
-        solver_profile=args.mechanism, static=args.static, frames=args.frames,
+    run(
+        args.capture,
+        args.output,
+        Factors(*args.configuration.split("-")),
+        retention_profile=args.retention,
+        normal_profile=args.normal_scale,
+        solver_profile=args.mechanism,
+        static=args.static,
+        frames=args.frames,
         skip_complete=args.skip_complete,
-        depth_band=None if args.depth_band is None else tuple(args.depth_band))
+        depth_band=None if args.depth_band is None else tuple(args.depth_band),
+    )
 
 
 if __name__ == "__main__":

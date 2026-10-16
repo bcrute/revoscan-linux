@@ -74,8 +74,11 @@ class VoxelModelTracker(IncrementalTracker):
         if self._inside_model_sampling or len(self.model_sampling_records) >= 3000:
             raise RuntimeError("M11 refuses nested reference calls or more than 3000 calls")
         record: dict[str, Any] = dict(
-            profile=self.sampling_profile, accepted_frame_index=len(self._accepted),
-            status="running", original_reference_verified=False, contributors=[],
+            profile=self.sampling_profile,
+            accepted_frame_index=len(self._accepted),
+            status="running",
+            original_reference_verified=False,
+            contributors=[],
         )
         self.model_sampling_records.append(record)
         self._inside_model_sampling = True
@@ -95,7 +98,8 @@ class VoxelModelTracker(IncrementalTracker):
                     accepted = self._accepted[frame]
                     cloud = accepted.cloud
                     if (
-                        not cloud or len(cloud) > self._policy.retained_cloud_points
+                        not cloud
+                        or len(cloud) > self._policy.retained_cloud_points
                         or any(len(p) != 3 or not all(math.isfinite(x) for x in p) for p in cloud)
                     ):
                         raise RuntimeError("M11 requires finite retained native cloud provenance")
@@ -108,10 +112,15 @@ class VoxelModelTracker(IncrementalTracker):
                     for point in world:
                         key = tuple(math.floor(x / 1.5) for x in point)
                         voxel_frames.setdefault(key, set()).add(frame)
-                    record["contributors"].append(dict(
-                        frame=frame, position=position, retained_points=len(cloud),
-                        limit=limit, original_points=len(before),
-                    ))
+                    record["contributors"].append(
+                        dict(
+                            frame=frame,
+                            position=position,
+                            retained_points=len(cloud),
+                            limit=limit,
+                            original_points=len(before),
+                        )
+                    )
             if tuple(reconstructed) != points:
                 raise RuntimeError("M11 original reference reconstruction differs")
             record["original_reference_verified"] = True
@@ -136,10 +145,14 @@ class VoxelModelTracker(IncrementalTracker):
                 original if self.sampling_profile == "observe-stride" else (replacement, frames)
             )
             record.update(
-                status="completed", union_points=len(union), available_voxels=len(voxels),
-                voxel_first_points=len(replacement), returned_points=len(result[0]),
+                status="completed",
+                union_points=len(union),
+                available_voxels=len(voxels),
+                voxel_first_points=len(replacement),
+                returned_points=len(result[0]),
                 full_and_selected_voxels_exactly_idempotent=True,
-                union_points_sha256=point_digest(union), voxels_sha256=point_digest(voxels),
+                union_points_sha256=point_digest(union),
+                voxels_sha256=point_digest(voxels),
                 selected_points_sha256=point_digest(replacement),
                 selected_indices_sha256=hashlib.sha256(
                     ",".join(map(str, selected)).encode("ascii")

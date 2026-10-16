@@ -153,14 +153,15 @@ def test_failed_source_provenance_is_hashed_and_never_erased(
         loss.write_text(json.dumps({"failed_frames": [185, 186, 187]}))
     result = replay.source_tracking_loss(tmp_path)
     assert result["project_tracking_lost"] is project_marker
-    assert result["evidence"][project.name]["sha256"] == hashlib.sha256(
-        project.read_bytes()
-    ).hexdigest()
+    assert (
+        result["evidence"][project.name]["sha256"]
+        == hashlib.sha256(project.read_bytes()).hexdigest()
+    )
     assert (result["tracking_loss"] is not None) is sidecar
     if sidecar:
-        assert result["evidence"][loss.name]["sha256"] == hashlib.sha256(
-            loss.read_bytes()
-        ).hexdigest()
+        assert (
+            result["evidence"][loss.name]["sha256"] == hashlib.sha256(loss.read_bytes()).hexdigest()
+        )
 
 
 def test_default_replay_of_failed_source_remains_unqualified(replay, tmp_path, monkeypatch):

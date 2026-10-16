@@ -22,8 +22,15 @@ _ACTIVE: ContextVar[bool] = ContextVar("m12_capacity_split", default=False)
 
 
 def run(
-    capture: Path, output: Path, factors: Factors, *, capacity_profile: str,
-    solver_profile: str, static: bool, frames: int, skip_complete: int = 0,
+    capture: Path,
+    output: Path,
+    factors: Factors,
+    *,
+    capacity_profile: str,
+    solver_profile: str,
+    static: bool,
+    frames: int,
+    skip_complete: int = 0,
     depth_band: tuple[float, float] | None = None,
 ) -> None:
     preparation_target, policy = settings(capacity_profile, factors, solver_profile, None)
@@ -40,15 +47,25 @@ def run(
     ):
         raise RuntimeError("M12 requires original unpatched capacity hook and tracker")
     report: dict[str, Any] = dict(
-        scope=__doc__, status="running", quality_qualification_allowed=False,
-        capacity_profile=capacity_profile, diagnostic_source_profile=capacity_profile,
-        diagnostic_solver_profile=solver_profile, configuration=factors.identifier,
-        diagnostic_factors=factors.as_dict(), diagnostic_model_profile=None,
-        capture=str(capture), requested_frames=frames, static=static,
-        tracking_policy=policy.as_dict(), preparation_target_points=preparation_target,
+        scope=__doc__,
+        status="running",
+        quality_qualification_allowed=False,
+        capacity_profile=capacity_profile,
+        diagnostic_source_profile=capacity_profile,
+        diagnostic_solver_profile=solver_profile,
+        configuration=factors.identifier,
+        diagnostic_factors=factors.as_dict(),
+        diagnostic_model_profile=None,
+        capture=str(capture),
+        requested_frames=frames,
+        static=static,
+        tracking_policy=policy.as_dict(),
+        preparation_target_points=preparation_target,
         underlying_reports=[],
-        limitations=["Original replay and hash-bound capacity report must be read together.",
-                     "Repeated recordings and concurrent timings are not qualification."],
+        limitations=[
+            "Original replay and hash-bound capacity report must be read together.",
+            "Repeated recordings and concurrent timings are not qualification.",
+        ],
     )
     calls = 0
 
@@ -58,7 +75,10 @@ def run(
         nonlocal calls
         calls += 1
         if calls != 1 or (profile, actual_factors, solver, model) != (
-            capacity_profile, factors, solver_profile, None
+            capacity_profile,
+            factors,
+            solver_profile,
+            None,
         ):
             raise RuntimeError("M12 requires exactly one declared capacity settings call")
         return settings(profile, actual_factors, solver, model)
@@ -67,14 +87,27 @@ def run(
     try:
         with patch.object(scanner_source_capacity, "settings", capacity):
             if static:
-                static_replay.run_static(capture, output, factors,
+                static_replay.run_static(
+                    capture,
+                    output,
+                    factors,
                     diagnostic_solver_profile=solver_profile,
-                    diagnostic_source_profile=capacity_profile)
+                    diagnostic_source_profile=capacity_profile,
+                )
             else:
-                motion_replay.run(capture, output, frames, (1,), skip_complete=skip_complete,
-                    depth_band=depth_band, diagnostic_scene=True, normals_backend="gpu",
-                    diagnostic_factors=factors.values, diagnostic_solver_profile=solver_profile,
-                    diagnostic_source_profile=capacity_profile)
+                motion_replay.run(
+                    capture,
+                    output,
+                    frames,
+                    (1,),
+                    skip_complete=skip_complete,
+                    depth_band=depth_band,
+                    diagnostic_scene=True,
+                    normals_backend="gpu",
+                    diagnostic_factors=factors.values,
+                    diagnostic_solver_profile=solver_profile,
+                    diagnostic_source_profile=capacity_profile,
+                )
         if calls != 1:
             raise RuntimeError("M12 declared capacity hook was not called")
         report["status"] = "completed"
@@ -107,10 +140,17 @@ def main() -> None:
     parser.add_argument("--skip-complete", type=int, default=0)
     parser.add_argument("--depth-band", type=float, nargs=2)
     args = parser.parse_args()
-    run(args.capture, args.output, Factors(*args.configuration.split("-")),
-        capacity_profile=args.capacity, solver_profile=args.mechanism,
-        static=args.static, frames=args.frames, skip_complete=args.skip_complete,
-        depth_band=None if args.depth_band is None else tuple(args.depth_band))
+    run(
+        args.capture,
+        args.output,
+        Factors(*args.configuration.split("-")),
+        capacity_profile=args.capacity,
+        solver_profile=args.mechanism,
+        static=args.static,
+        frames=args.frames,
+        skip_complete=args.skip_complete,
+        depth_band=None if args.depth_band is None else tuple(args.depth_band),
+    )
 
 
 if __name__ == "__main__":
