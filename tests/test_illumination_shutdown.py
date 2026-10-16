@@ -263,7 +263,8 @@ class _BaseExceptionForTest(BaseException):
 
 class _CloseFailureFake(FakeUsbfs):
     def close(self, fd: int) -> None:
-        self.closed.append(fd)
+        # A failed close still frees the descriptor: release and record it, then fail.
+        super().close(fd)
         raise OSError(errno.EIO, "close failed")
 
 
@@ -420,7 +421,7 @@ def test_post_open_identity_mutation_is_refused_without_transfer(healthy: SysfsB
     assert outcome.status is ShutdownStatus.DEVICE_REPLACED
     assert outcome.transfer is None
     assert fake.controls == []
-    assert fake.closed == [7]
+    assert fake.closed == [fake.fd]
 
 
 def test_absent_device_does_not_send_a_write(empty_sysfs: SysfsBuilder) -> None:

@@ -12,6 +12,7 @@ import ast
 import contextlib
 import ctypes
 import errno
+import os
 import signal
 import struct
 import tokenize
@@ -110,6 +111,7 @@ class FakeUsbfs:
         self.opened: list[str] = []
         self.calls: list[tuple[int, bytes]] = []
         self.closed: list[int] = []
+        self.fds: list[int] = []
         self.ticks = 0.0
 
     # -- injected syscalls ---------------------------------------------------
@@ -118,7 +120,13 @@ class FakeUsbfs:
         if self.open_error is not None:
             raise self.open_error
         self.opened.append(path)
-        return 7
+        # A real descriptor on the stand-in node, never a bare integer: the backend
+        # fstats what it opened to prove the device did not change underneath it, so a
+        # made-up number names whatever that descriptor is in this process (/dev/null
+        # on the CI hosts) and every run reads as DEVICE_REPLACED.
+        fd = os.open(path, os.O_RDWR | os.O_CLOEXEC)
+        self.fds.append(fd)
+        return fd
 
     def ioctl(self, fd: int, cmd: int, arg: bytearray, mutate: bool) -> int:
         self.calls.append((cmd, bytes(arg)))
@@ -142,12 +150,19 @@ class FakeUsbfs:
 
     def close(self, fd: int) -> None:
         self.closed.append(fd)
+        os.close(fd)
 
     def clock(self) -> float:
         self.ticks += 0.25
         return self.ticks
 
     # -- convenience ---------------------------------------------------------
+
+    @property
+    def fd(self) -> int:
+        """The one descriptor this fake handed out."""
+        assert len(self.fds) == 1, self.fds
+        return self.fds[0]
 
     @property
     def commands(self) -> list[int]:
@@ -451,7 +466,7 @@ def test_a_driver_change_between_sysfs_and_the_open_descriptor_is_refused(
     assert "'usbfs'" in outcome.detail
     assert fake.driver_codes == []
     assert USBDEVFS_CLAIMINTERFACE not in fake.commands
-    assert fake.closed == [7]
+    assert fake.closed == [fake.fd]
 
 
 def test_reenumeration_between_resolve_and_detach_is_caught(healthy: SysfsBuilder) -> None:
@@ -471,7 +486,7 @@ def test_reenumeration_between_resolve_and_detach_is_caught(healthy: SysfsBuilde
     assert outcome.status is OwnershipStatus.DEVICE_REPLACED
     assert outcome.exit_code == 8
     assert fake.calls == []
-    assert fake.closed == [7]
+    assert fake.closed == [fake.fd]
 
 
 def test_permission_failure_on_open_is_distinct(healthy: SysfsBuilder) -> None:
@@ -504,7 +519,7 @@ def test_successful_lifecycle_runs_exactly_six_ioctls_in_order(healthy: SysfsBui
     ]
     assert fake.driver_codes == [USBDEVFS_DISCONNECT, USBDEVFS_CONNECT]
     assert len(fake.opened) == 1
-    assert fake.closed == [7]
+    assert fake.closed == [fake.fd]
 
 
 def test_the_read_uses_the_unchanged_whitelisted_setup_packet(healthy: SysfsBuilder) -> None:
@@ -607,7 +622,7 @@ def test_a_failed_transfer_still_releases_and_reconnects(
     assert outcome.cleanup.ok
     assert phases_of(outcome) == FULL_ORDER
     assert fake.driver_codes == [USBDEVFS_DISCONNECT, USBDEVFS_CONNECT]
-    assert fake.closed == [7]
+    assert fake.closed == [fake.fd]
 
 
 def test_a_short_response_still_releases_and_reconnects(healthy: SysfsBuilder) -> None:
@@ -646,7 +661,7 @@ def test_an_unexpected_python_exception_still_reconnects(healthy: SysfsBuilder) 
     assert outcome.cleanup.attempted
     assert outcome.cleanup.ok
     assert fake.driver_codes == [USBDEVFS_DISCONNECT, USBDEVFS_CONNECT]
-    assert fake.closed == [7]
+    assert fake.closed == [fake.fd]
 
 
 def test_a_signal_inside_the_detached_window_still_reconnects(healthy: SysfsBuilder) -> None:
@@ -673,7 +688,7 @@ def test_a_signal_inside_the_detached_window_still_reconnects(healthy: SysfsBuil
         Phase.RECONNECT,
     ]
     assert fake.driver_codes == [USBDEVFS_DISCONNECT, USBDEVFS_CONNECT]
-    assert fake.closed == [7]
+    assert fake.closed == [fake.fd]
 
 
 # --- the boundary around the disconnect ioctl ---------------------------------
@@ -734,7 +749,7 @@ def test_an_interruption_of_the_disconnect_ioctl_still_reconnects(
     assert USBDEVFS_CLAIMINTERFACE not in fake.commands
     assert USBDEVFS_RELEASEINTERFACE not in fake.commands
     assert USBDEVFS_CONTROL not in fake.commands
-    assert fake.closed == [7]
+    assert fake.closed == [fake.fd]
 
 
 def test_an_interruption_after_the_disconnect_returns_still_reconnects(
@@ -791,7 +806,7 @@ def test_a_baseexception_the_guard_cannot_convert_still_reconnects(
         backend.run(REAL_SERIAL)
     # the exception is not swallowed, but the driver is still handed back first
     assert fake.driver_codes == [USBDEVFS_DISCONNECT, USBDEVFS_CONNECT]
-    assert fake.closed == [7]
+    assert fake.closed == [fake.fd]
 
 
 @pytest.mark.parametrize(
@@ -873,7 +888,7 @@ def test_a_termination_at_cleanup_entry_still_cleans_up_once(healthy: SysfsBuild
     assert fake.commands.count(USBDEVFS_RELEASEINTERFACE) == 1
     assert fake.driver_codes.count(USBDEVFS_CONNECT) == 1
     assert phases_of(outcome).count(Phase.RECONNECT) == 1
-    assert fake.closed == [7]
+    assert fake.closed == [fake.fd]
 
 
 def test_a_termination_after_cleanup_starts_is_absorbed_and_reported(
@@ -921,7 +936,7 @@ def test_cleanup_is_only_marked_done_once_it_has_been_attempted(
     assert "did not finish" in outcome.cleanup.note
     assert outcome.cleanup.guidance is not None
     assert outcome.exit_code == CLEANUP_FAILED_EXIT
-    assert fake.closed == [7]
+    assert fake.closed == [fake.fd]
 
 
 # --- cleanup failure ----------------------------------------------------------
@@ -967,7 +982,7 @@ def test_a_cleanup_that_raises_is_recorded_not_propagated(healthy: SysfsBuilder)
     reconnect = outcome.phase(Phase.RECONNECT)
     assert reconnect is not None
     assert "KeyboardInterrupt" in reconnect.detail
-    assert fake.closed == [7]
+    assert fake.closed == [fake.fd]
 
 
 def test_cleanup_failure_outranks_every_primary_status(healthy: SysfsBuilder) -> None:

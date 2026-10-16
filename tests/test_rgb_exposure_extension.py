@@ -374,7 +374,7 @@ def test_changed_identity_after_open_is_refused(healthy: SysfsBuilder) -> None:
     result = backend.run(REAL_SERIAL)
     assert result.status is OwnershipStatus.DEVICE_REPLACED
     assert result.transfers == ()
-    assert fake.closed == [7]
+    assert fake.closed == [fake.fd]
     assert fake.driver_codes == []
     assert fake.controls == []
 

@@ -11,6 +11,7 @@ import ast
 import ctypes
 import errno
 import hashlib
+import os
 import struct
 import tokenize
 from dataclasses import replace
@@ -80,13 +81,20 @@ class FakeSyscalls:
         self.opened: list[tuple[str, int]] = []
         self.ioctls: list[tuple[int, int, bytes]] = []
         self.closed: list[int] = []
+        self.fds: list[int] = []
         self.ticks = iter([1.0, 1.25])
 
     def open(self, path: str) -> int:
         if self.open_error is not None:
             raise self.open_error
-        self.opened.append((path, 7))
-        return 7
+        # A real descriptor on the stand-in node, never a bare integer: the backend
+        # fstats what it opened to prove the device did not change underneath it, so a
+        # made-up number names whatever that descriptor is in this process (/dev/null
+        # on the CI hosts) and every run reads as DEVICE_REPLACED.
+        fd = os.open(path, os.O_RDWR | os.O_CLOEXEC)
+        self.fds.append(fd)
+        self.opened.append((path, fd))
+        return fd
 
     def ioctl(self, fd: int, cmd: int, arg: bytearray, mutate: bool) -> int:
         self.ioctls.append((fd, cmd, bytes(arg)))
@@ -98,9 +106,16 @@ class FakeSyscalls:
 
     def close(self, fd: int) -> None:
         self.closed.append(fd)
+        os.close(fd)
 
     def clock(self) -> float:
         return next(self.ticks, 1.25)
+
+    @property
+    def fd(self) -> int:
+        """The one descriptor this fake handed out."""
+        assert len(self.fds) == 1, self.fds
+        return self.fds[0]
 
 
 def make_backend(healthy: SysfsBuilder, fake: FakeSyscalls) -> UsbfsControlBackend:
@@ -322,7 +337,7 @@ def test_successful_read_issues_exactly_one_control_ioctl(healthy: SysfsBuilder)
 
     assert len(fake.opened) == 1
     assert [cmd for _, cmd, _ in fake.ioctls] == [USBDEVFS_CONTROL]
-    assert fake.closed == [7]
+    assert fake.closed == [fake.fd]
 
     (_, _, packed) = fake.ioctls[0]
     assert packed[:12] == bytes.fromhex("a181000600033c00b80b0000")
@@ -428,7 +443,7 @@ def test_timeout_is_distinct_from_other_ioctl_errors(healthy: SysfsBuilder) -> N
     assert outcome.status is ControlStatus.TIMEOUT
     assert outcome.exit_code == 4
     assert outcome.duration_s is not None
-    assert fake.closed == [7]
+    assert fake.closed == [fake.fd]
 
 
 def test_busy_interface_is_an_ioctl_error(healthy: SysfsBuilder) -> None:
@@ -438,7 +453,7 @@ def test_busy_interface_is_an_ioctl_error(healthy: SysfsBuilder) -> None:
     assert outcome.status is ControlStatus.IOCTL_ERROR
     assert outcome.exit_code == 5
     assert outcome.errno_name == "EBUSY"
-    assert fake.closed == [7]
+    assert fake.closed == [fake.fd]
 
 
 def test_short_response_is_distinct(healthy: SysfsBuilder) -> None:
@@ -484,7 +499,7 @@ def test_reenumeration_between_resolve_and_transfer_is_caught(healthy: SysfsBuil
     assert outcome.status is ControlStatus.DEVICE_REPLACED
     assert outcome.exit_code == 8
     assert fake.ioctls == []
-    assert fake.closed == [7]
+    assert fake.closed == [fake.fd]
 
 
 def test_devnum_change_between_resolve_and_transfer_is_caught(healthy: SysfsBuilder) -> None:
@@ -503,7 +518,7 @@ def test_devnum_change_between_resolve_and_transfer_is_caught(healthy: SysfsBuil
     assert outcome.status is ControlStatus.DEVICE_REPLACED
     assert "devnum" in outcome.detail
     assert fake.ioctls == []
-    assert fake.closed == [7]
+    assert fake.closed == [fake.fd]
 
 
 def test_missing_usbfs_node_is_absent(builder: SysfsBuilder) -> None:
@@ -520,7 +535,7 @@ def test_fd_is_closed_even_when_parsing_the_reply_fails(healthy: SysfsBuilder) -
     fake = FakeSyscalls(reply=bytes(60), transferred=-1)
     outcome = make_backend(healthy, fake).read(REAL_SERIAL)
     assert outcome.status is ControlStatus.IOCTL_ERROR
-    assert fake.closed == [7]
+    assert fake.closed == [fake.fd]
 
 
 # --- outcome shape ------------------------------------------------------------

@@ -584,7 +584,7 @@ def test_a_complete_read_yields_the_record_and_both_undos(healthy: SysfsBuilder)
         "2101000100043c00e8030000",
     ]
     assert fake.driver_codes == [USBDEVFS_DISCONNECT, USBDEVFS_CONNECT]
-    assert fake.closed == [7]
+    assert fake.closed == [fake.fd]
 
 
 def test_chunks_are_assembled_in_the_order_they_arrive(healthy: SysfsBuilder) -> None:
@@ -924,7 +924,7 @@ def test_a_signal_during_any_transfer_still_clears_and_reconnects(
     assert fake.written[-1] == ZERO_PAYLOAD
     assert fake.written.count(ZERO_PAYLOAD) == 1
     assert fake.driver_codes == [USBDEVFS_DISCONNECT, USBDEVFS_CONNECT]
-    assert fake.closed == [7]
+    assert fake.closed == [fake.fd]
 
 
 @pytest.mark.parametrize(
@@ -964,7 +964,7 @@ def test_a_signal_during_the_driver_check_leaves_the_device_untouched(
         run_with(healthy, fake)
     assert fake.controls == []
     assert fake.driver_codes == []
-    assert fake.closed == [7]
+    assert fake.closed == [fake.fd]
 
 
 def test_an_unexpected_python_exception_still_clears_and_reconnects(
@@ -983,7 +983,7 @@ def test_an_unexpected_python_exception_still_clears_and_reconnects(
     assert outcome.cleanup.ok
     assert outcome.record is None
     assert fake.written == [PATH_PAYLOAD, ZERO_PAYLOAD]
-    assert fake.closed == [7]
+    assert fake.closed == [fake.fd]
 
 
 # --- the dry path -------------------------------------------------------------

@@ -23,6 +23,7 @@ import hashlib
 import inspect
 import json
 import math
+import os
 import signal
 import struct
 from pathlib import Path
@@ -135,6 +136,7 @@ class FakeUsbfs:
         self.calls: list[tuple[int, bytes]] = []
         self.controls: list[tuple[bytes, bytes]] = []
         self.closed: list[int] = []
+        self.fds: list[int] = []
         self.ticks = 0.0
 
     # -- injected syscalls ---------------------------------------------------
@@ -143,7 +145,13 @@ class FakeUsbfs:
         if self.open_error is not None:
             raise self.open_error
         self.opened.append(path)
-        return 7
+        # A real descriptor on the stand-in node, never a bare integer: the backend
+        # fstats what it opened to prove the device did not change underneath it, so a
+        # made-up number names whatever that descriptor is in this process (/dev/null
+        # on the CI hosts) and every run reads as DEVICE_REPLACED.
+        fd = os.open(path, os.O_RDWR | os.O_CLOEXEC)
+        self.fds.append(fd)
+        return fd
 
     def ioctl(self, fd: int, cmd: int, arg: bytearray, mutate: bool) -> int:
         self.calls.append((cmd, bytes(arg)))
@@ -179,12 +187,19 @@ class FakeUsbfs:
 
     def close(self, fd: int) -> None:
         self.closed.append(fd)
+        os.close(fd)
 
     def clock(self) -> float:
         self.ticks += 0.25
         return self.ticks
 
     # -- convenience ---------------------------------------------------------
+
+    @property
+    def fd(self) -> int:
+        """The one descriptor this fake handed out."""
+        assert len(self.fds) == 1, self.fds
+        return self.fds[0]
 
     @property
     def commands(self) -> list[int]:
@@ -640,7 +655,7 @@ def test_a_complete_run_sends_exactly_the_two_whitelisted_transfers(
     assert fake.setups == [EXPECTED_WRITE_SETUP, EXPECTED_READ_SETUP]
     assert fake.written == [PROPERTY_PAYLOAD]
     assert fake.driver_codes == [USBDEVFS_DISCONNECT, USBDEVFS_CONNECT]
-    assert fake.closed == [7]
+    assert fake.closed == [fake.fd]
 
 
 def test_the_complete_run_walks_the_lifecycle_in_order(healthy: SysfsBuilder) -> None:
@@ -869,7 +884,7 @@ def test_a_signal_at_either_transfer_still_reaches_the_driver_handback(
     assert outcome.protocol_cleanup.ok and not outcome.protocol_cleanup.attempted
     assert fake.driver_codes == [USBDEVFS_DISCONNECT, USBDEVFS_CONNECT]
     assert USBDEVFS_RELEASEINTERFACE in fake.commands
-    assert fake.closed == [7]
+    assert fake.closed == [fake.fd]
 
 
 @pytest.mark.parametrize(
@@ -906,7 +921,7 @@ def test_a_signal_during_the_driver_check_leaves_the_device_untouched(
         run_with(healthy, fake)
     assert fake.controls == []
     assert fake.driver_codes == []
-    assert fake.closed == [7]
+    assert fake.closed == [fake.fd]
 
 
 @pytest.mark.parametrize("index", [0, 1])
@@ -930,7 +945,7 @@ def test_an_unexpected_exception_at_either_transfer_still_reconnects(
     assert outcome.cleanup.attempted and outcome.cleanup.ok
     assert fake.driver_codes == [USBDEVFS_DISCONNECT, USBDEVFS_CONNECT]
     assert USBDEVFS_RELEASEINTERFACE in fake.commands
-    assert fake.closed == [7]
+    assert fake.closed == [fake.fd]
     assert len(fake.controls) == index + 1
 
 

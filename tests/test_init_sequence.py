@@ -14,6 +14,7 @@ import ast
 import ctypes
 import errno
 import inspect
+import os
 import signal
 import struct
 import tokenize
@@ -137,6 +138,7 @@ class FakeUsbfs:
         self.calls: list[tuple[int, bytes]] = []
         self.controls: list[tuple[bytes, bytes]] = []
         self.closed: list[int] = []
+        self.fds: list[int] = []
         self.ticks = 0.0
 
     # -- injected syscalls ---------------------------------------------------
@@ -145,7 +147,13 @@ class FakeUsbfs:
         if self.open_error is not None:
             raise self.open_error
         self.opened.append(path)
-        return 7
+        # A real descriptor on the stand-in node, never a bare integer: the backend
+        # fstats what it opened to prove the device did not change underneath it, so a
+        # made-up number names whatever that descriptor is in this process (/dev/null
+        # on the CI hosts) and every run reads as DEVICE_REPLACED.
+        fd = os.open(path, os.O_RDWR | os.O_CLOEXEC)
+        self.fds.append(fd)
+        return fd
 
     def ioctl(self, fd: int, cmd: int, arg: bytearray, mutate: bool) -> int:
         self.calls.append((cmd, bytes(arg)))
@@ -181,12 +189,19 @@ class FakeUsbfs:
 
     def close(self, fd: int) -> None:
         self.closed.append(fd)
+        os.close(fd)
 
     def clock(self) -> float:
         self.ticks += 0.25
         return self.ticks
 
     # -- convenience ---------------------------------------------------------
+
+    @property
+    def fd(self) -> int:
+        """The one descriptor this fake handed out."""
+        assert len(self.fds) == 1, self.fds
+        return self.fds[0]
 
     @property
     def commands(self) -> list[int]:
@@ -582,7 +597,7 @@ def test_reenumeration_between_resolve_and_detach_writes_nothing(healthy: SysfsB
     assert outcome.status is OwnershipStatus.DEVICE_REPLACED
     assert outcome.exit_code == 8
     assert fake.calls == []
-    assert fake.closed == [7]
+    assert fake.closed == [fake.fd]
 
 
 # --- the happy path -----------------------------------------------------------
@@ -599,7 +614,7 @@ def test_a_successful_run_issues_exactly_the_four_transfers_in_order(
     assert fake.commands == FULL_COMMANDS
     assert fake.driver_codes == [USBDEVFS_DISCONNECT, USBDEVFS_CONNECT]
     assert fake.opened == [str(healthy.dev / "bus" / "usb" / "001" / "024")]
-    assert fake.closed == [7]
+    assert fake.closed == [fake.fd]
     assert steps_of(outcome) == [
         Step.PATH_WRITE,
         Step.RESULT_READ,
@@ -660,7 +675,7 @@ def test_every_transfer_shares_the_one_descriptor(healthy: SysfsBuilder) -> None
     fake = FakeUsbfs()
     make_backend(healthy, fake).run(REAL_SERIAL)
     assert len(fake.opened) == 1
-    assert fake.closed == [7]
+    assert fake.closed == [fake.fd]
 
 
 # --- divergence ---------------------------------------------------------------
@@ -884,7 +899,7 @@ def test_a_signal_during_any_transfer_still_clears_and_reconnects(
     assert outcome.cleanup.ok
     assert fake.written[-1] == ZERO_PAYLOAD
     assert fake.driver_codes == [USBDEVFS_DISCONNECT, USBDEVFS_CONNECT]
-    assert fake.closed == [7]
+    assert fake.closed == [fake.fd]
 
 
 @pytest.mark.parametrize(
@@ -931,7 +946,7 @@ def test_a_signal_during_the_driver_check_leaves_the_device_untouched(
         make_backend(healthy, fake).run(REAL_SERIAL)
     assert fake.controls == []
     assert fake.driver_codes == []
-    assert fake.closed == [7]
+    assert fake.closed == [fake.fd]
 
 
 def test_an_interruption_after_the_path_write_returns_still_clears(
@@ -980,7 +995,7 @@ def test_an_unexpected_python_exception_still_clears_and_reconnects(
     assert outcome.protocol_cleanup.attempted and outcome.protocol_cleanup.ok
     assert outcome.cleanup.ok
     assert fake.written == [PATH_PAYLOAD, ZERO_PAYLOAD]
-    assert fake.closed == [7]
+    assert fake.closed == [fake.fd]
 
 
 def test_the_operation_refuses_to_clear_twice(healthy: SysfsBuilder) -> None:
@@ -1044,4 +1059,4 @@ def test_a_protocol_undo_that_escapes_wholesale_still_reconnects(
     assert outcome.cleanup.attempted and outcome.cleanup.ok
     assert fake.driver_codes == [USBDEVFS_DISCONNECT, USBDEVFS_CONNECT]
     assert USBDEVFS_RELEASEINTERFACE in fake.commands
-    assert fake.closed == [7]
+    assert fake.closed == [fake.fd]

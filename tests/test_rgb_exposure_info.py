@@ -342,7 +342,8 @@ def test_release_failure_still_reconnects(healthy: SysfsBuilder) -> None:
 
 class _CloseFailureFake(FakeUsbfs):
     def close(self, fd: int) -> None:
-        self.closed.append(fd)
+        # A failed close still frees the descriptor: release and record it, then fail.
+        super().close(fd)
         raise OSError(errno.EIO, "close failed")
 
 
