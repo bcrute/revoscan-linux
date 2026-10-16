@@ -27,7 +27,7 @@ Latest owner update, 2026-09-10: [reuse the existing staircase before requiring
 a new print](stationary-reference-readiness.md). Its two highest tread tops are
 reported **16.08/25.98 mm from the underside**, giving a provisional **9.90 mm**
 difference. These do not measure the separate pocket plateau. The original
-print/CAD adjustment is unchanged; the [supplemental record](../reference/targets/reconstruction_v1/prints/physical-print-20260831-steps-20260910.json)
+print/CAD adjustment is unchanged; the [supplemental record](../../reference/targets/reconstruction_v1/prints/physical-print-20260831-steps-20260910.json)
 retains the readings and limitations. Next setup is a supported scanner and
 stopped table with both staircase tread tops visible, not the pocket floor or
 underside. No new capture or accuracy result; earlier next-action wording below
@@ -201,7 +201,7 @@ it is not an independently measured indexed fixture.
 
 The operator reminded us that the printed target's major dimensions had already
 been measured and compared with nominal CAD. The recovered owner record is
-[`physical-print-20260831.json`](../reference/targets/reconstruction_v1/prints/physical-print-20260831.json),
+[`physical-print-20260831.json`](../../reference/targets/reconstruction_v1/prints/physical-print-20260831.json),
 for `reconstruction-target-v1`:
 
 | Dimension | Nominal CAD (mm) | Measured print (mm) | Print minus nominal (mm) |

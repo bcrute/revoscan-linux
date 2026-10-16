@@ -33,7 +33,7 @@ records unchanged; M27 remains stopped. Do not modify the sealed root.
 
 ## Physical reference and acquisition
 
-The [owner's readings](../reference/targets/reconstruction_v1/prints/physical-print-20260831-steps-20260910.json)
+The [owner's readings](../../reference/targets/reconstruction_v1/prints/physical-print-20260831-steps-20260910.json)
 are **16.08/25.98 mm from the flat underside to the two highest staircase treads**,
 nominally total heights 16/26 mm. They are not heights above the base top or a
 measurement of the separate pocket plateau. Subtracting gives a provisional

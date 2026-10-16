@@ -37,7 +37,7 @@ verify unchanged; M27 remains stopped. Do not modify the sealed root.
 
 ## Reference and clean acquisition
 
-The [physical reference record](../reference/targets/reconstruction_v1/prints/physical-print-20260831-steps-20260910.json)
+The [physical reference record](../../reference/targets/reconstruction_v1/prints/physical-print-20260831-steps-20260910.json)
 still contains one owner reading each: **16.08 and 25.98 mm from the underside**,
 for the two highest staircase treads. Their provisional difference is 9.90 mm.
 There is no new measurement of base thickness or the pocket plateau. Original

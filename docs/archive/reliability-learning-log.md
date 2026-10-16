@@ -53,7 +53,7 @@ Latest owner-measurement update, 2026-09-10: [existing staircase reference](stat
 Do not require a new print before checking the existing target. The two highest
 staircase treads were reported as **16.08/25.98 mm from the physical underside**,
 not above the base top and not the pocket plateau. A separate [measurement
-record](../reference/targets/reconstruction_v1/prints/physical-print-20260831-steps-20260910.json)
+record](../../reference/targets/reconstruction_v1/prints/physical-print-20260831-steps-20260910.json)
 preserves the verbatim message, CAD surface identity and original print record.
 The difference **9.90 mm** is provisional common-datum arithmetic, not a
 certified plane spacing. No nominal base subtraction, rescaling or accuracy

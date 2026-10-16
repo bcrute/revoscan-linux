@@ -41,14 +41,20 @@ reference. For the historical 58.0 mm can the limit is 0.174 mm.
 
 ## Current scorecard
 
+Updated 2026-09-24 ([platform-width-20260924.md](platform-width-20260924.md)). The
+owner's working tolerance since 2026-09-16 is 0.2 mm + 0.3% of the dimension; the
+0.3% limits are given beside it because criterion 1 was written against them.
+
 | Criterion | Current evidence | Status |
 | --- | --- | --- |
-| Dimensions | Latest combined turntable control is X/Y 0.74996/0.63347 mm short, about 0.8172%/0.7750%. Replayed retained sprayed-can mean is 0.283415 mm short (0.4886%); fixed tail-refit diagnostic is 0.286895 mm short (0.49465%). All real can comparisons remain inconclusive under the preserved validation rules. | Not met |
-| Repeatability / different component | Existing repeats show common undersizing; no three passing independent acquisitions and passing different-component check exist. | Not met |
-| Required geometry | Pocket-floor visibility is pose/exposure-dependent; latest short-exposure turn has no scored floor coverage and upper-ramp margin is limited. | Not qualified |
-| End-to-end workflow | Latest long acquisition and restoration are clean, but that does not complete three dimension-qualified CAD deliveries. | Partially demonstrated |
+| Dimensions | Most of the historical undersize came from `scanner3d.turntable`: its centre estimate is biased by about 0.25 mm, and that eroded every width, by 0.35-0.38 mm on a synthetic sweep with exact truth. The registration now refines every angle and the centre. The product's own poses on the three 2026-09-10 turns of the platform (metric correction on, unchanged 2026-09-09 mid-height scorer) read X/Y +0.136/+0.241, +0.095/+0.181 and +0.148/+0.231 mm against 91.77/81.74 mm calipers. The limits are 0.475/0.445 mm (owner) and 0.275/0.245 mm (0.3%): all pass, the first turn's Y by 0.004 mm. The full-turn cue ball fused under the new registration reads 57.174 mm (−0.091, −0.16%); its limit is 0.372 mm. The three turns are one stream, and each platform width rests on a single caliper reading. | Passing on reanalysis; fresh acquisitions owed |
+| Repeatability / different component | The three 2026-09-10 turns agree to 0.05 mm on X and 0.06 mm on Y under the new registration, but they are one stream, not three independent acquisitions. No different component has been checked. | Not met |
+| Required geometry | About 95% of CAD points observed and 23-24 of 24 surfaces inside 1.5 mm on the 2026-09-10 turns. Pocket-floor visibility is still pose- and exposure-dependent. | Not qualified |
+| End-to-end workflow | `scanner3d sweep --exposure-ms` sets the depth exposure in-stream and restores it, verified live. The application's Reconstruct + export uses the new registration. No capture-to-CAD delivery has been made with the new registration. | Partially demonstrated |
 
-Sources: [full-turn comparison](component-turn-exposure.md),
+Sources: [2026-09-24 platform widths](platform-width-20260924.md),
+[turntable registration](turntable-registration.md),
+[full-turn comparison](component-turn-exposure.md),
 [can measurements](metric-validation.md),
 [calibration chronology](reliability-calibration-semantics.md), and
 [practical component history](practical-component-scanning.md).
@@ -107,7 +113,7 @@ the complete workflow.
 Current update, 2026-09-10: a new block would require printing, so its necessity
 is not assumed. The owner supplied underside-to-top heights **16.08/25.98 mm**
 for the two highest treads of the existing staircase, not the pocket plateau.
-The [supplemental record](../reference/targets/reconstruction_v1/prints/physical-print-20260831-steps-20260910.json)
+The [supplemental record](../../reference/targets/reconstruction_v1/prints/physical-print-20260831-steps-20260910.json)
 preserves both readings and their datum. Their provisional difference is
 **9.90 mm**; do not subtract nominal base thickness or replace a different
 reference dimension. Next is a supported, stopped view exposing both tread tops,

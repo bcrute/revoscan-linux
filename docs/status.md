@@ -1,0 +1,121 @@
+# Project status
+
+Current state of the scanner project in one page. Written 2026-10-15 from a
+read-only audit of the repository, the captures on disk and the application
+log; it replaces the role of the 2026-09-10 checkpoint and the reliability
+learning log, both now in `archive/`. Update this page, not a new checkpoint.
+
+## Objective
+
+Useful, dimensionally trustworthy scans of 1/10-scale RC crawler chassis
+parts on Linux, captured hand-held in pieces (the turntable is a convenience,
+not the goal). The parts are mostly metal.
+
+## Acceptance criteria (owner, 2026-09-10 and 2026-09-16)
+
+1. **Dimensions:** each preselected, physically measured dimension within
+   0.2 mm + 0.3% of the dimension (owner tolerance of 2026-09-16; the original
+   criterion was 0.3% alone).
+2. **Repeatability:** three independent acquisitions of the same object under
+   one fixed recipe, then a different component. Reprocessing one recording
+   does not count.
+3. **Useful geometry:** the exterior and mounting references needed to place
+   the part in CAD are actually observed, not inferred.
+4. **Usable workflow:** capture, stop, save, reopen, export and import into
+   CAD without unexplained reconnects or parameter tuning.
+
+## Scorecard
+
+| Criterion | Evidence | Status |
+| --- | --- | --- |
+| Dimensions | Three 2026-09-10 turns of the printed platform under the 2026-09-24 joint refinement read +0.10 to +0.24 mm against 91.77 / 81.74 mm calipers, inside both limits. The fused full-turn cue ball reads 57.174 mm against 57.265 (-0.16%). All three turns are one stream and the platform rests on one caliper reading per wall. | Passing on reanalysis; fresh acquisitions owed |
+| Repeatability | No independent acquisitions under the current registration; no second component. | Not met |
+| Geometry | About 95% of CAD points observed on the platform; pocket floor visibility depends on pose and exposure. Nothing scanned on a real chassis part. | Not qualified |
+| Workflow | Capture, reconstruct and export run from the application; `scanner3d sweep --exposure-ms` sets exposure in-stream. No capture-to-CAD delivery has been made with the current registration. | Partially demonstrated |
+
+Details: [metric-accuracy.md](metric-accuracy.md).
+
+## What works
+
+- Capture over USB with no vendor software: depth stream, colour stream,
+  project file per capture, in-stream exposure control from the CLI.
+- Turntable reconstruction: the fixed-axis model with joint angle and centre
+  refinement registers full turns coherently and lands the CAD target at
+  0.50 mm RMS. [registration.md](registration.md).
+- Hand-held in slow stretches, with loss recovery and scan-in-pieces whose
+  joins are made offline. [tracking.md](tracking.md).
+- TSDF fusion, mesh export, texturing.
+
+## What does not work yet
+
+- **Hand-held reliability.** Every hand-held capture by the owner since
+  2026-09-24 ended in a tracking loss. The tracker runs at 4.5 depth frames a
+  second, accepted poses drift by millimetres, and a piece can still contain a
+  wrong stretch that no gate sees. Since 2026-10-15 a contested adjacent step
+  is checked by a seedless feature search, which catches the wrong-basin step
+  found in 20260928-150210; slow rotation drift on a small surface patch is
+  not caught (docs/tracking.md, open problem 1).
+- **Independent dimensional evidence.** See the scorecard.
+- **Metal parts.** Red anodised aluminium returned about 2% of pixels under
+  the scanner's blue light (2026-10-01). Chalk spray is the practical fix and
+  has not been tried.
+
+## The 2026-10-15 audit finding
+
+Every capture on disk was taken outside the sensor's published envelope, and
+the application never left its power-on exposure.
+
+| Capture | Median depth | Valid pixels |
+| --- | ---: | ---: |
+| Owner hand-held 2026-09-30 | 230 mm | 24% |
+| Owner hand-held 2026-09-28 | 273 mm | 18% |
+| Owner hand-held 2026-09-24 | 180 mm | 29% |
+| White model 2026-09-04 | 205 mm | 35% |
+| CAD target sweeps (five) | 200 to 213 mm | 30 to 36% |
+| Cue ball bracket 2026-09-11 | 186 mm | 19% |
+| Ball orbit 2026-09-24 | 216 mm | 20% |
+
+The original Revopoint MINI is specified for 100 to 200 mm and up to 10 fps.
+The capture checklist had measured a 1.7x self-agreement gain at 140 mm over
+250 mm and set the median working distance at 117 mm; no capture applied it.
+The application has no distance readout, and its envelope constants (84 to
+290 mm) and default clip (60 to 300 mm) describe a range the device does not
+have. The fringe-order alias law found on 2026-09-04 (one order per 0.0054
+per mm of reciprocal depth) spans roughly 100 to 200 mm, so the phantom
+returns are what scanning beyond range looks like.
+
+Exposure is the second half. The 20 ms power-on exposure saturates white PLA
+with a fringe-periodic bias of about 0.5 mm; 10 ms cuts plane RMS from 0.41 to
+0.039 mm on the same pixels and takes delivery from 4.5 to 9 fps. The
+application config has never held `depth_exposure_ms` and no capture record
+carries one, so every application capture ran at 20 ms. The 2026-09-10
+full-turn test rejected 10 ms as undersized; that was an unconverged
+registration, not the exposure.
+
+Consequences: the registration campaigns, the gates and the metric correction
+were all tuned on out-of-envelope, saturated data, and three size errors
+blamed on the sensor turned out to be registration.
+
+## Next steps, in order
+
+1. Set `depth_exposure_ms = 10` under `[captures]`, place the cue ball and the
+   printed platform at 120 to 150 mm, and capture both on the turntable.
+   Compare per-frame noise, valid-pixel fraction and tracking survival against
+   the existing 200+ mm captures before touching any registration code.
+2. Add a distance readout beside the rotation-speed readout in the
+   application, and change the envelope and default clip to the measured
+   range.
+3. Repeat the platform at the fixed recipe three times, independently, and
+   re-score the dimensions.
+4. Chalk one real chassis part and scan it hand-held at 10 ms inside range.
+5. Only then revisit tracking gates and the metric correction, on in-range
+   data.
+
+## Housekeeping
+
+- The working tree carried 29 days of uncommitted work (about 22k lines) on
+  2026-10-15. Commit in small steps.
+- The documentation was consolidated on 2026-10-15; originals are under
+  `archive/` and are not maintained.
+- Evidence lives outside git under `/home/ben/scans/` (59 GB); a clone does
+  not carry it.

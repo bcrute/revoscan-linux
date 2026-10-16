@@ -92,12 +92,85 @@ files' own modification times for older captures (`scanner3d.project.capture_fra
 Copying a capture without preserving file times loses the second source; the
 first survives.
 
+## Refinement: every frame's angle, and the centre
+
+The estimators above leave two things wrong, both measured on 2026-09-24.
+
+**The centre.** On a synthetic sweep with exact truth - a 92 x 82 x 6 mm base
+with three blocks on it, rendered through the factory pinhole at the real
+captures' geometry (23.6 degrees down, 253.5 frames per turn, 405 frames,
+0.03 mm depth noise) - the model had the axis to 0.026 degrees and the rate to
+0.006%, but its centre sat 0.24-0.28 mm off the true axis, even when forced to
+converge (`CONVERGED_MM` 0.02, 15 rounds). Fused under the model's poses the
+base came out 0.38 and 0.35 mm narrow; under the true poses it is exact. The
+same bias read as widths 0.485 and 0.380 mm short of the calipers on the
+2026-09-10 platform capture.
+
+**The angles.** Rate x tau takes a frame's angle from its delivery time, and
+this scanner delivers frames in pairs, about 53 and 386 ms apart, though it
+captures them nearly evenly; the platter's speed also wobbles by about 0.43
+degrees once a turn. Angles from rate x tau are off by up to about a degree.
+
+So once the rounds are done, `_refine` keeps the model's axis - the frames'
+residuals cannot see one of its tilts (above) - and measures the rest from the
+frames, in two steps:
+
+1. Every frame's angle, from one-parameter point-to-plane alignments about the
+   fixed axis between frames 3, 8, 20, 45 and 60 degrees apart and one turn
+   apart, solved as a one-dimensional graph in least squares with frame 0's
+   angle held: weighted by each pair's information, then reweighted by the
+   graph's own residuals. A pair with less than a twentieth of the median
+   information - a disc or a sphere seen alone - is left out.
+2. Every angle and the centre's two components across the axis together, by
+   Gauss-Newton on the residuals n . (R (p - c) + c - q) of pairs 3, 8, 20,
+   45, 60 and 90 degrees apart (every second frame) and one turn apart, with
+   correspondence gates narrowing from 2 to 0.8 mm, Huber weights, and target
+   normals only where the neighbourhood is flat.
+
+| | model | refined |
+| --- | --- | --- |
+| synthetic sweep, base widths against the truth | -0.384 / -0.349 mm | +0.003 / +0.004 mm |
+| 2026-09-10 capture, base widths against the calipers: 20 ms, first turn | -0.485 / -0.380 mm | +0.136 / +0.241 mm |
+| the same, 10 ms turn | -0.873 / -0.781 mm | +0.095 / +0.181 mm |
+| the same, 20 ms, last turn | -0.534 / -0.442 mm | +0.148 / +0.231 mm |
+
+On the synthetic sweep the joint solve ends at 0.050 mm weighted RMS. On the
+2026-09-10 capture the centre moved 0.37 mm, 0.36 of it away from the camera,
+and both widths grew by 0.62 mm. The 2026-09-10 rows are the product's own
+poses, scored by the unchanged 2026-09-09 mid-height scorer with the metric
+correction applied; the three turns are one stream, not independent
+acquisitions, and only the synthetic sweep has an exact truth.
+
+Both steps also pair every frame with its neighbour. At about 254 frames per
+turn every lag above rounds to an even number of frames (2, 6, 14, 32, 42 and
+64, and 254 for a turn). Pairs start at every second frame, so without the
+neighbour the odd frames formed a graph of their own, and an offset common to
+all of them was never measured. Paired delivery times put exactly that offset
+there. On the synthetic sweep with paired times the odd frames stayed 0.87
+degrees off; with the one-frame lag, which `_index_lags` always includes,
+every frame lands within 0.038 degrees RMS of the truth, and the widths are
++0.003 and +0.004 mm. Should some capture's pairs still leave frames unjoined
+to frame 0, the record counts them (`unanchored_frames`) and the statement
+names them.
+
+The stage runs on numpy and scipy. On the pure-python backend, without either
+library, or with `register_turntable(..., refine=False)`, it is skipped and
+the poses stay the model's rate x tau about its own centre; the statement says
+"NOT refined" and why. Otherwise the statement, the reconstruction's
+limitations and the record (`refinement` in the registration's dictionary)
+carry what it changed: the centre's move, resolved toward the camera and
+across its line of sight, the angles' RMS and largest change from rate x tau,
+the joint solve's weighted RMS and its iterations. The agreement report is
+computed on the refined poses.
+
 ## Cost
 
 About 85 dense point-to-plane alignments per round on a 190-frame sweep, three
 or four rounds, plus the seed chain: 40-70 seconds on the numpy or scipy
-backend. The pure-python backend is many times slower; `scanner3d reconstruct
---backend` chooses.
+backend. The refinement adds about 35 seconds on the 405-frame synthetic sweep
+(23 for the angle graph, 12 for the joint solve), against 63-74 for the seed
+chain and the rounds there. The pure-python backend is many times slower;
+`scanner3d reconstruct --backend` chooses.
 
 ## What it does not do
 

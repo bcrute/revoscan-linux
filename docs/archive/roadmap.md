@@ -270,7 +270,7 @@ report. It opens no device and runs no SDK probe.
   and then cancelled. This corrects the earlier working assumption that the
   control channel ran over HID. Full byte-level evidence and the labelled
   inferences are in
-  [architecture.md](architecture.md#vendor-control-channel-measured-on-the-wire).
+  [architecture.md](architecture-usb-archaeology.md#vendor-control-channel-measured-on-the-wire).
 - **What M2 still owes.** The capture stops where the SDK stops — at
   authorization. Nothing about stream start, mode select or projector control
   has been seen on the wire by any means, so the "sufficient to attempt an
@@ -299,7 +299,7 @@ report. It opens no device and runs no SDK probe.
   domains, reaching **exact request shapes for the XU control primitives** but
   **not** for streaming, where endpoint, alternate setting, format/frame indices
   and ordering remain unrecovered — see
-  [Static protocol archaeology](architecture.md#static-protocol-archaeology-sdk-call-paths-toward-the-wire).
+  [Static protocol archaeology](architecture-usb-archaeology.md#static-protocol-archaeology-sdk-call-paths-toward-the-wire).
   Facts that change M2's remaining work: (1) the MINI's vendor "extension"
   channel is an **ASCII command/register passthrough** — `setPropertyExtension(0xffff, …)`
   sends an `echo s 0x<id> <args> >/dev/rk_preisp` string as the 60-byte payload
@@ -352,7 +352,7 @@ report. It opens no device and runs no SDK probe.
   the **VideoStreaming** interface (1 for depth, 3 for RGB), *not* the
   VideoControl interface 0 this repo's lifecycle owns. Ranked experiments
   are in
-  [architecture.md](architecture.md#static-protocol-archaeology-sdk-call-paths-toward-the-wire).
+  [architecture.md](architecture-usb-archaeology.md#static-protocol-archaeology-sdk-call-paths-toward-the-wire).
   *(Superseded in part by scanner-012: the streaming endpoint addresses,
   transfer types, packet sizes, alternate settings and format/frame indices are
   no longer unrecorded — all six were decoded from the committed descriptor and
@@ -374,7 +374,7 @@ report. It opens no device and runs no SDK probe.
   buffer-flag reading, and one causally unresolved post-exit device
   re-enumeration (`devnum` 41→42, 2.788 s after the frame was captured, cause
   not established) are in
-  [architecture.md](architecture.md#owned-code-captures-a-raw-depth-frame-measured).
+  [architecture.md](architecture-usb-archaeology.md#owned-code-captures-a-raw-depth-frame-measured).
   **What this does not do:** capture RGB, repeat the run, or establish what
   the 16-bit samples mean physically. Corroboration against an L0 probe is
   unreachable while L0 remains blocked (see M1), so M3's exit criterion —
@@ -398,7 +398,7 @@ report. It opens no device and runs no SDK probe.
   surviving holder, and a 45.06 s post-exit observation window recorded no
   re-enumeration (`devnum` 42 throughout) and no new kernel messages. Full
   evidence is in
-  [architecture.md](architecture.md#owned-code-attempts-a-raw-rgb-frame-measured).
+  [architecture.md](architecture-usb-archaeology.md#owned-code-attempts-a-raw-rgb-frame-measured).
   **What this does not do:** capture RGB, establish what a larger ceiling would
   yield (nothing was mapped or streamed, so what the kernel would actually have
   filled is unknown), say anything about JPEG content, colour or depth-RGB
@@ -422,7 +422,7 @@ report. It opens no device and runs no SDK probe.
   `REQBUFS(count=0)`, `close`), and a 76 s post-exit observation window
   recorded no re-enumeration (`devnum` 42 throughout), an unchanged node and
   binding set, no holder and no new kernel messages. Full evidence is in
-  [architecture.md](architecture.md#owned-code-attempts-a-raw-rgb-frame-with-the-measured-ceiling-measured).
+  [architecture.md](architecture-usb-archaeology.md#owned-code-attempts-a-raw-rgb-frame-with-the-measured-ceiling-measured).
   **What this does do:** establish that the measured ceiling is sufficient and
   that the RGB node accepts streaming, and that scanner-010's refusal was a
   too-small ceiling and nothing else. **What this does not do:** capture RGB,
@@ -442,7 +442,7 @@ report. It opens no device and runs no SDK probe.
      `bFrameIndex` 1 (the only mode it advertises), default frame interval
      333333 (30 Hz), `bcdUVC` `0x0100` → a **26-byte** VS Probe/Commit block.
      Depth is interface 1, endpoint `0x82`, also bulk, also single-alt. Decoded
-     by [`reference/analysis/uvc_stream_state.py`](../reference/analysis/README.md)
+     by [`reference/analysis/uvc_stream_state.py`](../../reference/analysis/README.md)
      and pinned by `tests/test_uvc_stream_state.py`.
   2. **Two explanations are eliminated and one is largely eliminated.**
      Bandwidth / alternate-setting negotiation cannot be the cause — bulk
@@ -464,7 +464,7 @@ report. It opens no device and runs no SDK probe.
      the module's quirk tables.
 
   Ranked evidence table and the full reconstruction:
-  [architecture.md](architecture.md#why-the-rgb-stream-is-silent-offline-reconstruction-scanner-012).
+  [architecture.md](architecture-usb-archaeology.md#why-the-rgb-stream-is-silent-offline-reconstruction-scanner-012).
   The leading unestablished explanation is that the device needs an
   out-of-band step before RGB payload flows; the unmeasured one is simply what
   happens on the wire after COMMIT. M3's exit criterion is still **not met**,
@@ -502,14 +502,14 @@ report. It opens no device and runs no SDK probe.
   same selector; `depthScale = 1/int32_le(buf[0:4])` when `buf[59]==4`. This
   makes an owned calibration read the highest-value, lowest-novelty next
   experiment for M3. See
-  [architecture.md](architecture.md#domain-4--calibration--depth-scale-fact-disassembled).
+  [architecture.md](architecture-usb-archaeology.md#domain-4--calibration--depth-scale-fact-disassembled).
 - **Depth intrinsics delivered by scanner-007 (measured, one run).** That read
   was run once against this unit and completed: `/data/camparam/Pl.bin` is
   served to an unlicensed host and returned a 40-byte vendor `Intrinsics`
   record — 640×400, `fx = fy = 898.6829833984375`, `cx = 42.43747329711914`,
   `cy = 192.8326873779297`, all six structural checks passing — with both the
   clearing write and the driver handback clean. Evidence in
-  [architecture.md](architecture.md#owned-code-reads-the-factory-depth-intrinsics-measured).
+  [architecture.md](architecture-usb-archaeology.md#owned-code-reads-the-factory-depth-intrinsics-measured).
 - **Depth scale delivered by scanner-008 (measured, one run, done).** The
   two-transfer `libuvcReadValueExtension` pair for property `0x918` — the
   `wValue=0x0E00` read-by-id channel Domain 4 recovered statically — was run
@@ -526,7 +526,7 @@ report. It opens no device and runs no SDK probe.
   control transfers ran, no retry, no protocol-clear transfer (this vendor
   primitive has none), and both the driver handback and the device's
   descriptors/topology came back unchanged. Evidence in
-  [architecture.md](architecture.md#domain-4--calibration--depth-scale-fact-disassembled).
+  [architecture.md](architecture-usb-archaeology.md#domain-4--calibration--depth-scale-fact-disassembled).
   **Done for M4:** the depth intrinsics and the depth-scale property value,
   and, from M3, one raw depth frame now exists to eventually apply them to
   (scanner-009 — see M3 above). **Still open:** the sibling calibration keys
@@ -688,7 +688,7 @@ never a hard dependency for `scanner3d doctor`/`list` to run.
   `ERROR_NOT_SUPPORT` because the SDK's licence authorizer cannot read an
   `sdk-license` blob from the camera's own storage (`/persist/sdk-license`,
   `/data/sdk-license`) — see
-  [architecture.md](architecture.md#reference-oracle-result-the-vendor-sdk-cannot-connect-to-this-unit).
+  [architecture.md](architecture-usb-archaeology.md#reference-oracle-result-the-vendor-sdk-cannot-connect-to-this-unit).
   Smallest experiment: obtain a valid `sdk-license` for this serial/camera
   type from Revopoint and write it to device storage via the SDK's own
   `setUserData`/`cameraSetUserData` API (a device-side write over USB, not a
@@ -712,7 +712,7 @@ never a hard dependency for `scanner3d doctor`/`list` to run.
   `v2.8.7.20220610|v7.5.7.0426`, exactly what the independent SDK oracle
   predicts. The whole detached window lasted 127 ms, cleanup succeeded, and the
   device came back to its prior state. Full evidence in
-  [architecture.md](architecture.md#owned-code-reads-the-vendor-channel-measured).
+  [architecture.md](architecture-usb-archaeology.md#owned-code-reads-the-vendor-channel-measured).
 
   **What that settles:** interface ownership was the obstacle, and for this
   request there is no further gate behind it — no licence, no HID init, no
@@ -745,7 +745,7 @@ never a hard dependency for `scanner3d doctor`/`list` to run.
   first read returning `0c 00 00 00` + `v7.5.7.0426`, the second returning 60
   zeros. The detached window lasted 40 ms, both the clearing write and the
   driver handback succeeded, and the kernel logged one line. Full evidence in
-  [architecture.md](architecture.md#owned-code-writes-to-the-vendor-channel-measured).
+  [architecture.md](architecture-usb-archaeology.md#owned-code-writes-to-the-vendor-channel-measured).
 
   **What that settles:** the write direction of the vendor channel is open to
   owned code without the SDK, without a licence and without HID init, and a
@@ -814,7 +814,7 @@ never a hard dependency for `scanner3d doctor`/`list` to run.
   path, opcode, selector, entity, interface, length, timeout or repetition) on
   the accepted ownership lifecycle, under the fixed bounds and outcome
   taxonomy in
-  [architecture.md](architecture.md#ranked-next-experiments-each-mutation-risk-discriminating-evidence)
+  [architecture.md](architecture-usb-archaeology.md#ranked-next-experiments-each-mutation-risk-discriminating-evidence)
   (256-byte capacity, ≤8 GET_CURs, stop on a length word `> 56`, one 60-zero
   cleanup write on every exit whose failure makes the whole run non-successful
   even if the read completed, bounded-incomplete rather than any runtime
@@ -833,7 +833,7 @@ never a hard dependency for `scanner3d doctor`/`list` to run.
   Entity 3 is an **output terminal** (`wTerminalType 0x0101`, fed by the
   processing unit), yet the SDK's version read was addressed to it and
   succeeded. Table and reasoning in
-  [architecture.md](architecture.md#videocontrol-entities-read-from-the-devices-own-descriptors).
+  [architecture.md](architecture-usb-archaeology.md#videocontrol-entities-read-from-the-devices-own-descriptors).
 
   The follow-on question this opens: **which entity actually implements the
   vendor file-read protocol, and does the device accept vendor `GET_CUR` on
@@ -847,7 +847,7 @@ never a hard dependency for `scanner3d doctor`/`list` to run.
   traffic involved) has already been observed to open and negotiate format
   successfully but deliver zero buffers after 17+ seconds, with no kernel
   UVC or bandwidth error, at 1280×800 `GRAY16_LE` — see
-  [architecture.md](architecture.md#why-uvc-discovery-alone-did-not-produce-frames).
+  [architecture.md](architecture-usb-archaeology.md#why-uvc-discovery-alone-did-not-produce-frames).
   ~~So the open question is no longer whether plain UVC streaming works at
   all (it does not, on its own); it is whether SDK-driven HID
   initialization changes that outcome.~~ **Revised by scanner-009: plain
@@ -858,7 +858,7 @@ never a hard dependency for `scanner3d doctor`/`list` to run.
   existing `/dev/video0`, with `uvcvideo` left bound and no interface
   detach, and dequeued a complete 512000-byte frame after a 1.043 s
   `poll()` wait — see
-  [architecture.md](architecture.md#owned-code-captures-a-raw-depth-frame-measured).
+  [architecture.md](architecture-usb-archaeology.md#owned-code-captures-a-raw-depth-frame-measured).
   Because the resolution and pixel format differ from the earlier
   zero-buffer attempt, this one success does not establish that plain UVC
   streaming works *in general* without HID/SDK initialization, and it does
