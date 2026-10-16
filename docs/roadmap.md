@@ -142,8 +142,8 @@ group:
 
 ### 1.5 In-range capture in the application
 
-- A distance readout (median depth of the valid pixels) beside the rotation
-  readout, coloured against the working range.
+- A distance readout (median depth of the valid pixels) above the rotation
+  readout, coloured against the working range (done, `f172141`).
 - Envelope constants and the default clip set to the measured range
   (84 to 290 mm and 60 to 300 mm on 2026-10-15 against a 100 to 200 mm
   sensor). Envelope done (`d7f26e5`, 100 to 200). The clip waits: sweeps
@@ -254,7 +254,11 @@ guide and status page updated; tag `working-v1`.
   with the odd-frame pairing made visible (`8282b83`; the arithmetic is
   unchanged where nothing is held, early stop exists but is off, and
   `as_reconstruction().converged` still reflects the model rounds only).
-  Item 7 is deferred to Phase 3 by design.
+  Item 6 remainder, the executor and the dead handlers, with the distance
+  readout (`f172141`: 2 to 4 daemon search threads, a shared feature-model
+  cache, the dead state handlers removed, the median depth judged against
+  the envelope above the rotation readout; a running search still has no
+  cancel point). Item 7 is deferred to Phase 3 by design.
 - 2026-10-15, Phase 1.1 mypy: 0 errors on the whole tree (`d2b8bf2`).
 - 2026-10-15, Phase 1.5: 10 ms default, 100 to 200 mm envelope, the recipe
   in the capture guide (`d7f26e5`); the clip remainder is recorded above.

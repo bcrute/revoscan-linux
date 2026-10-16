@@ -81,9 +81,10 @@ The capture checklist had measured a 1.7x self-agreement gain at 140 mm over
 At the time of the audit the application had no distance readout, and its
 envelope constants (84 to 290 mm) and default clip (60 to 300 mm) described a
 range the device does not have. The same day the envelope became 100 to 200 mm
-and the exposure default 10 ms (`d7f26e5`); the clip stays 60 to 300 until every
-capture records its band and reconstruct reads it back (roadmap, Phase 1.5
-remainder). The fringe-order alias law found on 2026-09-04 (one order per 0.0054
+and the exposure default 10 ms (`d7f26e5`), and the window gained a distance
+line above the rotation readout, the median depth in millimetres judged
+against that range (`f172141`); the clip stays 60 to 300 until every capture
+records its band and reconstruct reads it back (roadmap, Phase 1.5 remainder). The fringe-order alias law found on 2026-09-04 (one order per 0.0054
 per mm of reciprocal depth) spans roughly 100 to 200 mm, so the phantom
 returns are what scanning beyond range looks like.
 
@@ -110,9 +111,8 @@ the uncommitted code is [code-review-20261015.md](code-review-20261015.md).
    and the printed platform at 120 to 150 mm, and capture both on the turntable.
    Compare per-frame noise, valid-pixel fraction and tracking survival against
    the existing 200+ mm captures before touching any registration code.
-2. Add a distance readout beside the rotation-speed readout in the
-   application, and change the envelope and default clip to the measured
-   range.
+2. Done 2026-10-15 for the distance readout and the envelope; the default
+   clip follows once captures record their band (roadmap, Phase 1.5).
 3. Repeat the platform at the fixed recipe three times, independently, and
    re-score the dimensions.
 4. Chalk one real chassis part and scan it hand-held at 10 ms inside range.
