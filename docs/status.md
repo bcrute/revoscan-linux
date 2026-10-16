@@ -98,6 +98,10 @@ blamed on the sensor turned out to be registration.
 
 ## Next steps, in order
 
+The plan with phases and exit criteria is [roadmap.md](roadmap.md); the
+list below is its Phase 1.5 and Phase 2 in brief. The 2026-10-15 review of
+the uncommitted code is [code-review-20261015.md](code-review-20261015.md).
+
 1. Set `depth_exposure_ms = 10` under `[captures]`, place the cue ball and the
    printed platform at 120 to 150 mm, and capture both on the turntable.
    Compare per-frame noise, valid-pixel fraction and tracking survival against
