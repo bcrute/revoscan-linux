@@ -261,7 +261,7 @@ centred on the rotation axis returned exactly 0.0° of recovered rotation.)
 Use something clearly **asymmetric**: a small figurine, a bracket, a crumpled
 shape, a 3D print with distinct features. It must look different from every side.
 The purpose-built
-[`reconstruction-target-v1`](../reference/targets/reconstruction_v1/) is now the
+[`reconstruction-target-v1`](../../reference/targets/reconstruction_v1/) is now the
 preferred object: its ramp, pocket, bump, unequal steps and offset rails were
 laid out to remove the rotational ambiguity, and its CAD supplies the dense
 surface truth the improvised objects do not.

@@ -5,20 +5,26 @@ rate, with noise on every point. The registration must find the axis to a
 few hundredths of a degree, the centre to a fraction of a millimetre and the
 rate to the fractional period, and it must do so whether the frames are
 evenly spaced or timed unevenly, as the desktop application's held spacing
-leaves them.
+leaves them. The refinement stage must then measure each frame's angle where
+rate x tau has it wrong, take a biased centre back to the axis, say when and
+why it did not run, and give the same answer every time.
 """
 
 from __future__ import annotations
 
+import dataclasses
 import math
 import random
+import sys
 from collections.abc import Sequence
 
 import pytest
 
-from scanner3d.geometry import Point, Rigid, dot, normalize, subtract
+from scanner3d.compute import BackendSelection, select_backend
+from scanner3d.geometry import Point, Rigid, add, cross, dot, normalize, scaled, subtract
 from scanner3d.pipeline import SweepReconstruction
 from scanner3d.turntable import (
+    TurntableModel,
     TurntableNotDetected,
     TurntableRegistration,
     TurntableUnusable,
@@ -80,13 +86,15 @@ def _object(rng: random.Random) -> list[Point]:
     return points
 
 
-def _sweep(taus: Sequence[float], *, noise: float = 0.05, seed: int = 1) -> list[list[Point]]:
-    """Frames of the object turned by RATE * tau about AXIS through CENTRE, plus noise."""
+def _sweep(
+    taus: Sequence[float], *, noise: float = 0.05, seed: int = 1, rate: float = RATE
+) -> list[list[Point]]:
+    """Frames of the object turned by rate * tau about AXIS through CENTRE, plus noise."""
     rng = random.Random(seed)
     body = _object(rng)
     frames = []
     for tau in taus:
-        rotation = rotation_about(AXIS, RATE * tau)
+        rotation = rotation_about(AXIS, rate * tau)
         turned = []
         for p in body:
             d = subtract(p, CENTRE)
@@ -110,10 +118,28 @@ def _axis_error(result: TurntableRegistration) -> float:
     return math.degrees(math.acos(min(1.0, abs(dot(result.axis, AXIS)))))
 
 
-def _centre_error(result: TurntableRegistration) -> float:
-    d = subtract(result.centre, CENTRE)
+def _off_axis(point: Point) -> float:
+    """Distance from ``point`` to the true axis line."""
+    d = subtract(point, CENTRE)
     along = dot(d, AXIS)
     return math.sqrt(max(0.0, dot(d, d) - along * along))
+
+
+def _centre_error(result: TurntableRegistration) -> float:
+    return _off_axis(result.centre)
+
+
+def _rotation_errors(poses: Sequence[Rigid], taus: Sequence[float]) -> list[float]:
+    """Degrees between each pose's rotation and the true one, frame 0 the reference."""
+    errors = []
+    for pose, tau in zip(poses, taus, strict=True):
+        truth = Rigid.of(rotation_about(AXIS, -RATE * (tau - taus[0])), (0.0, 0.0, 0.0))
+        errors.append(math.degrees(truth.inverse().compose(pose).rotation_angle))
+    return errors
+
+
+def _rms(values: Sequence[float]) -> float:
+    return math.sqrt(sum(v * v for v in values) / len(values))
 
 
 def _landing_error(result: TurntableRegistration, frames: Sequence[Sequence[Point]]) -> float:
@@ -198,6 +224,18 @@ def test_the_registration_can_be_exported_like_a_sweep() -> None:
     as_dict = result.as_dict()
     assert as_dict["registration"] == "turntable"
     assert isinstance(as_dict["agreement"], list)
+    # The refinement travels with it: in the statement, the limitations and the record.
+    assert "angles and centre then refined from the frames" in result.statement()
+    assert any("refined from the frames" in line for line in record.limitations)
+    refinement = as_dict["refinement"]
+    assert isinstance(refinement, dict)
+    assert refinement["refined"] is True
+    assert refinement["reason"] is None
+    assert refinement["iterations"] == 8
+    assert refinement["unanchored_frames"] == 0
+    assert isinstance(refinement["weighted_rms_mm"], float)
+    assert as_dict["centre_mm"] == list(result.centre)
+    assert record.poses == result.poses
 
 
 # -- refusals -----------------------------------------------------------------
@@ -224,7 +262,14 @@ def test_progress_lines_name_the_stages() -> None:
     assert lines[0].startswith("turntable: image period 90 frames")
     assert any("seeded from a chain" in line for line in lines)
     assert any(line.strip().startswith("round 1:") for line in lines)
+    assert any(line.strip().startswith("angles:") for line in lines)
+    assert any(line.strip().startswith("joint 8/8:") for line in lines)
+    assert any(line.strip().startswith("refined:") for line in lines)
     assert any("frames 1 apart" in line for line in lines)
+    # The report card comes after the refinement: it is the returned poses' own.
+    refined_at = next(i for i, line in enumerate(lines) if line.strip().startswith("refined:"))
+    agreement_at = next(i for i, line in enumerate(lines) if "frames 1 apart" in line)
+    assert refined_at < agreement_at
 
 
 def _identity_like(pose: Rigid) -> bool:
@@ -260,3 +305,222 @@ def test_a_fit_that_runs_out_of_rounds_says_it_did_not_converge(monkeypatch) -> 
     assert "NOT converged" in capped.statement()
     assert capped.as_dict()["converged"] is False
     assert any("not converged" in line for line in lines)
+
+
+def test_a_pair_that_loses_its_correspondences_is_skipped_not_fatal(monkeypatch) -> None:
+    # A real ball-pair capture raised this from one 60-degree pair and the whole
+    # registration died with a traceback instead of doing without that pair.
+    import scanner3d.turntable as turntable_module
+    from scanner3d.icp_plane import IcpPlaneCorrespondencesInsufficient
+
+    frames = _sweep([float(k) for k in range(100)])
+    original = turntable_module.icp_point_to_plane
+    seeded = {"calls": 0, "refused": 0}
+
+    def losing_every_seventh(source, target, **kwargs):
+        if "initial" in kwargs:
+            seeded["calls"] += 1
+            if seeded["calls"] % 7 == 0:
+                seeded["refused"] += 1
+                raise IcpPlaneCorrespondencesInsufficient("no partner inside the gate")
+        return original(source, target, **kwargs)
+
+    monkeypatch.setattr(turntable_module, "icp_point_to_plane", losing_every_seventh)
+    result = register_turntable(frames, period=90)
+    assert seeded["refused"] >= 1
+    assert result.converged is True
+
+
+# -- the refinement -----------------------------------------------------------
+
+
+def _toward_and_across(centre: Point, axis: Point) -> tuple[Point, Point]:
+    """Across the axis: toward the camera at the origin, and axis x toward."""
+    away = scaled(centre, -1.0)
+    toward = normalize(subtract(away, scaled(axis, dot(away, axis))))
+    return toward, cross(axis, toward)
+
+
+def test_angles_that_delivery_times_have_wrong_are_measured_from_the_frames() -> None:
+    # This scanner takes its frames nearly evenly but delivers them in pairs, so
+    # rate x tau from delivery times alternates about the truth. Here the frames
+    # are taken evenly and their times are wrong by 0.3 of an interval,
+    # alternately late and early.
+    true_taus = [float(k) for k in range(100)]
+    times = [k + 0.3 * (-1) ** k for k in range(100)]
+    frames = _sweep(true_taus)
+    result = register_turntable(frames, period=90, times=times)
+    refinement = result.refinement
+    assert result.times_used is True
+    assert refinement is not None
+    assert refinement.refined is True
+    unrefined = TurntableModel(
+        result.axis, refinement.model_centre, result.rate_degrees, frame_angles(times, 100)
+    )
+    before = _rotation_errors([unrefined.pose(k) for k in range(100)], true_taus)
+    after = _rotation_errors(result.poses, true_taus)
+    # At 90 frames per turn some lags are an odd number of frames, so the pairs
+    # join odd frames to even ones and the offset between them is measured.
+    assert refinement.unanchored_frames == 0
+    # rate x tau is 2.6 degrees out at worst here; the frames' own angles 0.02
+    assert max(before) > 2.0
+    assert max(after) < 0.1
+    assert _rms(after) < _rms(before) / 20
+    assert refinement.angle_change_max_degrees > 2.0
+    assert _landing_error(result, frames) < 0.15
+
+
+def test_the_refined_centre_lies_on_the_axis_where_the_model_left_it_off(monkeypatch) -> None:
+    # This fixture's frames are the same points every time, so the direct
+    # estimators land its centre 0.003 mm off the axis. On a rendered sweep with
+    # exact truth they sat 0.24-0.28 mm off; that bias is handed to the
+    # refinement here by hand, 0.25 mm toward the camera and 0.15 across, and
+    # the refinement must take the centre back to the axis.
+    import scanner3d.turntable as turntable_module
+
+    original = turntable_module._refine
+
+    def biased(full, model, report):
+        toward, across = _toward_and_across(model.centre, model.axis)
+        shifted = add(model.centre, add(scaled(toward, 0.25), scaled(across, 0.15)))
+        return original(full, dataclasses.replace(model, centre=shifted), report)
+
+    monkeypatch.setattr(turntable_module, "_refine", biased)
+    frames = _sweep([float(k) for k in range(100)])
+    result = register_turntable(frames, period=90)
+    refinement = result.refinement
+    assert refinement is not None
+    assert refinement.refined is True
+    assert _off_axis(refinement.model_centre) > 0.28
+    assert _centre_error(result) < 0.01  # 0.002 mm on this fixture
+    assert refinement.centre_change_mm == pytest.approx(math.hypot(0.25, 0.15), abs=0.01)
+    assert refinement.centre_toward_camera_mm == pytest.approx(-0.25, abs=0.01)
+    assert refinement.centre_across_mm == pytest.approx(-0.15, abs=0.01)
+    assert _landing_error(result, frames) < 0.15
+
+
+def test_without_scipy_the_refinement_is_skipped_and_says_so(monkeypatch) -> None:
+    # numpy but no scipy: the numpy backend fits the model, and the refinement,
+    # which needs scipy's KD-tree and sparse solver, does not run.
+    monkeypatch.setitem(sys.modules, "scipy.spatial", None)
+    frames = _sweep([float(k) for k in range(100)])
+    lines: list[str] = []
+    result = register_turntable(frames, period=90, on_progress=lines.append)
+    refinement = result.refinement
+    assert result.backend == "numpy"
+    assert refinement is not None
+    assert refinement.refined is False
+    assert refinement.reason is not None
+    assert "scipy.spatial is not importable here" in refinement.reason
+    assert "angles and centre NOT refined because scipy.spatial is not importable" in (
+        result.statement()
+    )
+    assert any("NOT refined" in line for line in result.as_reconstruction().limitations)
+    assert result.as_dict()["refinement"] == refinement.as_dict()
+    assert any(line.strip().startswith("angles and centre not refined:") for line in lines)
+    # The poses are the model's own: rate x tau about its own centre.
+    assert result.centre == refinement.model_centre
+    model = TurntableModel(result.axis, result.centre, result.rate_degrees, frame_angles(None, 100))
+    assert result.poses == tuple(model.pose(k) for k in range(100))
+
+
+def test_the_pure_python_backend_skips_the_refinement_and_says_so(monkeypatch) -> None:
+    # The pure-python backend's own alignments would take minutes here, and the
+    # decision is taken on the backend's name, so the selection is stood in:
+    # called "python", computing as "auto" would.
+    import scanner3d.turntable as turntable_module
+
+    real = select_backend("auto")
+    monkeypatch.setattr(
+        turntable_module,
+        "select_backend",
+        lambda requested: BackendSelection(requested, "python", "stood in", real.backend),
+    )
+    frames = _sweep([float(k) for k in range(100)])
+    result = register_turntable(frames, period=90)
+    refinement = result.refinement
+    assert result.backend == "python"
+    assert refinement is not None
+    assert refinement.refined is False
+    assert "angles and centre NOT refined because the pure-python backend was selected" in (
+        result.statement()
+    )
+    assert result.as_dict()["refinement"] == refinement.as_dict()
+    model = TurntableModel(result.axis, result.centre, result.rate_degrees, frame_angles(None, 100))
+    assert result.poses == tuple(model.pose(k) for k in range(100))
+
+
+def test_the_refinement_can_be_declined() -> None:
+    frames = _sweep([float(k) for k in range(100)])
+    result = register_turntable(frames, period=90, refine=False)
+    refinement = result.refinement
+    assert refinement is not None
+    assert refinement.refined is False
+    assert refinement.reason == "it was not requested"
+    assert "NOT refined because it was not requested" in result.statement()
+    assert result.centre == refinement.model_centre
+
+
+def test_the_refinement_gives_the_same_answer_every_time() -> None:
+    import scanner3d.turntable as turntable_module
+
+    frames = _sweep([float(k) for k in range(100)])
+    result = register_turntable(frames, period=90)
+    refinement = result.refinement
+    assert refinement is not None
+    assert refinement.refined is True
+    # The model the stage was handed, rebuilt from the record, refined again.
+    model = TurntableModel(
+        result.axis, refinement.model_centre, result.rate_degrees, frame_angles(None, 100)
+    )
+    again, record = turntable_module._refine(frames, model, lambda _line: None)
+    assert record == refinement
+    assert again.centre == result.centre
+    assert tuple(again.pose(k) for k in range(100)) == result.poses
+
+
+def test_odd_frames_are_tied_in_even_where_every_angle_lag_is_even() -> None:
+    # About 254 frames per turn, as this scanner turns: the angle lags round
+    # to 2, 6, 14, 32 and 42 frames, all even, which on their own join odd
+    # frames to odd ones only. The neighbour lag the stage always adds ties
+    # every odd frame to an even one, so an offset common to all odd frames -
+    # what delivery times give this scanner, which delivers frames in pairs -
+    # is measured and removed rather than kept.
+    import numpy as np
+
+    import scanner3d.turntable as turntable_module
+
+    rate = 360.0 / 253.5
+    per_turn = 405 * 253.5 / 404  # what the stage takes from a 405-frame sweep at 253.5 per turn
+    assert 1 in turntable_module._index_lags(turntable_module.ANGLE_LAGS_DEGREES, per_turn)
+    assert all(
+        lag % 2 == 0
+        for lag in turntable_module._index_lags(turntable_module.ANGLE_LAGS_DEGREES, per_turn)
+        if lag != 1
+    )
+    frames = _sweep([float(k) for k in range(60)], rate=rate)
+    surfaces = [turntable_module._surface(frame) for frame in frames]
+    # Odd frames a third of an interval late, as paired delivery times put them.
+    start = np.radians([rate * (k + (0.3 if k % 2 else 0.0)) for k in range(60)])
+    axis, centre = np.asarray(AXIS), np.asarray(CENTRE)
+    lines: list[str] = []
+    angles, pairs, unanchored = turntable_module._angle_graph(
+        surfaces, axis, centre, start, per_turn, lines.append
+    )
+    assert pairs > 0
+    assert unanchored == 0
+    truth = np.radians([rate * k for k in range(60)])
+    odd_error = np.degrees(np.abs(np.asarray(angles)[1::2] - truth[1::2]))
+    assert float(np.max(odd_error)) < 0.05  # started 0.43 degrees out
+
+
+def test_frames_joined_to_frame_zero_by_no_pair_are_counted_not_claimed() -> None:
+    import scanner3d.turntable as turntable_module
+
+    record = turntable_module.TurntableRefinement(
+        refined=True, reason=None, model_centre=CENTRE, weighted_rms_mm=0.05, unanchored_frames=30
+    )
+    assert "30 frames are joined to frame 0 by no chain of measured pairs" in record.clause(
+        "delivery times"
+    )
+    assert record.as_dict()["unanchored_frames"] == 30

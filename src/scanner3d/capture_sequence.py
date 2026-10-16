@@ -72,9 +72,19 @@ A loss can then be CLOSED, and only one way: the segment immediately after it
 carries a ``recovery`` object binding it to that exact record, by the record's
 own SHA-256 and by every excluded frame's, and its transform comes from the same
 strict global relocalization a pause boundary uses. The excluded frames stay on
-disk and stay out of the sequence. A loss nothing closes refuses the whole
-capture, exactly as it did before recovery existed - see :class:`RecoveredLoss`
-and :func:`publish_recovery_segment`.
+disk and stay out of the sequence - see :class:`RecoveredLoss` and
+:func:`publish_recovery_segment`.
+
+A loss that is followed by anything that does not close it refuses the whole
+capture, exactly as it did before recovery existed: the frames after it would be
+joined to the frames before it by directory order and nothing else. A loss the
+capture ENDED in - the operator pressed Stop, or the capture ran out, while it
+was still looking for the object - is followed by nothing, and since the owner's
+decision of 2026-09-24 ("if we can't place it, then just throw it out") it is
+handed over rather than refused: the sequence ends at the last frame that
+aligned, and the failed frames, checked against the record exactly as a recovery
+would check them, stay on disk and out of the sequence - see :class:`EndedLoss`.
+Nothing is placed across it, because nothing comes after it.
 """
 
 from __future__ import annotations
@@ -164,10 +174,16 @@ class TrackingLossUnresolved(CaptureSequenceUnreadable):
     """The capture recorded a live tracking loss that nothing has resolved.
 
     The frames are still there and the record is still there; what is NOT there
-    is any pose relating the frames after the loss to the ones before it. So the
-    directory is refused as one reconstructable sequence rather than handed over
-    with a caveat: a caveat is something a caller can decline to read, and
-    registering across that seam produces a confident, wrong model.
+    is any pose relating the frames after the loss to the ones before it. So a
+    directory holding frames or segments after an unclosed loss is refused as
+    one reconstructable sequence rather than handed over with a caveat: a
+    caveat is something a caller can decline to read, and registering across
+    that seam produces a confident, wrong model.
+
+    A loss the capture simply ENDED in has no such seam - nothing follows it -
+    and is handed over as far as its last aligned frame (:class:`EndedLoss`).
+    It is refused only when its run does not match its record, or when nothing
+    in the capture ever aligned.
     """
 
 
@@ -255,6 +271,31 @@ class CaptureSequence:
     #: Defaulted rather than required for the same reason: a caller that builds
     #: a sequence by hand is describing a capture with no losses in it.
     recoveries: tuple[RecoveredLoss, ...] = ()
+    #: The loss this capture ENDED in, if it ended while tracking was lost:
+    #: stopped, or out of frames or time, before the object was found again.
+    #: ``None`` for every capture that did not, which is every capture taken
+    #: before 2026-09-24 that this reader would hand over at all.
+    ended_in_loss: EndedLoss | None = None
+    #: The capture's PIECES, in order: the root run, then each segment - a
+    #: legacy pause or recovery boundary, or (since 2026-09-30) a piece started
+    #: by a Resume or a tracking loss, joined or not. Empty for a sequence built
+    #: by hand; :meth:`as_pieces` then describes the whole thing as one piece.
+    pieces: tuple[CapturePiece, ...] = ()
+    #: Each tracking loss a new PIECE followed (since 2026-09-30): the run it
+    #: ended is handed over as far as its last aligned frame, and its streak is
+    #: on disk and out of the sequence, exactly as for a loss a capture ended in.
+    piece_losses: tuple[EndedLoss, ...] = ()
+
+    @property
+    def in_pieces(self) -> bool:
+        """Whether any piece of this capture was started by a Resume or a loss, unjoined."""
+        return any(piece.started_by in PIECE_STARTS for piece in self.pieces)
+
+    def as_pieces(self) -> tuple[CapturePiece, ...]:
+        """:attr:`pieces`, or - for a sequence built by hand - one piece holding every frame."""
+        if self.pieces:
+            return self.pieces
+        return (CapturePiece(number=1, segment=None, frames=self.frames, started_by="capture"),)
 
     @property
     def excluded(self) -> tuple[SequenceFrame, ...]:
@@ -264,9 +305,15 @@ class CaptureSequence:
         tracking was lost, kept exactly where they were as the evidence for it.
         Named here because a consumer counting files in the folder would
         otherwise have no way to explain why there are more of them than
-        :attr:`frames`.
+        :attr:`frames`. The streak of a loss the capture ended in is among
+        them, after every recovered one, because it is the last thing written.
         """
-        return tuple(frame for recovery in self.recoveries for frame in recovery.excluded)
+        recovered = tuple(frame for recovery in self.recoveries for frame in recovery.excluded)
+        pieced = tuple(frame for loss in self.piece_losses for frame in loss.excluded)
+        ordered = tuple(sorted(recovered + pieced, key=lambda frame: frame.index))
+        if self.ended_in_loss is None:
+            return ordered
+        return ordered + self.ended_in_loss.excluded
 
     @property
     def paths(self) -> tuple[Path, ...]:
@@ -284,7 +331,19 @@ class CaptureSequence:
         cannot be expressed and is a programming error rather than a data one:
         :meth:`strided` is the only thing that drops frames and it is written
         never to separate a bridged pair.
+
+        A capture scanned in PIECES (:attr:`in_pieces`) has no boundary list:
+        a piece is not joined to the frame before it, so there is nothing to
+        hand a chain registration at that seam, and it is refused here rather
+        than registered across the gap - :mod:`scanner3d.pieces` registers
+        each piece on its own and joins them.
         """
+        if self.in_pieces:
+            raise BridgeRecordUnusable(
+                f"{self.directory} was scanned in {len(self.pieces)} pieces, and a piece is not "
+                "joined to the frame before it; it cannot be registered as one chain. "
+                "Reconstruct registers each piece on its own and joins them."
+            )
         at_index = {frame.index: position for position, frame in enumerate(self.frames)}
         boundaries: list[BridgeBoundary] = []
         for bridge in self.bridges:
@@ -327,12 +386,26 @@ class CaptureSequence:
         if stride == 1:
             return self
         predecessors = {bridge.predecessor_index for bridge in self.bridges}
+        # And every frame a recorded piece join relates: its reference frame in
+        # an earlier piece, and the piece's own anchor, which Reconstruct needs
+        # both of to re-check the join.
+        joined = {
+            index
+            for piece in self.pieces
+            if piece.join is not None
+            for index in (piece.join.reference_index, piece.join.anchor_index)
+        }
         kept: list[SequenceFrame] = []
         for run in self._runs():
             keep = list(run[::stride])
             tail = run[-1]
             if tail.index in predecessors and (not keep or keep[-1].index != tail.index):
                 keep.append(tail)
+            present = {frame.index for frame in keep}
+            keep.extend(
+                frame for frame in run if frame.index in joined and frame.index not in present
+            )
+            keep.sort(key=lambda frame: frame.index)
             kept.extend(keep)
         limitations = list(self.limitations)
         if stride > 1:
@@ -341,12 +414,29 @@ class CaptureSequence:
                 "separately, so that every relocalization bridge kept both of the frames it "
                 f"relates. {len(kept)} of {len(self.frames)} frames were registered."
             )
+        keep_indices = {frame.index for frame in kept}
+        pieces = tuple(
+            CapturePiece(
+                number=piece.number,
+                segment=piece.segment,
+                frames=tuple(frame for frame in piece.frames if frame.index in keep_indices),
+                started_by=piece.started_by,
+                join=piece.join,
+                end=piece.end,
+                lost=piece.lost,
+                excluded=piece.excluded,
+            )
+            for piece in self.pieces
+        )
         return CaptureSequence(
             directory=self.directory,
             frames=tuple(kept),
             bridges=self.bridges,
             limitations=tuple(limitations),
             recoveries=self.recoveries,
+            ended_in_loss=self.ended_in_loss,
+            pieces=pieces,
+            piece_losses=self.piece_losses,
         )
 
     def _runs(self) -> list[list[SequenceFrame]]:
@@ -804,26 +894,28 @@ def read_capture_sequence(directory: Path) -> CaptureSequence:
     is handed over only as far as the frame that record names, its failed frames
     are kept on disk and left out, and the segment immediately after it must
     close that exact loss by an accepted recovery bound to the record's own
-    bytes. A loss nothing closes refuses the whole capture, exactly as it did
-    before recovery existed.
+    bytes. A loss followed by anything that does not close it refuses the whole
+    capture, exactly as it did before recovery existed.
+
+    The LAST run may end in a loss that nothing follows: the capture was
+    stopped, or ran out, while it was still looking for the object. That run is
+    checked against its record exactly as a recovery would check it - the prefix
+    ends at the frame the record names and the frames after it are exactly the
+    streak it lists - and then handed over as far as that frame, with the
+    streak left on disk and out of the sequence (:attr:`CaptureSequence.ended_in_loss`).
+    Nothing is placed across it, because nothing comes after it. A capture in
+    which nothing ever aligned is still refused: there is nothing to hand over.
     """
     directory = Path(directory)
     if not directory.is_dir():
         raise CaptureSequenceUnreadable(f"{directory} is not a directory.")
 
-    # Before the frames, deliberately. A capture that recorded a tracking loss
-    # is not a sequence with a flaw somewhere in it - it is a sequence that
-    # stops at one frame and is then followed by frames nothing places - and
-    # the refusal has to say THAT rather than whatever the file names happen to
-    # look like. It is also the one check that must not be reachable only when
-    # some other complaint about the directory happens not to fire first.
-    #
-    # A capture holding no segment at all cannot hold a recovery either, so its
-    # loss is answered here and the refusal is word for word the one a
-    # contained, unrecovered capture has always got.
+    # Before the frames, deliberately, so that an unreadable loss record is
+    # refused as what it is rather than as whatever the file names happen to
+    # look like. Whether the loss is closed, followed by something that does
+    # not close it, or simply where the capture ended is decided below, once
+    # every run has been read.
     root_loss = read_tracking_loss(directory)
-    if root_loss is not None and not any(directory.glob(SEGMENT_GLOB)):
-        raise TrackingLossUnresolved(root_loss.refusal(directory))
 
     seen: set[int] = set()
     root: list[SequenceFrame] = []
@@ -868,6 +960,10 @@ def read_capture_sequence(directory: Path) -> CaptureSequence:
     #: matched against the loss IMMEDIATELY before it and never against an
     #: earlier one a later segment might reach back to.
     pending: _PendingLoss | None = None
+    #: The pieces as they are read (since 2026-09-30), and the losses a new
+    #: piece followed rather than a recovery closed.
+    pieces: list[CapturePiece] = []
+    piece_losses: list[EndedLoss] = []
 
     valid, failed = _run_after_loss(root, root_loss)
     frames.extend(valid)
@@ -879,8 +975,38 @@ def read_capture_sequence(directory: Path) -> CaptureSequence:
             excluded=tuple(failed),
             prefix_end=valid[-1].index if valid else None,
         )
+    pieces.append(
+        CapturePiece(
+            number=1,
+            segment=None,
+            frames=tuple(valid),
+            started_by="capture",
+            end=_piece_end(directory, what="the capture root's piece-end record"),
+            lost=root_loss,
+            excluded=tuple(failed),
+        )
+    )
 
     for segment in segment_dirs:
+        if _names_anything(segment / PIECE_RECORD_NAME):
+            # A piece (since 2026-09-30): started by a Resume or a tracking
+            # loss, NOT joined to the frame before it, and read by its own
+            # rules. A directory claiming to be both kinds is neither.
+            if _names_anything(segment / BRIDGE_RECORD_NAME):
+                raise BridgeRecordUnusable(
+                    f"{segment.name} holds both a {PIECE_RECORD_NAME} and a {BRIDGE_RECORD_NAME}; "
+                    "a directory is either a piece or a boundary, never both."
+                )
+            pending = _read_piece_segment(
+                directory,
+                segment,
+                pending=pending,
+                seen=seen,
+                frames=frames,
+                pieces=pieces,
+                piece_losses=piece_losses,
+            )
+            continue
         try:
             record = _read_record(segment)
         except BridgeRecordUnusable as exc:
@@ -998,12 +1124,86 @@ def read_capture_sequence(directory: Path) -> CaptureSequence:
                 prefix_end=valid[-1].index if valid else None,
                 batch_end=batch[-1].index,
             )
+        # The same segment, as a piece: a legacy boundary is a piece joined by
+        # the live search that published it, and Reconstruct re-checks that
+        # join as it re-checks every other.
+        pieces.append(
+            CapturePiece(
+                number=len(pieces) + 1,
+                segment=segment.name,
+                frames=tuple(valid),
+                started_by="recovery" if claimed is not None else "pause",
+                join=PieceJoin(
+                    kind="recovery-bridge" if claimed is not None else "pause-bridge",
+                    reference_index=predecessor,
+                    anchor_index=start,
+                    transform=transform,
+                    evidence=evidence,
+                    limitations=segment_limitations + recovery_limitations,
+                    source=f"{segment.name}/{BRIDGE_RECORD_NAME}",
+                ),
+                lost=segment_loss,
+                excluded=tuple(failed),
+            )
+        )
 
+    # A loss nothing follows: the capture ENDED while tracking was lost. There
+    # is no seam to decide - no frame after it is handed over - so the only
+    # questions are whether the run really is the run its record describes and
+    # whether anything aligned before it at all.
+    ended: EndedLoss | None = None
+    pieced = any(piece.started_by in PIECE_STARTS for piece in pieces)
+    if (
+        pending is not None
+        and pieced
+        and pending.run is not None
+        and (pending.run in {piece.segment for piece in pieces if piece.started_by in PIECE_STARTS})
+    ):
+        # The last piece ended in a loss and nothing came after it. A piece in
+        # which nothing aligned hands over nothing, and that is a piece with no
+        # frames rather than a capture to refuse - the pieces before it stand.
+        try:
+            _check_piece_loss(pending, what="the end of this capture")
+        except BridgeRecordUnusable as exc:
+            raise TrackingLossUnresolved(
+                f"{pending.loss.refusal(directory)}\nThe capture ended in that loss, and its run "
+                f"does not match its record, so it cannot be handed over either. {exc}"
+            ) from exc
+        ended = EndedLoss(
+            run=pending.run,
+            record=pending.record,
+            loss=pending.loss,
+            excluded=pending.excluded,
+        )
+        pending = None
     if pending is not None:
-        raise TrackingLossUnresolved(pending.refusal(directory, None))
+        if pending.loss.last_aligned_frame_index < 0 and not (pieced and frames):
+            raise TrackingLossUnresolved(
+                f"{pending.refusal(directory, None)}\nNothing in this capture aligned before "
+                "that loss, so there is no frame to hand over."
+            )
+        # Which also establishes that the frame the record names is on disk,
+        # so what is handed over is never empty.
+        if pending.loss.last_aligned_frame_index >= 0:
+            _check_ended_run(pending, capture=directory)
+        ended = EndedLoss(
+            run=pending.run,
+            record=pending.record,
+            loss=pending.loss,
+            excluded=pending.excluded,
+        )
 
-    excluded = [frame for recovery in recoveries for frame in recovery.excluded]
-    if bridges:
+    if not frames and pieced:
+        raise CaptureSequenceUnreadable(
+            f"{directory} was scanned in {len(pieces)} pieces and not one frame of any of them "
+            "aligned, so there is nothing to hand over."
+        )
+    recovered_excluded = [frame for recovery in recoveries for frame in recovery.excluded]
+    pieced_excluded = [frame for loss in piece_losses for frame in loss.excluded]
+    excluded = (
+        recovered_excluded + pieced_excluded + (list(ended.excluded) if ended is not None else [])
+    )
+    if bridges or pieced:
         # A segmented capture is one consecutive run END TO END, root frames
         # included - and the frames a recovery excluded are part of that run,
         # because they were written and are still there. The per-segment check
@@ -1024,6 +1224,32 @@ def read_capture_sequence(directory: Path) -> CaptureSequence:
                 "though they were adjacent."
             )
         pauses = len(bridges) - len(recoveries)
+        if pieced:
+            unjoined = [
+                piece.number
+                for piece in pieces
+                if piece.started_by in PIECE_STARTS and piece.join is None
+            ]
+            limitations.append(
+                f"This capture was scanned in {len(pieces)} pieces. A piece started by a Resume "
+                "or a tracking loss is NOT joined to the frames before it and carries no "
+                "transform"
+                + (
+                    f"; piece(s) {', '.join(str(number) for number in unjoined)} were not placed "
+                    "live, and only an offline join can place them"
+                    if unjoined
+                    else ""
+                )
+                + ". Each piece is registered on its own and joined by evidence, or left out."
+            )
+        if piece_losses:
+            indices = ", ".join(str(frame.index) for frame in pieced_excluded)
+            limitations.append(
+                f"This capture lost tracking {len(piece_losses)} time(s) and started a new piece "
+                f"each time. {len(pieced_excluded)} frame(s) - {indices} - were written as "
+                "tracking was lost; they are still on disk, no pose was ever accepted for them, "
+                "and they are deliberately NOT part of this sequence."
+            )
         if pauses:
             limitations.append(
                 f"This capture was repositioned {pauses} time(s) mid-sweep. At each boundary "
@@ -1033,13 +1259,13 @@ def read_capture_sequence(directory: Path) -> CaptureSequence:
                 "produce a confident, wrong answer."
             )
     if recoveries:
-        indices = ", ".join(str(frame.index) for frame in excluded)
+        indices = ", ".join(str(frame.index) for frame in recovered_excluded)
         limitations.append(
             f"This capture lost tracking {len(recoveries)} time(s) and recovered each time by "
             f"a recorded global relocalization against the model already accepted. "
-            f"{len(excluded)} frame(s) - {indices} - were written while tracking was lost. They "
-            "are still on disk, no pose was ever accepted for them, and they are deliberately "
-            "NOT part of this sequence."
+            f"{len(recovered_excluded)} frame(s) - {indices} - were written while tracking was "
+            "lost. They are still on disk, no pose was ever accepted for them, and they are "
+            "deliberately NOT part of this sequence."
         )
         limitations.append(
             "At each recovered seam the relationship between the last frame before the loss "
@@ -1047,12 +1273,117 @@ def read_capture_sequence(directory: Path) -> CaptureSequence:
             "the pair, which are not a small step apart. Each recovery is bound to the loss "
             "record it closes by that record's own bytes."
         )
+    if ended is not None:
+        indices = ", ".join(str(frame.index) for frame in ended.excluded)
+        limitations.append(
+            f"This capture ENDED while tracking was lost (recorded in {ended.location}): it was "
+            "stopped, or ran out, before the object was found again. The sequence ends at frame "
+            f"{ended.loss.last_aligned_frame_index}, the last frame that aligned. "
+            f"{len(ended.excluded)} frame(s) - {indices} - were written as tracking was being "
+            "lost; they are still on disk, no pose was ever accepted for them, and they are "
+            "deliberately NOT part of this sequence. Nothing was written after them."
+        )
     return CaptureSequence(
         directory=directory,
         frames=tuple(frames),
         bridges=tuple(bridges),
         limitations=tuple(limitations),
         recoveries=tuple(recoveries),
+        ended_in_loss=ended,
+        pieces=tuple(pieces),
+        piece_losses=tuple(piece_losses),
+    )
+
+
+def _names_anything(path: Path) -> bool:
+    """Whether anything at all - file, directory, link, broken link - holds this name."""
+    try:
+        path.lstat()
+    except FileNotFoundError:
+        return False
+    return True
+
+
+def _read_piece_segment(
+    capture: Path,
+    segment: Path,
+    *,
+    pending: _PendingLoss | None,
+    seen: set[int],
+    frames: list[SequenceFrame],
+    pieces: list[CapturePiece],
+    piece_losses: list[EndedLoss],
+) -> _PendingLoss | None:
+    """Read one piece directory into the sequence; return the loss it ended in, if any.
+
+    A piece starts at the very next global index after everything before it -
+    valid frames and a loss's streak alike - so no frame is lost between
+    pieces. A piece after a loss must say so, and bind that exact loss record
+    by its location and its bytes; the run it ended is then handed over as far
+    as its last aligned frame, with the streak on disk and out of the sequence.
+    A piece after a Resume must not claim a loss.
+    """
+    what = segment.name
+    record = _piece_record(segment)
+    number = _record_int(record, "piece", what=what)
+    if number != len(pieces) + 1:
+        raise BridgeRecordUnusable(
+            f"{what} says it is piece {number}, and it is the {len(pieces) + 1}th piece of "
+            "this capture."
+        )
+    start = _record_int(record, "start_frame_index", what=what)
+    highest = max(seen) if seen else -1
+    if start != highest + 1:
+        raise BridgeRecordUnusable(
+            f"{what} starts at frame {start}, and the capture before it ends at frame "
+            f"{highest}; a piece starts at the very next global index, with no gap."
+        )
+    started_by = record.get("started_by")
+    if pending is not None:
+        if started_by != "tracking_loss":
+            raise TrackingLossUnresolved(pending.refusal(capture, segment.name))
+        current = _read_tracking_loss(pending.directory)
+        if current is None:  # pragma: no cover - read a moment ago
+            raise TrackingLossUnresolved(pending.refusal(capture, segment.name))
+        _piece_loss_binding(record, pending=pending, payload=current[1], what=what)
+        _check_piece_loss(pending, what=what)
+        piece_losses.append(
+            EndedLoss(
+                run=pending.run,
+                record=pending.record,
+                loss=pending.loss,
+                excluded=pending.excluded,
+            )
+        )
+    elif started_by != "resume":
+        raise BridgeRecordUnusable(
+            f"{what} says it started after a tracking loss, and the run before it recorded none."
+        )
+    earlier = {frame.index for frame in frames}
+    run = _piece_frames(segment, start, seen)
+    loss = read_tracking_loss(segment)
+    valid, failed = _run_after_loss(run, loss)
+    frames.extend(valid)
+    pieces.append(
+        CapturePiece(
+            number=number,
+            segment=segment.name,
+            frames=tuple(valid),
+            started_by=str(started_by),
+            join=_piece_join(segment, number=number, valid=valid, earlier=earlier),
+            end=_piece_end(segment, what=f"the piece-end record of {what}"),
+            lost=loss,
+            excluded=tuple(failed),
+        )
+    )
+    if loss is None:
+        return None
+    return _PendingLoss(
+        loss=loss,
+        directory=segment,
+        run=segment.name,
+        excluded=tuple(failed),
+        prefix_end=valid[-1].index if valid else None,
     )
 
 
@@ -2025,6 +2356,48 @@ class RecoveredLoss:
 
 
 @dataclass(frozen=True, slots=True)
+class EndedLoss:
+    """The tracking loss a capture ENDED in, with nothing after it, as read back.
+
+    Since 2026-09-24 a live capture never gives up on a loss by itself: it keeps
+    looking for the object until a relocalization is accepted or the operator
+    presses Stop, and the capture's own frame count or duration can run out
+    while it is still looking. A capture that ends like that holds a loss record
+    in its last run and nothing after it - no frame, no segment - because
+    nothing is written while tracking is lost.
+
+    It used to be refused whole, which threw away every frame that HAD been
+    placed. The owner's rule for frames that cannot be placed - "if we can't
+    place it, then just throw it out" - applies to the frames after the loss
+    exactly as it applies to a dropped frame in a registration: the run is
+    checked against its record (:func:`_check_ended_run`), handed over as far as
+    the last frame that aligned, and the streak stays on disk as the evidence,
+    out of the sequence. No pose is estimated for anything, and no seam is
+    crossed, because there is nothing on the far side of this one.
+    """
+
+    #: The run the loss was recorded in: ``None`` for the capture root, or a
+    #: segment directory's name.
+    run: str | None
+    #: The loss record itself, inside that run.
+    record: Path
+    loss: TrackingLoss
+    #: The failed frames, still on disk and deliberately not in the sequence.
+    excluded: tuple[SequenceFrame, ...]
+
+    @property
+    def excluded_indices(self) -> tuple[int, ...]:
+        return tuple(frame.index for frame in self.excluded)
+
+    @property
+    def location(self) -> str:
+        """Where the record sits, relative to the capture directory."""
+        if self.run is None:
+            return TRACKING_LOSS_RECORD_NAME
+        return f"{self.run}/{TRACKING_LOSS_RECORD_NAME}"
+
+
+@dataclass(frozen=True, slots=True)
 class _PendingLoss:
     """A run that ended in a loss, waiting for the segment that must close it."""
 
@@ -2138,6 +2511,53 @@ def _check_lost_run(pending: _PendingLoss, *, what: str) -> None:
             f"{listed}, and the frames after that run's valid prefix are {present}. The failed "
             "frames are kept exactly where they were written, as evidence, so the two are the "
             "same list or the record is not describing this run."
+        )
+
+
+def _check_ended_run(pending: _PendingLoss, *, capture: Path) -> None:
+    """Check the loss a capture ENDED in against the run that recorded it.
+
+    The same three agreements :func:`_check_lost_run` asks of a loss a recovery
+    closes, for the same reason: from here on the record decides which frames
+    are in somebody's scan and which are evidence beside it, and it may only do
+    that for a run it actually describes. The prefix ends exactly at the frame
+    the record names; the frames after it are exactly the streak it lists, none
+    missing and NONE EXTRA - a frame written after the streak is a frame no
+    record accounts for, which is the 2026-08-28 capture's shape exactly, and a
+    capture holding one is refused rather than trimmed; and, in a segment, the
+    loss begins after the batch that segment published.
+
+    Refused as :class:`TrackingLossUnresolved`, with the loss's own refusal
+    leading, because what a caller has to be told is that the capture lost
+    tracking and could not be handed over - the mismatch is the reason why.
+    """
+    loss = pending.loss
+    last = loss.last_aligned_frame_index
+    listed = [failure.frame_index for failure in loss.failures]
+    present = [frame.index for frame in pending.excluded]
+    problem = ""
+    if pending.prefix_end != last:
+        held = "nothing" if pending.prefix_end is None else f"frame {pending.prefix_end}"
+        problem = (
+            f"The record names frame {last} as the last frame that aligned, and the last frame "
+            f"at or below it in {pending.where} is {held}."
+        )
+    elif pending.batch_end is not None and last < pending.batch_end:
+        problem = (
+            f"The record places the last aligned frame at {last}, inside the batch "
+            f"{pending.where} published, which ends at frame {pending.batch_end}; every frame of "
+            "a published batch was accepted by the relocalization that published it."
+        )
+    elif present != listed:
+        problem = (
+            f"The record lists failed frames {listed}, and the frames after the valid prefix in "
+            f"{pending.where} are {present}. Nothing is written after a loss, so frames the "
+            "record does not account for are frames this reader will not guess about."
+        )
+    if problem:
+        raise TrackingLossUnresolved(
+            f"{loss.refusal(capture)}\nThe capture ended in that loss, and its run does not "
+            f"match its record, so the prefix cannot be handed over either. {problem}"
         )
 
 
@@ -2542,3 +2962,573 @@ def publish_recovery_segment(
         recovery=binding,
         recovered=pending,
     )
+
+
+# --- scanning in pieces (2026-09-30) --------------------------------------------
+#
+# Until 2026-09-30 a Resume, and the frames after a tracking loss, were HELD in
+# memory until a live search placed them against the model, and nothing was
+# written meanwhile. The owner's workflow - scan side A, Pause, turn the part,
+# Resume, keep scanning, Stop, and let Reconstruct join the pieces - cannot wait
+# on that: a hand-held partial view places to about a degree and 2-4 mm, and two
+# live searches have to agree to within 1.95 mm before anything joins.
+#
+# So a Resume, and a tracking loss, now start a NEW PIECE at once: a segment
+# directory holding a ``piece.json`` that says, in as many words, that the
+# piece is NOT joined to anything and carries no transform. Its frames are
+# written as they arrive, tracked by a fresh tracker anchored at the piece's
+# first frame. A live search that places it later records the placement beside
+# it in ``join.json``; a piece nothing places live is joined offline by
+# Reconstruct, or left out with its reason. A piece that ends records how many
+# frames it holds in ``piece-end.json`` - including that it holds too few to be
+# joined at all.
+#
+# What a reader may NEVER do with a piece is register its first frame against
+# the frame before it: there is no relation between them on disk until a join
+# record or an offline join supplies one.
+
+#: The record a piece's directory is created with, before any frame of it.
+PIECE_RECORD_NAME: Final = "piece.json"
+PIECE_KIND: Final = "scanner3d.capture-piece"
+PIECE_SCHEMA_VERSION: Final = 1
+#: Written once, beside the piece record, if a live search places the piece.
+PIECE_JOIN_RECORD_NAME: Final = "join.json"
+PIECE_JOIN_KIND: Final = "scanner3d.piece-join"
+PIECE_JOIN_SCHEMA_VERSION: Final = 1
+#: Written once when a piece ends - a new piece started, or the capture ended.
+PIECE_END_RECORD_NAME: Final = "piece-end.json"
+PIECE_END_KIND: Final = "scanner3d.piece-end"
+PIECE_END_SCHEMA_VERSION: Final = 1
+#: A single file's hidden staging name, renamed into place with no replace.
+RECORD_STAGING_PREFIX: Final = ".record-staging-"
+#: How a piece after the first one can start.
+PIECE_STARTS: Final = ("resume", "tracking_loss")
+#: How a piece that is not a piece segment started: the capture root, a legacy
+#: pause boundary, a legacy recovery.
+LEGACY_STARTS: Final = ("capture", "pause", "recovery")
+#: The fewest frames a piece can be joined from. Reconstruct confirms a join by
+#: placing two DISJOINT halves of the piece independently, and a placement is
+#: never made from fewer than three frames (relocalize.MIN_TENTATIVE_FRAMES).
+MIN_PIECE_FRAMES: Final = 6
+PIECE_UNJOINED_LIMITATION: Final = (
+    "A piece records that it is NOT joined and carries no transform: nothing on disk relates "
+    "its first frame to the frame before it. Only a join record beside it, or an offline join "
+    "made by Reconstruct, places it; registering it as though it continued the frames before "
+    "it would fit a pair that was never a small step apart."
+)
+
+
+@dataclass(frozen=True, slots=True)
+class PieceJoin:
+    """A recorded placement of a piece against a frame captured before it.
+
+    Either a live join (``join.json``, since 2026-09-30) or, for a capture
+    written before pieces existed, the bridge of a pause or a recovery
+    segment - which is the same kind of claim, made the same way, by the same
+    live search. ``transform`` carries the ANCHOR frame's coordinates into the
+    REFERENCE frame's, the convention every bridge in this module uses.
+    Reconstruct re-checks it; it is never simply believed.
+    """
+
+    kind: str
+    reference_index: int
+    anchor_index: int
+    transform: Rigid
+    evidence: Mapping[str, object]
+    limitations: tuple[str, ...]
+    source: str
+
+    def as_dict(self) -> dict[str, object]:
+        return {
+            "kind": self.kind,
+            "reference_frame_index": self.reference_index,
+            "anchor_frame_index": self.anchor_index,
+            "transform": self.transform.as_dict(),
+            "source": self.source,
+            "limitations": list(self.limitations),
+        }
+
+
+@dataclass(frozen=True, slots=True)
+class PieceEnd:
+    """What a piece's end record says: how many frames it holds, and whether that is enough."""
+
+    frames_written: int
+    frames_tracked: int
+    last_frame_index: int | None
+    too_few_to_join: bool
+    reason: str
+
+    def as_dict(self) -> dict[str, object]:
+        return {
+            "frames_written": self.frames_written,
+            "frames_tracked": self.frames_tracked,
+            "last_frame_index": self.last_frame_index,
+            "too_few_to_join": self.too_few_to_join,
+            "reason": self.reason,
+        }
+
+
+@dataclass(frozen=True, slots=True)
+class CapturePiece:
+    """One piece of a capture: frames tracked together, and how, if at all, it is joined.
+
+    ``number`` counts from 1, the capture root. ``frames`` are the piece's
+    frames in the sequence - a run that ended in a tracking loss hands over
+    only its valid prefix, and ``excluded`` holds the streak. ``join`` is the
+    recorded placement against an earlier frame, or ``None`` for a piece that
+    is not joined (and for the root, which everything else is joined to).
+    """
+
+    number: int
+    segment: str | None
+    frames: tuple[SequenceFrame, ...]
+    started_by: str
+    join: PieceJoin | None = None
+    end: PieceEnd | None = None
+    lost: TrackingLoss | None = None
+    excluded: tuple[SequenceFrame, ...] = ()
+
+    @property
+    def name(self) -> str:
+        return "the capture root" if self.segment is None else self.segment
+
+    @property
+    def too_few_to_join(self) -> bool:
+        """Whether this piece holds too few frames to be joined by halves at all."""
+        return len(self.frames) < MIN_PIECE_FRAMES
+
+    def as_dict(self) -> dict[str, object]:
+        return {
+            "piece": self.number,
+            "directory": self.segment,
+            "started_by": self.started_by,
+            "frames": len(self.frames),
+            "first_frame_index": self.frames[0].index if self.frames else None,
+            "last_frame_index": self.frames[-1].index if self.frames else None,
+            "join": None if self.join is None else self.join.as_dict(),
+            "end": None if self.end is None else self.end.as_dict(),
+            "ended_in_tracking_loss": self.lost is not None,
+            "excluded_frames": [frame.index for frame in self.excluded],
+        }
+
+
+@dataclass(frozen=True, slots=True)
+class PiecePublication:
+    """A piece directory, as it now exists on disk: its record and nothing else yet."""
+
+    directory: Path
+    record: Path
+    number: int
+    start_index: int
+
+
+def _small_record(path: Path, *, kind: str, version: int, what: str) -> dict[str, object]:
+    """One small JSON record, read as strictly as a bridge record is."""
+    _plain_file(path, what=what)
+    try:
+        payload = path.read_bytes()
+    except OSError as exc:
+        raise BridgeRecordUnusable(f"{path} cannot be read: {exc}") from exc
+    try:
+        record = json.loads(payload.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise BridgeRecordUnusable(f"{path} is not readable JSON: {exc}.") from exc
+    if not isinstance(record, dict):
+        raise BridgeRecordUnusable(f"{path} does not hold a JSON object.")
+    if record.get("kind") != kind:
+        raise BridgeRecordUnusable(f"{path} says kind {record.get('kind')!r} rather than {kind!r}.")
+    stated = record.get("schema_version")
+    if not isinstance(stated, int) or isinstance(stated, bool) or stated != version:
+        raise BridgeRecordUnusable(
+            f"{path} states schema version {stated!r}; this reader understands exactly version "
+            f"{version} and does not guess at an earlier or a later one."
+        )
+    return record
+
+
+def _record_int(record: Mapping[str, object], key: str, *, what: str) -> int:
+    value = record.get(key)
+    if not isinstance(value, int) or isinstance(value, bool):
+        raise BridgeRecordUnusable(f"{what} states {key} as {value!r}, which is not an integer.")
+    return value
+
+
+def _piece_record(segment: Path) -> dict[str, object]:
+    """The piece record of one piece directory, checked field by field."""
+    what = f"the piece record of {segment.name}"
+    record = _small_record(
+        segment / PIECE_RECORD_NAME, kind=PIECE_KIND, version=PIECE_SCHEMA_VERSION, what=what
+    )
+    _record_int(record, "piece", what=what)
+    _record_int(record, "start_frame_index", what=what)
+    if record.get("started_by") not in PIECE_STARTS:
+        raise BridgeRecordUnusable(
+            f"{what} says it started by {record.get('started_by')!r}; a piece starts by one of "
+            f"{', '.join(PIECE_STARTS)}."
+        )
+    # Said in as many words, and required: a piece record that claimed to be
+    # joined, or carried a transform, would be a bridge record in disguise.
+    if record.get("joined") is not False or record.get("transform") is not None:
+        raise BridgeRecordUnusable(
+            f"{what} does not say joined: false with no transform. A piece is created unjoined; "
+            f"a live placement of it is recorded separately, in {PIECE_JOIN_RECORD_NAME}."
+        )
+    after = record.get("after_loss")
+    if record.get("started_by") == "tracking_loss":
+        if not isinstance(after, Mapping):
+            raise BridgeRecordUnusable(f"{what} started after a tracking loss and names none.")
+        if not isinstance(after.get("record"), str) or not isinstance(after.get("sha256"), str):
+            raise BridgeRecordUnusable(f"{what} names its loss without a location and a digest.")
+    elif after is not None:
+        raise BridgeRecordUnusable(f"{what} started by a Resume and names a tracking loss.")
+    _limitations_from(record, what=what)
+    return record
+
+
+def _piece_frames(segment: Path, start: int, seen: set[int]) -> list[SequenceFrame]:
+    """Every frame in a piece directory: one consecutive run from its first index."""
+    frames: list[SequenceFrame] = []
+    for path in sorted(segment.glob(FRAME_GLOB)):
+        index = _frame_index(path)
+        if index is None:
+            raise BridgeRecordUnusable(
+                f"{path} is named like a frame and its index does not round-trip; this reader "
+                "will not guess which frame it is."
+            )
+        if index in seen:
+            raise BridgeRecordUnusable(
+                f"frame index {index} appears twice in {segment.parent.name}; global frame "
+                "indices are unique."
+            )
+        _plain_file(path, what=f"frame {index} of {segment.name}")
+        seen.add(index)
+        frames.append(SequenceFrame(path=path, index=index, segment=segment.name))
+    frames.sort(key=lambda frame: frame.index)
+    indices = [frame.index for frame in frames]
+    if indices and indices != list(range(start, start + len(indices))):
+        raise BridgeRecordUnusable(
+            f"{segment.name} starts at frame {start} and holds frames {indices}; a piece's frames "
+            "are one consecutive run from its first, and a gap is a frame that is missing."
+        )
+    return frames
+
+
+def _piece_join(
+    segment: Path,
+    *,
+    number: int,
+    valid: Sequence[SequenceFrame],
+    earlier: set[int],
+) -> PieceJoin | None:
+    """The live placement of a piece, if one was recorded; checked, never trusted."""
+    path = segment / PIECE_JOIN_RECORD_NAME
+    try:
+        path.lstat()
+    except FileNotFoundError:
+        return None
+    what = f"the join record of {segment.name}"
+    record = _small_record(path, kind=PIECE_JOIN_KIND, version=PIECE_JOIN_SCHEMA_VERSION, what=what)
+    if _record_int(record, "piece", what=what) != number:
+        raise BridgeRecordUnusable(f"{what} names piece {record.get('piece')!r}, not {number}.")
+    anchor = _record_int(record, "anchor_frame_index", what=what)
+    reference = _record_int(record, "reference_frame_index", what=what)
+    if anchor not in {frame.index for frame in valid}:
+        raise BridgeRecordUnusable(
+            f"{what} places frame {anchor}, which is not one of this piece's frames."
+        )
+    if reference not in earlier:
+        raise BridgeRecordUnusable(
+            f"{what} places this piece against frame {reference}, which is not a frame an "
+            "earlier piece of this capture holds."
+        )
+    transform = _rigid_from(record.get("transform"), what=f"{what}'s transform")
+    evidence = record.get("evidence")
+    if not isinstance(evidence, Mapping) or evidence.get("accepted") is not True:
+        raise BridgeRecordUnusable(f"{what} carries no accepted relocalization evidence.")
+    if not isinstance(evidence.get("thresholds"), Mapping):
+        raise BridgeRecordUnusable(f"{what}'s evidence names no thresholds object.")
+    candidates = evidence.get("candidates")
+    if not isinstance(candidates, list) or not candidates:
+        raise BridgeRecordUnusable(f"{what}'s evidence lists no candidates it was chosen among.")
+    if not isinstance(evidence.get("confirmation"), Mapping):
+        raise BridgeRecordUnusable(
+            f"{what}'s evidence carries no confirmation: a live join is recorded only once a "
+            "second search has put the same frames in the same place."
+        )
+    return PieceJoin(
+        kind="live-join",
+        reference_index=reference,
+        anchor_index=anchor,
+        transform=transform,
+        evidence=evidence,
+        limitations=_limitations_from(record, what=what),
+        source=f"{segment.name}/{PIECE_JOIN_RECORD_NAME}",
+    )
+
+
+def _piece_end(directory: Path, *, what: str) -> PieceEnd | None:
+    """A piece's end record, if one was written: a capture interrupted hard has none."""
+    path = directory / PIECE_END_RECORD_NAME
+    try:
+        path.lstat()
+    except FileNotFoundError:
+        return None
+    record = _small_record(path, kind=PIECE_END_KIND, version=PIECE_END_SCHEMA_VERSION, what=what)
+    written = _record_int(record, "frames_written", what=what)
+    tracked = _record_int(record, "frames_tracked", what=what)
+    last = record.get("last_frame_index")
+    if last is not None and (not isinstance(last, int) or isinstance(last, bool)):
+        raise BridgeRecordUnusable(f"{what} states last_frame_index as {last!r}.")
+    too_few = record.get("too_few_to_join")
+    reason = record.get("reason")
+    if not isinstance(too_few, bool) or not isinstance(reason, str):
+        raise BridgeRecordUnusable(f"{what} does not say whether the piece can be joined, and why.")
+    if written < 0 or tracked < 0 or tracked > written:
+        raise BridgeRecordUnusable(
+            f"{what} says {tracked} of {written} frames were tracked, which cannot be."
+        )
+    return PieceEnd(
+        frames_written=written,
+        frames_tracked=tracked,
+        last_frame_index=last,
+        too_few_to_join=too_few,
+        reason=reason,
+    )
+
+
+def _check_piece_loss(pending: _PendingLoss, *, what: str) -> None:
+    """A run's loss, checked against the run before the piece after it is accepted.
+
+    The agreements :func:`_check_lost_run` asks for, with one difference: in a
+    piece nothing may have aligned before the loss - the fresh tracker anchors
+    on the piece's first usable frame, and a piece whose first frames were all
+    unusable records ``-1`` - and that is a piece with no frames to hand over,
+    not a capture to refuse.
+    """
+    loss = pending.loss
+    last = loss.last_aligned_frame_index
+    held = -1 if pending.prefix_end is None else pending.prefix_end
+    if held != last and not (last < 0 and pending.prefix_end is None):
+        raise BridgeRecordUnusable(
+            f"{what} follows a loss recorded in {pending.where} that names frame {last} as the "
+            f"last frame that aligned, and the last frame at or below it in that run is "
+            f"{'nothing' if pending.prefix_end is None else pending.prefix_end}."
+        )
+    if pending.batch_end is not None and 0 <= last < pending.batch_end:
+        raise BridgeRecordUnusable(
+            f"{what} follows a loss recorded in {pending.where} inside the batch that run "
+            "published, which a relocalization had already accepted."
+        )
+    listed = [failure.frame_index for failure in loss.failures]
+    present = [frame.index for frame in pending.excluded]
+    if present != listed:
+        raise BridgeRecordUnusable(
+            f"{what} follows a loss recorded in {pending.where} that lists failed frames "
+            f"{listed}, and the frames after that run's valid prefix are {present}."
+        )
+
+
+def _piece_loss_binding(
+    record: Mapping[str, object], *, pending: _PendingLoss, payload: bytes, what: str
+) -> None:
+    """Check that a piece started after THAT loss: by where its record is and by its bytes."""
+    after = record.get("after_loss")
+    assert isinstance(after, Mapping)
+    if after.get("record") != pending.location:
+        raise BridgeRecordUnusable(
+            f"{what} names the loss at {after.get('record')!r}, and the loss immediately before "
+            f"it is at {pending.location!r}."
+        )
+    if after.get("sha256") != sha256_of(payload):
+        raise BridgeRecordUnusable(
+            f"{what} names a loss record whose digest is not the digest of {pending.location} as "
+            "it stands on disk."
+        )
+    if record.get("start_frame_index") != pending.loss.triggering_frame_index + 1:
+        raise BridgeRecordUnusable(
+            f"{what} starts at frame {record.get('start_frame_index')!r}, and the loss before it "
+            f"ended at frame {pending.loss.triggering_frame_index}; a piece after a loss starts at "
+            "the very next global index."
+        )
+
+
+def _write_record(path: Path, record: Mapping[str, object]) -> Path:
+    """Write one record file whole, under a name nothing holds, or write nothing.
+
+    Staged under a hidden name in the same directory, read back, then renamed
+    into place by the same no-replace rename a segment is published by, so a
+    record is either there complete or not there at all - never half-written,
+    and never written over one that already exists.
+    """
+    payload = json.dumps(record, indent=2, allow_nan=False).encode("utf-8")
+    staging = path.parent / f"{RECORD_STAGING_PREFIX}{path.name}-{os.getpid()}-{id(record)}"
+    try:
+        _write_exclusive(staging, payload)
+        if staging.read_bytes() != payload:
+            raise SegmentPublicationRefused(f"{staging.name} did not read back as written.")
+        _no_replace_rename(staging, path)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            staging.unlink()
+        raise
+    return path
+
+
+def publish_piece(
+    capture_dir: Path,
+    *,
+    number: int,
+    start_index: int,
+    started_by: str,
+    loss_dir: Path | None = None,
+    limitations: Iterable[str] = (PIECE_UNJOINED_LIMITATION,),
+) -> PiecePublication:
+    """Make a new, empty, UNJOINED piece directory visible, at once.
+
+    Created before any of its frames is written, so a frame of the piece is
+    never on disk without the record that says what it is. ``started_by`` is
+    ``"resume"`` or ``"tracking_loss"``; a piece after a loss names the loss
+    record in ``loss_dir`` by its location and the digest of its bytes as they
+    stand on disk now, and starts at the frame after the one that triggered it.
+    Staged and renamed exactly as :func:`publish_segment` is.
+    """
+    capture_dir = Path(capture_dir)
+    if started_by not in PIECE_STARTS:
+        raise SegmentPublicationRefused(
+            f"a piece starts by one of {PIECE_STARTS}, not {started_by!r}"
+        )
+    if number < 2:
+        raise SegmentPublicationRefused(
+            "the capture root is piece 1; a new piece is number 2 or more"
+        )
+    after: dict[str, object] | None = None
+    if started_by == "tracking_loss":
+        if loss_dir is None:
+            raise SegmentPublicationRefused(
+                "a piece after a tracking loss names the loss; none was given"
+            )
+        loss_dir = Path(loss_dir)
+        try:
+            current = _read_tracking_loss(loss_dir)
+        except TrackingLossRecordUnusable as exc:
+            raise SegmentPublicationRefused(f"the loss record cannot be read ({exc})") from exc
+        if current is None:
+            raise SegmentPublicationRefused(
+                f"there is no {TRACKING_LOSS_RECORD_NAME} in {loss_dir}"
+            )
+        loss, payload = current
+        if start_index != loss.triggering_frame_index + 1:
+            raise SegmentPublicationRefused(
+                f"the piece would start at frame {start_index}, and the loss ended at frame "
+                f"{loss.triggering_frame_index}"
+            )
+        location = (
+            TRACKING_LOSS_RECORD_NAME
+            if loss_dir == capture_dir
+            else f"{loss_dir.name}/{TRACKING_LOSS_RECORD_NAME}"
+        )
+        after = {"record": location, "sha256": sha256_of(payload), "byte_count": len(payload)}
+    record: dict[str, object] = {
+        "schema_version": PIECE_SCHEMA_VERSION,
+        "kind": PIECE_KIND,
+        "piece": number,
+        "start_frame_index": start_index,
+        "started_by": started_by,
+        "after_loss": after,
+        "joined": False,
+        "transform": None,
+        "convention": (
+            "this piece is NOT joined to the frames before it and carries no transform; a live "
+            f"placement, if one is made, is recorded beside it in {PIECE_JOIN_RECORD_NAME}"
+        ),
+        "limitations": list(limitations),
+    }
+    payload = json.dumps(record, indent=2, allow_nan=False).encode("utf-8")
+    staging: Path | None = None
+    try:
+        staging = Path(tempfile.mkdtemp(dir=capture_dir, prefix=STAGING_PREFIX))
+        with contextlib.suppress(OSError):
+            staging.chmod(stat.S_IMODE(capture_dir.stat().st_mode))
+        _write_exclusive(staging / PIECE_RECORD_NAME, payload)
+        _piece_record(staging)
+        directory = _publish_staging(capture_dir, staging)
+    except BridgeRecordUnusable as exc:
+        if staging is not None:
+            shutil.rmtree(staging, ignore_errors=True)
+        raise SegmentPublicationRefused(f"the piece record would not read back ({exc})") from exc
+    except BaseException:
+        if staging is not None:
+            shutil.rmtree(staging, ignore_errors=True)
+        raise
+    return PiecePublication(
+        directory=directory,
+        record=directory / PIECE_RECORD_NAME,
+        number=number,
+        start_index=start_index,
+    )
+
+
+def record_piece_join(
+    piece_dir: Path,
+    *,
+    number: int,
+    anchor_index: int,
+    reference_index: int,
+    transform: Rigid,
+    evidence: Mapping[str, object],
+    limitations: Iterable[str] = (),
+) -> Path:
+    """Record, once, where a live search placed a piece. Never overwrites one.
+
+    ``transform`` carries the piece's ANCHOR frame's coordinates into the
+    REFERENCE frame's - a frame of an earlier piece, already placed - which is
+    the convention a bridge uses. ``evidence`` is the accepted relocalization
+    with the confirmation beside it. Reconstruct re-checks it.
+    """
+    record: dict[str, object] = {
+        "schema_version": PIECE_JOIN_SCHEMA_VERSION,
+        "kind": PIECE_JOIN_KIND,
+        "piece": number,
+        "anchor_frame_index": anchor_index,
+        "reference_frame_index": reference_index,
+        "transform": transform.as_dict(),
+        "transform_convention": (
+            "carries the anchor frame's coordinates into the reference frame's; Reconstruct "
+            "re-checks this placement before it uses it"
+        ),
+        "evidence": dict(evidence),
+        "limitations": list(limitations),
+    }
+    return _write_record(Path(piece_dir) / PIECE_JOIN_RECORD_NAME, record)
+
+
+def record_piece_end(
+    directory: Path,
+    *,
+    number: int,
+    frames_written: int,
+    frames_tracked: int,
+    last_frame_index: int | None,
+) -> Path:
+    """Record, once, how a piece ended: how many frames it holds and whether they can join."""
+    too_few = frames_tracked < MIN_PIECE_FRAMES
+    reason = (
+        f"only {frames_tracked} of its frames were tracked, under the {MIN_PIECE_FRAMES} a piece "
+        "is joined from - two disjoint halves of at least three, each placed independently - so "
+        "Reconstruct will leave it out"
+        if too_few
+        else f"{frames_tracked} frames tracked, enough to be joined by halves"
+    )
+    record: dict[str, object] = {
+        "schema_version": PIECE_END_SCHEMA_VERSION,
+        "kind": PIECE_END_KIND,
+        "piece": number,
+        "frames_written": frames_written,
+        "frames_tracked": frames_tracked,
+        "last_frame_index": last_frame_index,
+        "too_few_to_join": too_few,
+        "minimum_frames_to_join": MIN_PIECE_FRAMES,
+        "reason": reason,
+    }
+    return _write_record(Path(directory) / PIECE_END_RECORD_NAME, record)

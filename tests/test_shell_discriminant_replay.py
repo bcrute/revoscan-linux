@@ -70,6 +70,8 @@ class StubSweep:
     revisits_found = 0
     optimised = False
     poses = ((), (), ())
+    #: Which frame each pose belongs to: every one, here.
+    positions = (0, 1, 2)
 
 
 class StubPrepared:

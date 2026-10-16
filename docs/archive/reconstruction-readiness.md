@@ -19,7 +19,9 @@ frames, every one of which looked on disk exactly like a frame that had
 aligned. [`docs/tracking-loss.md`](tracking-loss.md) is the answer to that at
 the *capture* boundary: a loss is recorded, the folder explains itself, and
 `scanner3d.capture_sequence.read_capture_sequence` refuses a capture whose loss
-nothing closed.
+is followed by anything that does not close it (a capture that simply ended in
+its loss is handed over as far as the last frame that aligned, since
+2026-09-24).
 
 This is the answer at the *reconstruction* boundary, and it exists because
 three more failures have the same shape — a result that looks exactly like a
@@ -45,7 +47,7 @@ about the coverage, run it again.
 
 | Gate | Reason code | Catches | Blind to |
 | --- | --- | --- | --- |
-| Tracking | `tracking_lost`, `tracking_loss_record_unusable` | a capture whose durable loss nothing closed, reached through a *direct* API | a capture that lost tracking and never recorded it |
+| Tracking | `tracking_lost`, `tracking_loss_record_unusable` | a capture whose durable loss is followed by frames nothing places, reached through a *direct* API | a capture that lost tracking and never recorded it |
 | Pose diversity | `pose_viewpoints_insufficient`, `pose_excursion_insufficient`, `pose_motion_below_noise` | identical, near-stationary, and stuck or substantially repeated trajectories | a pose the registration got wrong and was confident about |
 | Coverage | `coverage_unsupported` | occupied surface seen once, or only from one direction | anything that was missed entirely — unseen volume is not counted |
 | Surface agreement | `surface_unsupported_by_evidence`, `surface_abandons_evidence` | a fused surface displaced, floating or lumpy relative to its own points | a uniform scale error; anything below about two truncations |
@@ -252,12 +254,13 @@ numbers in them:
   record blames the scan. Refused where the policy is *built*, so it is refused
   in memory as well as on the way in.
 - **Tracking is one of two states.** `tracking_evidence` reaches "resolved"
-  only through the capture reader, which refuses any loss no validated recovery
-  segment closed — so a resolved record has recovered every loss it found. It
-  reaches "unresolved" only by giving up before that answer exists, so an
-  unresolved or unreadable record has validated none. A resolved capture that
-  found a loss and recovered nothing is a claim that the authority passed a
-  capture it refuses.
+  only through the capture reader, which refuses any loss that something
+  follows and no validated recovery segment closed — so a resolved record has
+  recovered every loss it found except, at most, the one the capture ended in
+  (handed over as far as its last aligned frame since 2026-09-24). It reaches
+  "unresolved" only by giving up before that answer exists, so an unresolved or
+  unreadable record has validated none. A resolved capture with two losses
+  nothing closed is a claim that the authority passed a capture it refuses.
 - **Measured and unmeasured have shapes.** A measured surface agreement has a
   non-empty population on both sides and at least one sampled frame behind it;
   an unmeasured one reports no fraction and no distance. Unmeasured coverage

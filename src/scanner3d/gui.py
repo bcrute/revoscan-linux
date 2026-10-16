@@ -111,17 +111,18 @@ because that is the view you want next when a scan finishes on its own terms.
 
 from __future__ import annotations
 
+import json
 import math
 import re
 import sys
 import threading
 import time
 import traceback
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from concurrent.futures import CancelledError, Executor, Future, ThreadPoolExecutor
 from dataclasses import dataclass, field, replace
 from pathlib import Path
-from typing import TYPE_CHECKING, Final
+from typing import TYPE_CHECKING, Final, cast
 
 import numpy as np
 from PySide6.QtCore import Qt, QThread, Signal
@@ -131,6 +132,7 @@ from PySide6.QtWidgets import (
     QCheckBox,
     QComboBox,
     QFileDialog,
+    QHBoxLayout,
     QInputDialog,
     QLabel,
     QMainWindow,
@@ -169,12 +171,28 @@ from scanner3d.config import (
     config_path,
     configured_captures_dir,
     configured_depth_band,
+    configured_depth_exposure_ms,
     resolve_serial,
     set_captures_dir,
     set_depth_band,
+    set_depth_exposure_ms,
     validate_capture_name,
 )
 from scanner3d.coverage import coverage_map
+from scanner3d.depth_exposure import MIN_DELIVERIES as EXPOSURE_MIN_DELIVERIES
+from scanner3d.depth_exposure import (
+    POWER_ON_EXPOSURE_US,
+    QUIET_STOP_S,
+    SETTLE_DELIVERIES,
+    SETTLE_SECONDS,
+    TIMINGS_US,
+    DepthExposureRefused,
+    DepthExposureSession,
+    Restoration,
+    UsbIdentityUnavailable,
+)
+from scanner3d.depth_exposure import RECORD_NAME as EXPOSURE_RECORD_NAME
+from scanner3d.depth_exposure import STREAM_BUFFERS as EXPOSURE_STREAM_BUFFERS
 from scanner3d.depth_plausibility import (
     StaticRegionTracker,
     depth_profile,
@@ -183,12 +201,13 @@ from scanner3d.depth_plausibility import (
 )
 from scanner3d.discovery import find_scanners
 from scanner3d.errors import ScannerError
+from scanner3d.feature_search import FeatureCloud, unavailable_reason, view_cloud
 from scanner3d.geometry import Rigid
 from scanner3d.logs import configure as configure_logging
 from scanner3d.logs import get_logger, timed
 from scanner3d.mesh import Mesh
 from scanner3d.metric_correction import calibration_source_statement
-from scanner3d.pipeline import travel_verdict
+from scanner3d.pipeline import MIN_PLACED_FRAMES, travel_verdict
 from scanner3d.preparation import (
     DepthBand,
     DepthBandUnusable,
@@ -230,16 +249,15 @@ from scanner3d.reconstruction_export import (
 )
 from scanner3d.reconstruction_readiness import ReconstructionRefused
 from scanner3d.relocalize import (
-    MAX_ATTEMPTS,
     MAX_TENTATIVE_BYTES,
     MAX_TENTATIVE_FRAMES,
-    MAX_TENTATIVE_SECONDS,
     MIN_TENTATIVE_FRAMES,
     LocalEdge,
     Relocalization,
     bounded_reference,
     evidence_summary,
     local_chain_gates,
+    placement_agreement,
     relocalize,
 )
 from scanner3d.return_health import (
@@ -270,6 +288,7 @@ from scanner3d.viewer import FrameStats
 if TYPE_CHECKING:
     from scanner3d.depth_metric import DepthUnitAssumption
     from scanner3d.pipeline import SweepReconstruction
+    from scanner3d.v4l2_stream import StreamControl
 
 #: The only frame geometry this scanner's depth mode produces. Named here
 #: rather than imported so the window does not depend on another module's
@@ -301,6 +320,113 @@ REMEMBER_BAND_TOOLTIP: Final = (
     "Record the interval to the left in the config file, so the command line\n"
     "and the next session use it too. Until then it applies to this window only."
 )
+
+# -- the capture's depth exposure -------------------------------------------
+#
+# Which stream it applies to, and why only that one
+# --------------------------------------------------
+# The window runs three kinds of depth stream, and each is its own
+# ``stream_frames`` call with its own open and close: the PREVIEW (one stream
+# until it is stopped, colour pumped alongside), the CAPTURE (a separate
+# stream opened after the preview has been asked to stop, and closed by its
+# frame count, its duration, Stop or an error), and nothing else - Pause and
+# Resume change what the capture's callbacks do with frames and never close
+# its stream, and Reconstruct reads files and opens no device at all.
+#
+# A shorter exposure applies to the CAPTURE's stream alone, because the
+# capture's frames are the only ones that become a scan. Every control goes on
+# that stream's own descriptor while it is streaming - the write and its
+# readback at its first complete delivery, the 20 ms restore before its
+# STREAMOFF on every way out - through the ``stream_control`` and
+# ``before_streamoff`` hooks :mod:`scanner3d.depth_exposure` was proven with.
+# The preview is never touched: shortening it too would put controls either
+# side of the preview's own close, which is the hazard below, for frames that
+# are thrown away.
+#
+# The hazard: a control transfer sent shortly after ANY stream closes hung this
+# unit's USB stack (2026-09-11; a physical replug). The capture's stream opens
+# moments after the preview's closes, so a shorter-exposure capture first waits
+# for the preview to be completely gone - its depth stream and its colour
+# grabber's RGB streams - and only then starts the session's six-second quiet
+# window, which must end in two seconds of one stable USB identity before the
+# baseline is read. For the same reason the colour camera is not pumped during
+# a shorter-exposure capture at all: the grabber opens and closes an RGB stream
+# about twice a second, and nothing proves a control safe beside that - which
+# is why ``scanner3d sweep`` refuses ``--rgb`` with ``--exposure-ms``. At 20 ms
+# none of this happens: no session, no wait, no control, colour as before.
+
+#: The depth exposures the window offers, longest first: every whole
+#: millisecond :func:`scanner3d.depth_exposure.requested_exposure_us` accepts,
+#: so the control can never hold a value the session would refuse. The first
+#: is the scanner's own power-on 20 ms, which sends no control of any kind.
+DEPTH_EXPOSURE_CHOICES_US: Final = tuple(sorted(TIMINGS_US, reverse=True))
+
+DEPTH_EXPOSURE_TOOLTIP: Final = (
+    "How long the depth camera exposes each frame of a CAPTURE.\n\n"
+    "20 ms is the scanner's own power-on value: nothing is sent to the scanner\n"
+    "and the capture runs exactly as it always has. On white or light parts\n"
+    "20 ms saturates and leaves a fringe-shaped bias of about 0.5 mm in every\n"
+    "frame; 10 ms removes most of it. Dark parts may still want 20 ms.\n\n"
+    "A shorter value adds about 10 seconds either side of the capture. The\n"
+    "window waits for the scanner to settle after the preview closes and reads\n"
+    "its timing; writes the exposure on the capture's own stream at its first\n"
+    "frame and reads it back; discards the next 12 frames and 1 s; and before\n"
+    "that stream stops - however it stops - writes 20 ms back and reads it\n"
+    "back, then checks it once more after the scanner has settled.\n\n"
+    "The preview always runs at 20 ms, and the colour camera is off for the\n"
+    "whole of a shorter-exposure capture. Fixed while a capture is running."
+)
+
+REMEMBER_EXPOSURE_TOOLTIP: Final = (
+    "Record the depth exposure to the left in the config file, so the next\n"
+    "session opens on it. Until then it applies to this window only.\n"
+    "Only this application reads it: `scanner3d sweep` still takes --exposure-ms."
+)
+
+#: The words on the button that acknowledges a failed restoration. Named so the
+#: refusal that sends the operator to it quotes it exactly.
+EXPOSURE_ACKNOWLEDGE_TITLE: Final = "Scanner unplugged and replugged"
+
+EXPOSURE_ACKNOWLEDGE_TOOLTIP: Final = (
+    "Press this only after unplugging the scanner and plugging it back in.\n\n"
+    "Power-cycling is what returns its exposure to the 20 ms it starts with.\n"
+    "Nothing is sent to the scanner to check: a 20 ms capture reads nothing\n"
+    "from it, which is exactly why captures are held until you say so."
+)
+
+#: The banner a failed restoration raises above the views. The error colour of
+#: the status card, and larger, because the next capture's frames are what is
+#: at stake and the action - a replug - is one only the operator can take.
+EXPOSURE_ALERT_STYLE: Final = (
+    "font-size:14pt; font-weight:bold; padding:8px; color:#ffffff; "
+    "background:#cf222e; border-radius:4px;"
+)
+
+#: What the colour panel says while a shorter-exposure capture runs without it.
+COLOUR_OFF_FOR_EXPOSURE: Final = (
+    "colour camera off during a shorter-exposure capture\n(its streams would close beside "
+    "the exposure controls)"
+)
+
+SCAN_STATUS_EXPOSURE_SOURCE: Final = "exposure"
+
+#: The name every colour grabber thread carries, so a capture that is about to
+#: send controls can ask whether one is still streaming from the scanner.
+COLOUR_THREAD_NAME: Final = "colour-pump"
+
+#: How long a shorter-exposure capture waits for the preview it replaced to be
+#: completely gone - its depth stream closed AND its colour grabber ended -
+#: before the quiet window that precedes the first control may begin. The
+#: preview's own teardown can take a colour grab's 8 s capture deadline plus
+#: :data:`COLOUR_STOP_TIMEOUT_S`, so this outlasts both.
+PREVIOUS_STREAM_CLOSE_S: Final = 20.0
+
+#: How long closing the window waits for a capture that shortened the exposure
+#: to put it back: the stream noticing the stop, the restore and its readback
+#: in the stream, the six-second quiet boundary, the final readback and two
+#: seconds of identity watching - about 15 s when nothing goes wrong. An
+#: ordinary capture still gets the four seconds every worker gets.
+EXPOSURE_CLOSE_WAIT_MS: Final = 60_000
 
 #: Delivered-frame budget for one capture: a little over four minutes at the
 #: measured 4.6 fps, enough for two full revolutions.
@@ -379,6 +505,9 @@ SCAN_STATUS_STYLES: Final[dict[str, str]] = {
 
 SCAN_STATUS_CAPTURE_SOURCE: Final = "capture"
 SCAN_STATUS_TRACKING_SOURCE: Final = "tracking"
+#: Which piece of a capture scanned in pieces is being written, and whether it
+#: is joined yet (since 2026-09-30). Below a tracking warning, above "tracking OK".
+SCAN_STATUS_PIECE_SOURCE: Final = "piece"
 SCAN_STATUS_DEPTH_SOURCE: Final = "depth"
 SCAN_STATUS_MOTION_SOURCE: Final = "motion"
 
@@ -594,13 +723,16 @@ PAUSE_TOOLTIP: Final = (
     "While paused the camera views keep running so you can frame the new\n"
     "position, and NOTHING is written or added to the model, and this\n"
     "button becomes Resume.\n\n"
-    "When you press Resume the scan collects a few frames and waits until\n"
-    "it can see enough surface it has already scanned to work out where the\n"
-    "object has moved to. Until it can, those frames are held back and none\n"
-    "of them reach the scan. Move back over a part you have already scanned,\n"
-    "and over a part that does not look like every other part of the object:\n"
-    "a shape that would sit several ways is refused rather than guessed.\n\n"
-    "Available once enough of the object has been scanned to recognise."
+    "When you press Resume scanning carries on at once, as a new piece:\n"
+    "every frame is written and tracked from the first one, and nothing\n"
+    "waits. If the scanner recognises surface it has already scanned, the\n"
+    "piece is joined to the rest while you scan; otherwise Reconstruct joins\n"
+    "the pieces afterwards, and leaves out - and names - any piece it cannot\n"
+    "place safely. Show the scanner some of the side already scanned together\n"
+    "with the new one, across a corner: a piece that only shows a side never\n"
+    "scanned, or a shape that would sit several ways, is left out rather\n"
+    "than guessed.\n\n"
+    "Available once enough of the piece being scanned has been tracked."
 )
 
 #: What the Pause action is called and says once tracking has been lost.
@@ -616,10 +748,11 @@ TRACKING_LOST_PAUSE_TOOLTIP: Final = (
     "Unavailable: the scan has lost track of where the object is.\n\n"
     "Pause and Resume place new frames against the model already accepted,\n"
     "and that is exactly what has stopped working here.\n\n"
-    "The scan tries to find the object again by itself, once, within bounds.\n"
-    "If it cannot, nothing more is added to the model.\n\n"
-    "Press Stop and rescan. Every frame written before the loss is safe on\n"
-    "disk either way."
+    "The scan keeps looking for the object by itself until it finds it or\n"
+    "you press Stop. Move back so the scanner sees part of the object you\n"
+    "have already scanned.\n\n"
+    "Press Stop to end the scan. Every frame written before the loss is safe\n"
+    "on disk either way."
 )
 
 #: What the Pause action is called and says while the capture is trying to find
@@ -628,13 +761,129 @@ TRACKING_LOST_PAUSE_TOOLTIP: Final = (
 #: the words are different because the situation is: this one is working on it.
 RECOVERING_PAUSE_TITLE: Final = "Pause (recovering tracking)"
 RECOVERING_PAUSE_TOOLTIP: Final = (
-    "Unavailable: the scan is trying to work out where the object is again.\n\n"
-    "It is collecting a small segment of frames and looking for the model it\n"
-    "had already accepted. None of those frames are in the scan, and none of\n"
-    "them will be unless the match clears every gate.\n\n"
-    "Move back over a part you have already scanned. Stop still works, and\n"
-    "every frame written before the loss is safe on disk."
+    "Unavailable: the scan is looking for the object again, by itself.\n\n"
+    "It holds a few frames back and compares them with the model it had\n"
+    "already accepted. None of those frames are in the scan, and they join\n"
+    "it only if the match clears every gate AND the next search puts them\n"
+    "in the same place.\n\n"
+    "Move back so the scanner sees part of the object you have already\n"
+    "scanned; it will pick up automatically. Stop ends the scan, and every\n"
+    "frame written before the loss is safe on disk."
 )
+
+# -- a search that does not give up by itself --------------------------------
+#
+# Until 2026-09-24 a recovery after a tracking loss was bounded exactly as an
+# operator's Resume was: eight searches or 180 seconds, and then the loss stood
+# and the capture wrote nothing more until Stop. On capture 20260924-144314 the
+# second recovery spent its eight searches in five seconds (25 deliveries), and
+# the owner scanned on for another fourteen into a capture that had stopped
+# looking. What they asked for is the plain thing: keep looking until the
+# object is found again or they press Stop. So a recovery now ends only on a
+# published segment or on Stop, and what these bound is what the looking may
+# COST and how OLD an answer may be - never how long the looking may last.
+#
+# On 2026-09-28 the owner asked the same of a Resume (capture 20260928-150210:
+# its first Resume spent its eight searches in eleven seconds on held frames a
+# false local link had split in two). A Resume now searches by exactly these
+# rules and ends only on a published segment, a second Pause, or the capture
+# ending - and both cut their held frames back to the newest run when those
+# frames disagree about where they belong (``cut_chain``).
+#
+# Measured on this host (20260924-144314's own frames, replayed): a search
+# takes 0.32-1.00 s, median 0.53 s, on the default (scipy) backend, 0.65 s on
+# numpy and 5.1 s on pure python; deprojecting and chaining one held frame on
+# the stream thread costs about 0.08 s, less than the 0.13 s an ordinary
+# tracked frame costs. None of the relocalization's gates moved.
+#
+# Since 2026-09-28 a scipy search also runs the partial-overlap feature search
+# (:mod:`scanner3d.feature_search`): 0.8-1.5 s, median 1.1 s, replaying that
+# capture and 20260928-150210, 0.9-2.6 s, median 1.5 s, with the host loaded
+# by other work, and 1.1-4.2 s, median 2.3 s, loaded twice as heavily; the
+# model's feature cloud, 0.15-0.5 s, is built once per model. The bounds below
+# were not moved for it: the slowest search seen is still inside the age an
+# answer is trusted for.
+#
+# Since 2026-09-29 the same search, deciding exactly the same things, takes
+# 0.3-0.4 s (docs/tracking-loss.md, "What a search costs"), and the model's
+# feature cloud is built as a Resume or a recovery begins (``warm_model``).
+
+#: The pace of a piece's live search (since 2026-09-30; written for the
+#: automatic recovery, the names are kept).
+#:
+#: Share of the wall clock the searches may occupy, at most. The search runs on
+#: its own thread, but a thread still contends for the interpreter lock with the
+#: stream thread and the window, and searching back to back for minutes would
+#: take half of every second from the previews to do it. After a search that
+#: took ``d`` seconds the next one waits at least ``d * (1 / RECOVERY_SEARCH_DUTY - 1)``.
+RECOVERY_SEARCH_DUTY: Final = 0.5
+
+#: The least time between one search finishing and the next starting, however
+#: quick the last one was: at most about one search a second on this host.
+RECOVERY_SEARCH_MIN_GAP_S: Final = 0.5
+
+#: The newest tracked frames of a piece its live search keeps in its window: a
+#: search is made over a snapshot of the newest
+#: :data:`~scanner3d.relocalize.MAX_TENTATIVE_FRAMES` of them - the size every
+#: live search has been decided over - and the window is that many larger
+#: again, so an acceptance's frames stay in it long enough for a later search
+#: to share them and confirm it. Only clouds and poses are kept: every frame
+#: is already on disk.
+HELD_FRAMES: Final = 2 * MAX_TENTATIVE_FRAMES
+
+#: Frames the search after an acceptance shares with it, at least, when the
+#: window allows: its snapshot is the newest frames when those include this
+#: many of the acceptance's, and otherwise starts this many frames before the
+#: acceptance's newest (then fewer), still holding a frame tracked after the
+#: acceptance's answer came back.
+CONFIRM_SHARED_FRAMES: Final = 3
+
+
+#: The rule a piece is joined LIVE under, in the words written into its join
+#: record. Implemented once, in the capture's ``confirm_acceptance``, on
+#: :func:`scanner3d.relocalize.placement_agreement`. Reconstruct re-checks
+#: every live join by its own rule (:mod:`scanner3d.pieces`).
+CONFIRMATION_RULE: Final = (
+    "an accepted search joins the piece live only when a later search, sharing frames with it "
+    "and holding at least one frame tracked after its answer came back, is accepted too and "
+    "places every frame both held within the relocalization's same-placement tolerance; it "
+    "waits for one while any of its frames are in the search window, unless a later search "
+    "puts the frames they share somewhere else"
+)
+
+
+def piece_search_policy() -> dict[str, object]:
+    """The rules a piece's live search ran under, as data, for its join record.
+
+    Since 2026-09-30 nothing waits on this search: the piece's frames are
+    written and tracked as they arrive, and the search only tries to join the
+    piece to the live model sooner than Reconstruct would. It ends when it
+    joins the piece, the piece ends (a Pause, a tracking loss) or the capture
+    does. An answer is never too old - the frames it places are on disk, in the
+    piece's own coordinates - so no staleness bound applies.
+    """
+    return {
+        "attempt_ceiling": None,
+        "time_ceiling_seconds": None,
+        "not_applied": ["max_attempts", "max_tentative_seconds", "stale_after"],
+        "ends_only_on": "a recorded join, the piece ending, or the capture ending",
+        "search_duty": RECOVERY_SEARCH_DUTY,
+        "search_min_gap_seconds": RECOVERY_SEARCH_MIN_GAP_S,
+        "frames_in_window": HELD_FRAMES,
+        "frames_searched": MAX_TENTATIVE_FRAMES,
+        "confirmation": CONFIRMATION_RULE,
+    }
+
+
+def _recovery_clock() -> float:
+    """The clock a recovery's searching is timed and throttled by.
+
+    :func:`time.monotonic`, behind a name of its own so a test can run a long
+    recovery in a moment - and so the throttle and the age of an answer are
+    read from one clock, the one the search thread times itself with.
+    """
+    return time.monotonic()
+
 
 LOG = get_logger("gui")
 
@@ -684,6 +933,10 @@ class PauseState:
     state: str
     detail: str
     paused: bool
+    #: One short line for the status card, when the capture has one worth more
+    #: than the card's own words - a recovery's elapsed time and how many frames
+    #: have been left out so far. Empty for every other state.
+    summary: str = ""
 
 
 class PauseControl:
@@ -737,6 +990,21 @@ class Stopped(Exception):
     STREAMOFF, unmap, release and close. Stopping a capture must leave the
     device as tidy as finishing one.
     """
+
+
+class CaptureFrameNotWritten(ScannerError):
+    """A frame of a shorter-exposure capture could not be written to disk.
+
+    Raised in place of the ``OSError`` for the reason ``scanner3d sweep``
+    raises its own: the exposure session sends nothing more after a USB
+    transport fault, and ``EIO`` from a full or failing disk is spelt exactly
+    like one. Mistaking the disk for the scanner would skip the 20 ms restore
+    the stream still owes, and leave the scanner at the shorter exposure.
+    """
+
+
+class DepthExposureNotVerified(ScannerError):
+    """The scanner did not read back the exposure written to it, so nothing was kept."""
 
 
 class LatestOnly:
@@ -874,6 +1142,14 @@ class Worker(QThread):
     finished_ok = Signal(object)
     stopped = Signal()
     failed = Signal(str)
+    #: What a shorter-exposure capture is doing about the exposure: a
+    #: :class:`ScanStatus` to show, or ``None`` to withdraw it. An ordinary
+    #: queued signal rather than a :class:`LatestOnly` channel, and not the
+    #: ``scan_status`` channel either: that one slot is shared by every source,
+    #: so a tracking update emitted on the same delivery could supersede the
+    #: "settled" answer and leave "settling" standing for the whole capture.
+    #: There are four of these per capture at most, so a queue costs nothing.
+    exposure_state = Signal(object)
     #: Wakes the GUI for ONE :class:`LatestOnly` channel. It carries the channel
     #: and not the payload, which is the whole difference: by the time this
     #: arrives, what should be drawn is whatever is in that channel's slot then,
@@ -1226,12 +1502,15 @@ class TentativeSegment:
     can join these frames to the scan. The separate bounded diagnostic spool
     may retain raw copies, but cannot resolve a loss or authorize reconstruction.
 
-    Bounded three ways, because "hold frames until it works" is otherwise a
-    memory leak with a friendly name: a frame count, a byte count and a clock.
-    When the frame or byte bound is reached the OLDEST tentative frame is
-    dropped rather than the newest refused, and the local chain is re-anchored
-    on what is left - so the segment keeps describing where the scanner is now,
-    which is the thing the operator is currently moving.
+    Bounded, because "hold frames until it works" is otherwise a memory leak
+    with a friendly name: by a frame count and a byte count. When either bound
+    is reached the OLDEST tentative frame is dropped rather than the newest
+    refused, and the local chain is re-anchored on what is left - so the
+    segment keeps describing where the scanner is now, which is the thing the
+    operator is currently moving. Neither an automatic recovery (since
+    2026-09-24) nor an operator's Resume (since 2026-09-28) has a clock or an
+    attempt count: both slide for as long as they search, and both can cut the
+    chain short when its frames disagree (:meth:`cut_before`).
     """
 
     raws: list[bytes]
@@ -1243,15 +1522,19 @@ class TentativeSegment:
     #: evidence for its own chain and not only for where that chain was put.
     edges: list[LocalEdge | None]
     started: float = 0.0
-    attempts: int = 0
-    #: Set once the attempt, time or size bound is reached, so the operator is
-    #: told once and no further CPU is spent on a resume that is not working.
+    #: Set only when no segment a decision could be made from can EVER be held
+    #: - a frame so large that the three a decision needs break the byte
+    #: ceiling - so the operator is told once and no further CPU is spent.
     #: Cleared only by :meth:`clear`, which is the operator pausing again.
+    #: Until 2026-09-28 a Resume also set it when its eight searches or 180
+    #: seconds ran out; nothing ends a Resume by count or clock now.
     exhausted: bool = False
     #: Why, in the operator's words. Empty while ``exhausted`` is false.
     exhausted_reason: str = ""
     #: Tentative frames dropped by the sliding bound, for the log.
     dropped: int = 0
+    #: Tentative frames dropped by :meth:`cut_before`, for the log.
+    cut: int = 0
     #: Diagnostic mapping, kept parallel to raws and never a validity signal.
     delivery_indices: list[int | None] = field(default_factory=list)
 
@@ -1274,10 +1557,27 @@ class TentativeSegment:
         self.edges.clear()
         self.delivery_indices.clear()
         self.started = now
-        self.attempts = 0
         self.exhausted = False
         self.exhausted_reason = ""
         self.dropped = 0
+        self.cut = 0
+
+    def cut_before(self, position: int) -> int:
+        """Drop every held frame before ``position``; keep the rest, re-anchored.
+
+        The frames kept are re-anchored and their links renumbered exactly as
+        the sliding bound does it (:meth:`_drop_oldest`, one frame at a time),
+        so the chain that is left is one the durable record can describe:
+        the frame at ``position`` becomes the anchor, with no link of its own.
+        Returns how many frames were dropped.
+        """
+        dropped = 0
+        for _ in range(max(0, min(position, self.frames - 1))):
+            self._drop_oldest()
+            self.dropped -= 1
+            dropped += 1
+        self.cut += dropped
+        return dropped
 
     def add(
         self,
@@ -1319,11 +1619,61 @@ class TentativeSegment:
         # ``> 1`` rather than ``> MIN_TENTATIVE_FRAMES``: the bound holds at
         # every size, and a segment squeezed below the minimum by it is a resume
         # that cannot be decided rather than a reason to break the bound.
-        while self.frames > MAX_TENTATIVE_FRAMES or (
+        while self.frames > HELD_FRAMES or (
             self.frames > 1 and self.held_bytes > MAX_TENTATIVE_BYTES
         ):
             self._drop_oldest()
         return ""
+
+    def snapshot(
+        self, limit: int = MAX_TENTATIVE_FRAMES, *, first: int | None = None
+    ) -> TentativeSegment:
+        """The newest ``limit`` held frames, as a segment of their own: what one search is over.
+
+        Since 2026-09-30 every delivery is held, including while a search
+        runs, so a search cannot be over "the frames held": they change under
+        it. It is over this copy instead - its frames, their chained poses
+        re-anchored on the first of them, and their links renumbered from it,
+        as the sliding bound re-anchors (:meth:`_drop_oldest`), so it is a
+        segment the durable record can describe and the one published if the
+        search is confirmed. The raw bytes are shared, not copied.
+
+        ``first``, when given, is the position of the snapshot's first frame
+        instead: the ``limit`` frames from there, for a search that has to
+        share frames with an acceptance waiting to be confirmed.
+        """
+        start = max(0, self.frames - limit) if first is None else max(0, first)
+        end = min(self.frames, start + limit)
+        poses = self.poses[start:end]
+        if start and poses:
+            base = poses[0].inverse()
+            poses = [base.compose(pose) for pose in poses]
+        edges: list[LocalEdge | None] = [
+            None if position == 0 or edge is None else replace(edge, frame=position)
+            for position, edge in enumerate(self.edges[start:end])
+        ]
+        return TentativeSegment(
+            raws=self.raws[start:end],
+            clouds=self.clouds[start:end],
+            poses=poses,
+            edges=edges,
+            started=self.started,
+            delivery_indices=self.delivery_indices[start:end],
+        )
+
+    def holds(self, delivery_indices: Sequence[int | None]) -> bool:
+        """Whether every one of those deliveries is still held (none unknown)."""
+        held = set(self.delivery_indices)
+        return all(index is not None and index in held for index in delivery_indices)
+
+    def position_of(self, delivery_index: int | None) -> int | None:
+        """Where a delivery sits in the held frames, or ``None`` if it is not held."""
+        if delivery_index is None:
+            return None
+        try:
+            return self.delivery_indices.index(delivery_index)
+        except ValueError:
+            return None
 
     def _drop_oldest(self) -> None:
         """Forget the front of the buffer and re-anchor the chain on the rest.
@@ -1350,6 +1700,17 @@ class TentativeSegment:
         del self.edges[0]
         if self.edges:
             self.edges[0] = None
+        # And every remaining link moves down one position with its frame. A
+        # link's ``frame`` is its position IN THE SEGMENT, which the durable
+        # record is checked against - exactly positions 1 to n-1 - and a chain
+        # that kept the numbers it was added under would describe a segment
+        # that starts somewhere past its own anchor. Unreachable while every
+        # tentative segment was ended by an eight-attempt ceiling before it
+        # could slide; a recovery and a Resume now slide as long as they search.
+        self.edges[:] = [
+            None if edge is None else replace(edge, frame=position)
+            for position, edge in enumerate(self.edges)
+        ]
         self.dropped += 1
 
     def chain_record(self) -> dict[str, object]:
@@ -1359,6 +1720,71 @@ class TentativeSegment:
             "edges": [edge.as_dict() for edge in self.edges if edge is not None],
             "anchor_frames": sum(1 for edge in self.edges if edge is None),
         }
+
+
+def _confirmation_words(confirmation: Mapping[str, object]) -> str:
+    """How two searches agreed, in the words a status line can carry."""
+    compared = confirmation.get("frames_compared")
+    degrees = confirmation.get("worst_rotation_degrees")
+    distance = confirmation.get("worst_translation")
+    if not isinstance(degrees, (int, float)) or not isinstance(distance, (int, float)):
+        return f"{compared} shared frame(s)"
+    return f"{compared} shared frame(s), at worst {degrees:.2f} degrees and {distance:.2f} mm apart"
+
+
+@dataclass(slots=True)
+class _SearchTicket:
+    """What one relocalization search was asked about, and what it cost.
+
+    Taken on the stream thread at the moment the search is submitted - for an
+    operator's Resume and an automatic recovery alike - because the answer is
+    only about those frames: which deliveries were held, their chained poses,
+    and how far the capture had got. The two times are written by the search
+    thread itself, before its future completes, and read on the stream thread
+    only after it has - the future's own lock orders them.
+    """
+
+    submitted_at: float
+    #: Selected frames delivered when the search started, for the answer's age in frames.
+    delivered_at: int
+    #: The held frames' delivery indices and chained poses, parallel.
+    frame_ids: tuple[int | None, ...]
+    local_poses: tuple[Rigid, ...]
+    started_at: float | None = None
+    finished_at: float | None = None
+    #: The frames themselves, as the search was handed them (since
+    #: 2026-09-30): what is published if the answer is confirmed.
+    segment: TentativeSegment | None = None
+
+    def placements(self, bridge: Rigid) -> dict[int, Rigid]:
+        """Where an accepted bridge puts each held frame in the accepted model.
+
+        Keyed by delivery, so two searches over a segment that slid between
+        them still compare frame with frame: a bridge carries the segment's
+        ANCHOR, and composing it with each frame's own chained pose removes
+        the dependence on which frame that happened to be.
+        """
+        return {
+            frame: bridge.compose(pose)
+            for frame, pose in zip(self.frame_ids, self.local_poses, strict=True)
+            if frame is not None
+        }
+
+
+@dataclass(frozen=True, slots=True)
+class _Acceptance:
+    """An accepted search waiting for a later one to confirm it.
+
+    Since 2026-09-30 it waits for any later search that shares its frames -
+    not only the next - until one confirms it, one places its frames
+    elsewhere, or its frames leave the held window. ``held_then`` is every
+    delivery held when its answer came back: a search that confirms it has to
+    hold at least one frame delivered after that.
+    """
+
+    result: Relocalization
+    placements: dict[int, Rigid]
+    held_then: frozenset[int | None] = frozenset()
 
 
 @dataclass(frozen=True, slots=True)
@@ -1519,7 +1945,7 @@ class ColourPump:
         with self._lock:
             if self._stopped or self._thread is not None or self._should_stop():
                 return
-            self._thread = threading.Thread(target=self._run, name="colour-pump", daemon=True)
+            self._thread = threading.Thread(target=self._run, name=COLOUR_THREAD_NAME, daemon=True)
             self._thread.start()
         LOG.info("colour pump started, after the first depth frame")
 
@@ -1623,6 +2049,7 @@ def stream_with_colour(
     duration_s: float,
     after_frame: Callable[[bytes, FrameRecord], None] | None = None,
     on_delivery: Callable[[bytes, FrameRecord], None] | None = None,
+    exposure: DepthExposureSession | None = None,
 ) -> StreamResult:
     """Run the depth stream with the colour camera pumped alongside it.
 
@@ -1650,12 +2077,22 @@ def stream_with_colour(
     has its buffer back. Passed straight through; see
     :func:`~scanner3d.v4l2_stream.stream_frames` for why the distinction
     matters.
+
+    ``exposure`` is a prepared shorter-exposure session (its baseline already
+    read), and only a capture passes one. The stream is then the one the
+    session was proven on: bound to the session's serial, eight buffers, the
+    write and settle count on its ``stream_control`` hook, the 20 ms restore on
+    its ``before_streamoff`` hook, and a stop as soon as a write fails to
+    verify. The colour camera is NOT pumped: every grab opens and closes an
+    RGB stream, and those closes would land among the exposure's controls -
+    see the note above :data:`DEPTH_EXPOSURE_CHOICES_US`. ``None`` - every
+    preview, and every 20 ms capture - is the exact stream this always ran.
     """
     from scanner3d.v4l2_stream import stream_frames
 
     pump = (
         ColourPump(serial, worker.colour.emit, should_stop=lambda: worker.cancelled)
-        if serial
+        if serial and exposure is None
         else None
     )
 
@@ -1681,6 +2118,23 @@ def stream_with_colour(
             pump.start()
 
     try:
+        if exposure is not None:
+            session = exposure
+            return stream_frames(
+                serial=session.serial,
+                frames=frames,
+                decimate=decimate,
+                duration_s=duration_s,
+                on_frame=on_frame,
+                after_frame=after_frame,
+                on_delivery=delivered,
+                # A write that did not verify ends the run at once: nothing
+                # after it is worth keeping, and the restore is owed either way.
+                should_stop=lambda: worker.cancelled or session.should_stop(),
+                buffers=EXPOSURE_STREAM_BUFFERS,
+                stream_control=_reported_exposure_control(worker, session),
+                before_streamoff=session.before_streamoff,
+            )
         return stream_frames(
             frames=frames,
             decimate=decimate,
@@ -1711,6 +2165,122 @@ def stream_with_colour(
             LOG.info("colour: a picture offered before teardown was dropped rather than shown")
 
 
+def depth_exposure_choice() -> QComboBox:
+    """The capture's depth-exposure control: every accepted value, power-on first.
+
+    Each entry carries its value in microseconds as its data, which is what
+    :meth:`ScannerWindow._depth_exposure_us` reads - never the text.
+    """
+    choice = QComboBox()
+    for exposure_us in DEPTH_EXPOSURE_CHOICES_US:
+        power_on = " (power-on)" if exposure_us == POWER_ON_EXPOSURE_US else ""
+        choice.addItem(f"{exposure_us // 1000} ms{power_on}", exposure_us)
+    choice.setToolTip(DEPTH_EXPOSURE_TOOLTIP)
+    return choice
+
+
+def _exposure_status(
+    title: str, summary: str, action: str, *, severity: str, priority: int, detail: str = ""
+) -> ScanStatus:
+    """One answer on the status card about the capture's depth exposure."""
+    return ScanStatus(
+        source=SCAN_STATUS_EXPOSURE_SOURCE,
+        title=title,
+        summary=summary,
+        action=action,
+        severity=severity,
+        priority=priority,
+        detail=detail,
+    )
+
+
+def _preparing_status(session: DepthExposureSession) -> ScanStatus:
+    """What the card says from the capture's start until its exposure is written."""
+    return _exposure_status(
+        f"PREPARING THE {session.exposure_us / 1000:g} ms EXPOSURE",
+        "Waiting for the preview to close and the scanner to settle, then reading its timing.",
+        "Hold still; the capture starts by itself.",
+        severity="info",
+        priority=25,
+    )
+
+
+def _colour_grabber_running() -> bool:
+    """Whether any colour grabber thread is still alive, and so may still stream.
+
+    Asked by name rather than of one pump, because the pump that matters
+    belongs to a PREVIEW that has already handed its worker back: a grabber
+    whose join timed out is a daemon that nothing else still holds.
+    """
+    return any(
+        thread.name == COLOUR_THREAD_NAME and thread.is_alive() for thread in threading.enumerate()
+    )
+
+
+def _reported_exposure_control(worker: Worker, session: DepthExposureSession) -> StreamControl:
+    """The session's per-delivery control, telling the operator as each step lands.
+
+    STREAM THREAD, once per delivery, with the delivery's buffer already back
+    with the driver. The session does all of the work - the write and its
+    readback on the first complete delivery, then the settle count - and this
+    only notices when each has happened, so the operator is told once each
+    rather than left watching a capture that saves nothing for its first few
+    seconds. It never raises: the session's own hook does not, and neither
+    does anything here.
+    """
+    requested = f"{session.exposure_us / 1000:g} ms"
+    said_written = False
+    said_settled = False
+
+    def control(fd: int, record: FrameRecord) -> None:
+        nonlocal said_written, said_settled
+        session.stream_control(fd, record)
+        if session.written and not said_written:
+            said_written = True
+            if session.applied_verified and session.applied_readback is not None:
+                readback = ", ".join(
+                    f"{key} {value}" for key, value in session.applied_readback.items()
+                )
+                LOG.info(
+                    "depth exposure %s written at delivery %s and read back: %s",
+                    requested,
+                    session.applied_at_delivery,
+                    readback,
+                )
+                worker.progress.emit(
+                    f"\nDepth exposure {requested} written on the capture's own stream at "
+                    f"delivery {session.applied_at_delivery} and read back ({readback}). The next "
+                    f"{SETTLE_DELIVERIES} frames and at least {SETTLE_SECONDS:g} s are discarded "
+                    "while it settles; nothing is saved until then."
+                )
+                worker.exposure_state.emit(
+                    _exposure_status(
+                        f"SETTLING THE {requested} EXPOSURE",
+                        "The first frames after the change are discarded, never saved.",
+                        "Keep the scanner on the object; saving starts by itself.",
+                        severity="info",
+                        priority=25,
+                    )
+                )
+            else:
+                LOG.error("depth exposure %s did not verify: %s", requested, session.abort_reason)
+                worker.progress.emit(
+                    f"\nDepth exposure {requested} NOT accepted: {session.abort_reason}. Nothing "
+                    "is kept and the capture is stopping; whether the scanner reads back 20 ms "
+                    "is reported once its stream has closed."
+                )
+        if session.first_keepable is not None and not said_settled:
+            said_settled = True
+            LOG.info("depth exposure settled; frames kept from delivery %d", session.first_keepable)
+            worker.progress.emit(
+                f"\nDepth exposure {requested} settled: frames are saved from delivery "
+                f"{session.first_keepable} on."
+            )
+            worker.exposure_state.emit(None)
+
+    return control
+
+
 @dataclass(frozen=True, slots=True)
 class _FrameCounts:
     """What a finished capture folder holds, split by what it can be used for.
@@ -1726,6 +2296,9 @@ class _FrameCounts:
 
     frames: int
     excluded: int
+    #: How many pieces the capture was scanned in (since 2026-09-30): 1 for a
+    #: capture that was never paused and never lost tracking.
+    pieces: int = 1
 
     @property
     def total(self) -> int:
@@ -1783,7 +2356,22 @@ def _frame_counts(directory: Path | None) -> _FrameCounts:
     except (CaptureSequenceUnreadable, OSError) as exc:
         LOG.warning("cannot count the frames in %s: %s", directory, exc)
         return _FrameCounts(frames=0, excluded=0)
-    return _FrameCounts(frames=len(sequence.frames), excluded=len(sequence.excluded))
+    return _FrameCounts(
+        frames=len(sequence.frames),
+        excluded=len(sequence.excluded),
+        pieces=len(sequence.as_pieces()),
+    )
+
+
+def _pieces_note(counts: _FrameCounts) -> str:
+    """One sentence for a capture scanned in pieces, or "" for one that was not."""
+    if counts.pieces < 2:
+        return ""
+    return (
+        f"This capture was scanned in {counts.pieces} pieces. Reconstruct registers each on its "
+        "own and joins them by evidence; a piece it cannot place safely is left out, and the "
+        "report names it and says why."
+    )
 
 
 def _excluded_note(counts: _FrameCounts) -> str:
@@ -1836,6 +2424,27 @@ TRACKING_LOSS_UNRECORDED_STATE: Final = "tracking_loss_unrecorded"
 #: to recover from until the loss is on disk.
 RECOVERING_TRACKING_STATE: Final = "recovering_tracking"
 
+#: What the status card says while a recovery is looking, in the operator's own
+#: terms: the scan has lost the object, what brings it back, that nothing has to
+#: be pressed for that to happen, and what Stop does. Named constants because
+#: the wording IS the feature here - the old card said "trying to recover" and
+#: ended the attempt five seconds later without saying what would have helped.
+RECOVERING_STATUS_TITLE: Final = "TRACKING LOST — SEARCHING"
+RECOVERING_STATUS_SUMMARY: Final = "Searching for the part of the object already scanned."
+RECOVERING_STATUS_ACTION: Final = (
+    "Move back to something you've already scanned and hold still over it — about 2 s is "
+    "enough; it will pick up automatically. Stop ends the scan."
+)
+
+#: What a Resume's card tells the operator to do while it searches, and what it
+#: says once a search has found the object and the next has to confirm it
+#: (since 2026-09-30: the owner's live Resume of that day took 32 s because the
+#: scanner kept moving between the searches that would have confirmed it).
+RELOCALIZING_STATUS_ACTION: Final = (
+    "Hold still over something you've already scanned — about 2 s is enough."
+)
+FOUND_CONFIRMING_SUMMARY: Final = "Found it — confirming, hold still"
+
 #: The state a capture publishes when a recovery has been PUBLISHED - the frames
 #: and the binding visible under one segment name - and ordinary tracking has
 #: resumed. It is the one state that clears the window's lost banner, and it may
@@ -1845,28 +2454,77 @@ RECOVERING_TRACKING_STATE: Final = "recovering_tracking"
 TRACKING_RECOVERED_STATE: Final = "tracking_recovered"
 
 
-def _tracking_loss_epilogue(directory: Path | None, lead: str) -> str:
-    """The last thing an operator is told about a capture that lost tracking.
+def _tracking_loss_epilogue(directory: Path | None, lead: str, counts: _FrameCounts) -> str:
+    """The last thing an operator is told about a capture that ended while lost.
 
     Reached only when the loss is still OPEN at the end of the run: a capture
     that recovered clears the window's lost state when it publishes the segment
     that closed it, and ends with the ordinary "press Reconstruct" instead.
 
-    One sentence about what is on disk, one about why Reconstruct will refuse
-    it, and no offer to fix it. The frames ARE safe - that is the point of
-    containing the loss - but they are not one sweep, and a closing line saying
-    "press Reconstruct" over them is exactly the reassurance that made the
-    original failure invisible.
+    Since 2026-09-24 this is an ordinary way for a scan to end. The recovery no
+    longer gives up by itself, so Stop is how an operator who cannot bring the
+    object back into view ends the scan, and the capture reader hands such a
+    folder over as far as the last frame that aligned - the frames written as
+    tracking was lost are thrown out, never guessed at ("if we can't place it,
+    then just throw it out", the owner, 2026-09-24). So the ending gives the two
+    numbers, what will reconstruct and what is left out, and says REFUSE only
+    when too little aligned before the loss for a reconstruction to be made.
     """
     where = f" in {directory}" if directory is not None else ""
-    return (
-        f"{lead} The scan lost track of where the object was. Every frame written before "
-        f"that is still on disk{where}, untouched, and the evidence for the loss is in "
-        f"{TRACKING_LOSS_RECORD_NAME} beside them.\n"
-        "Reconstruct will REFUSE this folder, on purpose: nothing places the frames taken "
-        "after the loss against the ones taken before it. The scan tried to find the object "
-        "again and could not, and a refusal is better than a guessed pose - scan the object "
-        "again."
+    head = (
+        f"{lead} The scan had lost track of where the object was and had not found it again. "
+        f"Every frame written before that is still on disk{where}, untouched, and the evidence "
+        f"for the loss is in {TRACKING_LOSS_RECORD_NAME} beside them.\n"
+    )
+    if counts.frames >= MIN_PLACED_FRAMES:
+        return head + (
+            f"Reconstruct will use the {counts.frames} frames placed up to the last frame that "
+            f"aligned, and leave out the {counts.excluded} written while tracking was lost: a "
+            "frame nothing could place is thrown out, never guessed at. Press Reconstruct to "
+            "register them."
+        )
+    if counts.frames:
+        return head + (
+            f"Only {counts.frames} frame(s) aligned before the loss, fewer than the "
+            f"{MIN_PLACED_FRAMES} a reconstruction is made from, so Reconstruct will REFUSE this "
+            "folder - scan the object again."
+        )
+    return head + (
+        "Reconstruct will REFUSE this folder: no frame before the loss can be handed over as a "
+        "scan. Scan the object again."
+    )
+
+
+def _lost_ending_status(counts: _FrameCounts, detail: str | None) -> ScanStatus:
+    """The status card of a capture that ended while tracking was still lost.
+
+    A failure only when nothing reconstructable came before the loss. Otherwise
+    it is a scan that ended short of where the operator was, with the frames up
+    to the last aligned one ready to reconstruct - a warning, because part of
+    what was scanned is not in it, and not the "start a new scan" of a capture
+    that has nothing to offer.
+    """
+    if counts.frames >= MIN_PLACED_FRAMES:
+        return ScanStatus(
+            source=SCAN_STATUS_CAPTURE_SOURCE,
+            title="SCAN ENDED — TRACKING WAS LOST",
+            summary=(
+                f"{counts.frames} frames will reconstruct; {counts.excluded} written as tracking "
+                "was lost are left out."
+            ),
+            action="Reconstruct this scan, or start another capture.",
+            severity="warning",
+            priority=60,
+            detail=detail or "",
+        )
+    return ScanStatus(
+        source=SCAN_STATUS_CAPTURE_SOURCE,
+        title="SCAN FAILED — TRACKING LOST",
+        summary="Too little aligned before the loss to reconstruct.",
+        action="Start a new scan; this folder cannot be reconstructed.",
+        severity="error",
+        priority=100,
+        detail=detail or "",
     )
 
 
@@ -1898,6 +2556,8 @@ _JOB_STAGES: Final[tuple[tuple[re.Pattern[str], str], ...]] = (
     (re.compile(r"^placed (\d+)/(\d+)$"), "placing frames"),
     (re.compile(r"^looking for revisited viewpoints"), "finding revisits"),
     (re.compile(r"^optimising against"), "optimising"),
+    (re.compile(r"^joint refinement: "), "refining poses"),
+    (re.compile(r"^joint \d+ (\d+)/(\d+):"), "refining poses"),
     (re.compile(r"^checking reconstruction readiness"), "checking"),
     (re.compile(r"^fusing at "), "fusing frames"),
     (re.compile(r"^fused frame (\d+)/(\d+),"), "fusing frames"),
@@ -2046,6 +2706,18 @@ class ScannerWindow(QMainWindow):
         #: available in technical details.
         self._coverage_well: float | None = None
         self._coverage_needs: float | None = None
+        #: The running capture's shorter-exposure session, or ``None`` - for
+        #: every 20 ms capture and between captures. Made on the GUI thread by
+        #: :meth:`_start_capture`, prepared, streamed and finished by the
+        #: capture job, and read back by :meth:`_end_depth_exposure` once that
+        #: job has returned by any route.
+        self._exposure_session: DepthExposureSession | None = None
+        #: The operator's sentence for a restoration that could not be
+        #: verified, while it is unacknowledged. It holds every further capture
+        #: - a 20 ms capture reads nothing from the scanner that would notice
+        #: it is still at the shorter exposure - until the operator says the
+        #: scanner has been power-cycled. See :meth:`_hold_captures_for_replug`.
+        self._exposure_unrestored: str | None = None
 
         self._build_toolbar()
 
@@ -2067,6 +2739,7 @@ class ScannerWindow(QMainWindow):
         centre = QWidget()
         layout = QVBoxLayout(centre)
         layout.setContentsMargins(6, 6, 6, 6)
+        layout.addWidget(self._build_exposure_alert())
         layout.addWidget(split, stretch=3)
         self._technical_toggle = QToolButton()
         self._technical_toggle.setCheckable(True)
@@ -2303,6 +2976,21 @@ class ScannerWindow(QMainWindow):
         self._load_depth_band()
         ScannerWindow._register_technical_widget(self, bar.addSeparator())
 
+        # Beside the depth band because both are read once, when a capture
+        # starts, and both are remembered the same way. A choice rather than a
+        # number to type: every entry is a value the exposure session accepts.
+        exposure_label = QLabel(" depth exposure ")
+        exposure_label.setToolTip(DEPTH_EXPOSURE_TOOLTIP)
+        ScannerWindow._register_technical_widget(self, bar.addWidget(exposure_label))
+        self._exposure_choice = depth_exposure_choice()
+        ScannerWindow._register_technical_widget(self, bar.addWidget(self._exposure_choice))
+        self._remember_exposure = QPushButton("Remember")
+        self._remember_exposure.setToolTip(REMEMBER_EXPOSURE_TOOLTIP)
+        self._remember_exposure.clicked.connect(self._remember_depth_exposure)
+        ScannerWindow._register_technical_widget(self, bar.addWidget(self._remember_exposure))
+        self._load_depth_exposure()
+        ScannerWindow._register_technical_widget(self, bar.addSeparator())
+
         compute_label = QLabel(" compute ")
         ScannerWindow._register_technical_widget(self, bar.addWidget(compute_label))
         self._backend = QComboBox()
@@ -2328,6 +3016,31 @@ class ScannerWindow(QMainWindow):
         refresh = QPushButton("Refresh device")
         refresh.clicked.connect(self._refresh_device)
         bar.addWidget(refresh)
+
+    def _build_exposure_alert(self) -> QWidget:
+        """The banner a failed exposure restoration raises; hidden until one does.
+
+        Above all three views and outside the technical details, because it is
+        the one message in this window that asks for a physical action before
+        anything else is done: until the scanner is power-cycled it may still
+        be at the shorter exposure, and a 20 ms capture reads nothing from it
+        that would notice. The button beside it is the acknowledgement that
+        lets captures start again - see :meth:`_acknowledge_exposure_failure`.
+        """
+        alert = QWidget()
+        row = QHBoxLayout(alert)
+        row.setContentsMargins(0, 0, 0, 0)
+        self._exposure_alert_text = QLabel("")
+        self._exposure_alert_text.setWordWrap(True)
+        self._exposure_alert_text.setStyleSheet(EXPOSURE_ALERT_STYLE)
+        row.addWidget(self._exposure_alert_text, stretch=1)
+        acknowledge = QPushButton(EXPOSURE_ACKNOWLEDGE_TITLE)
+        acknowledge.setToolTip(EXPOSURE_ACKNOWLEDGE_TOOLTIP)
+        acknowledge.clicked.connect(self._acknowledge_exposure_failure)
+        row.addWidget(acknowledge)
+        alert.setVisible(False)
+        self._exposure_alert = alert
+        return alert
 
     def _build_colour_panel(self) -> QWidget:
         """The colour camera: for framing, never recorded into the model."""
@@ -2873,6 +3586,16 @@ class ScannerWindow(QMainWindow):
         self._recon_action.setEnabled(not busy)
         self._preview_action.setEnabled(not busy)
         self._stop_action.setEnabled(busy)
+        # A capture reads the exposure once, when it starts, and a control
+        # that could be moved while it runs would name an exposure nobody is
+        # using. Held for every job rather than captures alone, which costs
+        # nothing: a reconstruction reads no exposure at all.
+        for control in (
+            getattr(self, "_exposure_choice", None),
+            getattr(self, "_remember_exposure", None),
+        ):
+            if control is not None:
+                control.setEnabled(not busy)
         if not busy:
             self._end_job_progress()
             # Whatever ended - a capture, a reconstruction, a failure - there is
@@ -2947,7 +3670,10 @@ class ScannerWindow(QMainWindow):
             # the control the operator will try when the model stops moving.
             self._deny_pause_after_loss()
             self.statusBar().showMessage(
-                "tracking is lost - Pause cannot repair it. Press Stop.", 6000
+                "tracking is lost - Pause cannot repair it. The scan is looking for the object "
+                "by itself; move back over what you already scanned, or press Stop to end the "
+                "scan.",
+                6000,
             )
             return
         control = self._pause
@@ -2972,7 +3698,7 @@ class ScannerWindow(QMainWindow):
             self._show_tracking_loss_unrecorded(state.detail)
             return
         if state.state == RECOVERING_TRACKING_STATE:
-            self._show_recovering_tracking(state.detail)
+            self._show_recovering_tracking(state.detail, state.summary)
             return
         if state.state == TRACKING_RECOVERED_STATE:
             self._show_tracking_recovered(state.detail)
@@ -3003,8 +3729,13 @@ class ScannerWindow(QMainWindow):
                 ScanStatus(
                     source=SCAN_STATUS_TRACKING_SOURCE,
                     title="MATCHING THE NEW VIEW",
-                    summary="New frames are held out until the existing model is recognized.",
-                    action="Aim at distinctive surface you already scanned.",
+                    # The capture's own line when it has one - a placement found
+                    # and waiting for the next search to confirm it - because
+                    # "held out until recognized" is no longer the whole story
+                    # once something has been recognized once.
+                    summary=state.summary
+                    or "New frames are held out until the existing model is recognized.",
+                    action=RELOCALIZING_STATUS_ACTION,
                     severity="warning",
                     priority=70,
                     detail=state.detail,
@@ -3066,7 +3797,7 @@ class ScannerWindow(QMainWindow):
             ),
         )
 
-    def _show_recovering_tracking(self, detail: str) -> None:
+    def _show_recovering_tracking(self, detail: str, summary: str = "") -> None:
         """The loss is recorded and the scan is looking for the object. GUI THREAD.
 
         Everything the recorded loss does to the toolbar, and different words on
@@ -3074,6 +3805,12 @@ class ScannerWindow(QMainWindow):
         forgotten: until a recovery has actually been published the capture is
         still a capture that lost tracking, and if it ends here that is the
         ending it must be given.
+
+        The card says what to DO in plain words, and ``summary`` - the
+        capture's own count of how long it has been searching and how many
+        frames have been left out so far - says how it is going. The recovery
+        no longer ends by itself, so the one thing the operator decides is
+        whether to go on showing it the object or to press Stop.
         """
         self._deny_pause_after_loss()
         self._pause_action.setText(RECOVERING_PAUSE_TITLE)
@@ -3084,9 +3821,9 @@ class ScannerWindow(QMainWindow):
             self,
             ScanStatus(
                 source=SCAN_STATUS_TRACKING_SOURCE,
-                title="TRACKING LOST — TRYING TO RECOVER",
-                summary="Candidate frames are being held out while the old model is searched.",
-                action="Turn back toward distinctive surface you already scanned.",
+                title=RECOVERING_STATUS_TITLE,
+                summary=summary or RECOVERING_STATUS_SUMMARY,
+                action=RECOVERING_STATUS_ACTION,
                 severity="warning",
                 priority=95,
                 detail=detail,
@@ -3199,20 +3936,20 @@ class ScannerWindow(QMainWindow):
         resume = self._consume_preview_interrupted()
         self._finish_progress()
         if self._tracking_loss is not None:
-            LOG.info("capture stopped by the operator after tracking was lost")
-            self._finish_project(frames=None, stopped=True, tracking_lost=True)
-            self._log(_tracking_loss_epilogue(self._capture_dir, "Stopped."))
-            self._replace_scan_statuses(
-                ScanStatus(
-                    source=SCAN_STATUS_CAPTURE_SOURCE,
-                    title="SCAN FAILED — TRACKING LOST",
-                    summary="The model is frozen at the last frame that aligned.",
-                    action="Start a new scan; this folder cannot be reconstructed.",
-                    severity="error",
-                    priority=100,
-                    detail=self._tracking_loss,
-                )
+            # The ordinary way a scan ends when the object could not be
+            # brought back into view: the recovery does not give up by itself,
+            # so this Stop is what ended it. The loss is on disk, the frames
+            # before it are handed over by the reader, and the ending says both.
+            counts = _frame_counts(self._capture_dir)
+            LOG.info(
+                "capture stopped by the operator while tracking was lost: %d reconstructable "
+                "frame(s), %d excluded frame(s) kept as evidence",
+                counts.frames,
+                counts.excluded,
             )
+            self._finish_project(frames=counts.frames or None, stopped=True, tracking_lost=True)
+            self._log(_tracking_loss_epilogue(self._capture_dir, "Stopped.", counts))
+            self._replace_scan_statuses(_lost_ending_status(counts, self._tracking_loss))
         else:
             counts = _frame_counts(self._capture_dir)
             self._finish_project(frames=counts.frames, stopped=True)
@@ -3232,6 +3969,8 @@ class ScannerWindow(QMainWindow):
             excluded = _excluded_note(counts)
             if excluded:
                 self._log(excluded)
+            if _pieces_note(counts):
+                self._log(_pieces_note(counts))
             self._replace_scan_statuses(
                 ScanStatus(
                     source=SCAN_STATUS_CAPTURE_SOURCE,
@@ -3244,6 +3983,7 @@ class ScannerWindow(QMainWindow):
             )
         if resume:
             self._log("Preview was NOT restarted. Press Preview when you want the live view back.")
+        ScannerWindow._report_depth_exposure_ending(self)
 
     def _fail(self, text: str) -> None:
         # Before anything else, and before any preview is put back: this run is
@@ -3271,7 +4011,15 @@ class ScannerWindow(QMainWindow):
                 detail=text,
             )
         )
-        QMessageBox.critical(self, "3D Scanner", text.strip().splitlines()[-1])
+        # A capture that failed can still owe the scanner its 20 ms - and one
+        # that failed on a transport fault is exactly the one that could not
+        # put it back. That goes in the same dialog, after the failure itself.
+        lines = text.strip().splitlines()
+        shown = lines[-1] if lines else text
+        unrestored = ScannerWindow._end_depth_exposure(self)
+        if unrestored is not None:
+            shown = f"{shown}\n\n{unrestored}"
+        QMessageBox.critical(self, "3D Scanner", shown)
 
     def _show_frame(self, raw: bytes) -> None:
         """Draw one depth frame and say how much of it came back. GUI THREAD.
@@ -3909,6 +4657,7 @@ class ScannerWindow(QMainWindow):
         worker.travel.connect(self._show_travel)
         worker.pause_state.connect(self._show_pause_state)
         worker.scan_status.connect(self._show_scan_status)
+        worker.exposure_state.connect(self._show_exposure_state)
         worker.finished_ok.connect(done)
         worker.stopped.connect(self._was_stopped)
         worker.failed.connect(self._fail)
@@ -4020,6 +4769,343 @@ class ScannerWindow(QMainWindow):
         message = f"depth band {band.describe()} mm {recorded} {config_path()}"
         self._log(message)
         self.statusBar().showMessage(message, 8000)
+
+    # -- the capture's depth exposure ----------------------------------------
+    def _load_depth_exposure(self) -> None:
+        """Seed the exposure control from the config file, or the power-on 20 ms.
+
+        A file that cannot be read, or that states a value the control would
+        refuse, is logged and the control falls back to 20 ms: the window must
+        still open, and the fallback is the one value that sends nothing to
+        the scanner.
+        """
+        try:
+            stated = configured_depth_exposure_ms()
+        except ConfigFileUnreadable as exc:
+            LOG.error("capture depth exposure not read: %s", exc)
+            stated = None
+        wanted = POWER_ON_EXPOSURE_US if stated is None else stated * 1000
+        index = self._exposure_choice.findData(wanted)
+        self._exposure_choice.setCurrentIndex(max(index, 0))
+
+    def _depth_exposure_us(self) -> int:
+        """The exposure the next capture will use, in microseconds. GUI THREAD.
+
+        Always one of :data:`DEPTH_EXPOSURE_CHOICES_US`, and the power-on
+        20000 - no control at all - for a window with no control to ask, which
+        is what a panel-only test fixture is.
+        """
+        choice = getattr(self, "_exposure_choice", None)
+        if choice is None:
+            return POWER_ON_EXPOSURE_US
+        value = choice.currentData()
+        if isinstance(value, int) and value in DEPTH_EXPOSURE_CHOICES_US:
+            return value
+        return POWER_ON_EXPOSURE_US
+
+    def _remember_depth_exposure(self) -> None:
+        """Record the exposure control in the config file, so the next session opens on it."""
+        milliseconds = ScannerWindow._depth_exposure_us(self) // 1000
+        try:
+            changed = set_depth_exposure_ms(milliseconds)
+        except (ConfigFileUnreadable, ConfigWriteRefused) as exc:
+            LOG.error("capture depth exposure not recorded: %s", exc)
+            QMessageBox.warning(self, "3D Scanner", str(exc))
+            return
+        recorded = "recorded in" if changed else "already recorded in"
+        message = f"capture depth exposure {milliseconds} ms {recorded} {config_path()}"
+        self._log(message)
+        self.statusBar().showMessage(message, 8000)
+
+    def _exposure_session_for(self, exposure_us: int) -> DepthExposureSession | None:
+        """A session for a shorter-exposure capture, or None after saying why not.
+
+        GUI THREAD, before a capture folder exists or the preview is touched,
+        so a refusal here costs nothing and changes nothing. Building the
+        session opens and sends nothing either; the first device access is
+        its :meth:`~scanner3d.depth_exposure.DepthExposureSession.prepare`, on
+        the capture's worker.
+
+        A session needs the ONE scanner it will control, by serial: it
+        re-finds the depth node by serial after the scanner re-enumerates, and
+        watches that serial's USB identity. So a serial this window cannot
+        resolve - two scanners and none configured - refuses the shorter
+        exposure rather than guessing, where a 20 ms capture would go ahead.
+        """
+        frames = self._frames_spin.value()
+        requested = f"{exposure_us / 1000:g} ms"
+        reason: str | None = None
+        serial: str | None = None
+        if frames < EXPOSURE_MIN_DELIVERIES:
+            reason = (
+                f"{frames} frames leaves nothing to keep at {requested}: the frame the exposure "
+                f"is written on and {SETTLE_DELIVERIES} settling frames come first, so at least "
+                f"{EXPOSURE_MIN_DELIVERIES} are needed"
+            )
+        else:
+            serial = self._scanner_serial()
+            if serial is None:
+                reason = (
+                    f"a {requested} depth exposure needs one identified scanner, and none could "
+                    "be resolved (two attached with no serial configured, or none at all). Set "
+                    "one with SCANNER3D_SERIAL or the config file, or capture at 20 ms"
+                )
+        session: DepthExposureSession | None = None
+        if reason is None and serial is not None:
+            try:
+                session = DepthExposureSession(exposure_us, serial)
+            except ScannerError as exc:
+                reason = str(exc)
+        if session is None:
+            LOG.warning("shorter-exposure capture refused before it started: %s", reason)
+            QMessageBox.warning(self, "3D Scanner", f"No capture was started: {reason}.")
+        return session
+
+    def _show_exposure_state(self, status: object) -> None:
+        """What a shorter-exposure capture is doing about the exposure. GUI THREAD.
+
+        A status goes on the card under its own source, beneath any warning
+        that outranks it; ``None`` withdraws it, which is how "settled" is said.
+        Every status also tells the colour panel why it has stopped. The first
+        can arrive while the preview is still closing, so a last preview
+        picture may land on top of it - and the next status, sent once that
+        preview has gone, says it again.
+        """
+        if status is None:
+            ScannerWindow._clear_scan_status(self, SCAN_STATUS_EXPOSURE_SOURCE)
+            return
+        if isinstance(status, ScanStatus):
+            ScannerWindow._show_scan_status(self, status)
+            colour = getattr(self, "_colour_view", None)
+            if colour is not None:
+                colour.setText(COLOUR_OFF_FOR_EXPOSURE)
+
+    def _await_previous_stream_closed(self) -> None:
+        """Wait until nothing else is streaming from the scanner. WORKER THREAD ONLY.
+
+        Only a capture that will send controls calls this, and it must return
+        BEFORE the session's quiet window starts: that window is what separates
+        the last stream close from the first control, so it can only begin once
+        every stream has closed. Two can still be closing when a capture
+        starts. The preview's depth stream, which the capture has only just
+        asked to stop; and its colour grabber, which opens and closes RGB
+        streams of its own and can take a grab's 8 s capture deadline plus
+        :data:`COLOUR_STOP_TIMEOUT_S` to notice. A 20 ms capture needs neither
+        wait - it sends no control, and :meth:`_await_device` already waits for
+        the node it opens.
+
+        Raises :class:`~scanner3d.depth_exposure.DepthExposureRefused`, having
+        sent nothing, when either is still running at the deadline.
+        """
+        deadline = time.monotonic() + PREVIOUS_STREAM_CLOSE_S
+        # The startup firmware read borrows interface 0 and sends a control of
+        # its own. It is over within milliseconds of the window opening, so
+        # this never waits in practice - but nothing else may be talking to
+        # the scanner while the quiet window runs, and now it provably is not.
+        firmware = getattr(self, "_firmware_worker", None)
+        if firmware is not None and not firmware.wait(round(PREVIOUS_STREAM_CLOSE_S * 1000)):
+            raise DepthExposureRefused(
+                "the startup firmware read had not finished, so the depth exposure was not "
+                "changed and nothing was sent to the scanner. Start the capture again"
+            )
+        previous = getattr(self, "_previous_stream", None)
+        if previous is not None:
+            with timed(LOG, "waiting for the preview's streams to close", warn_after=2.0):
+                ended = previous.wait(round(PREVIOUS_STREAM_CLOSE_S * 1000))
+            if not ended:
+                raise DepthExposureRefused(
+                    f"the preview had not closed its streams within {PREVIOUS_STREAM_CLOSE_S:.0f} "
+                    "s, so the depth exposure was not changed and nothing was sent to the "
+                    "scanner. Start the capture again"
+                )
+            self._previous_stream = None
+        while _colour_grabber_running():
+            if time.monotonic() >= deadline:
+                raise DepthExposureRefused(
+                    "the colour camera was still grabbing when the capture was due to start, so "
+                    "the depth exposure was not changed and nothing was sent to the scanner. "
+                    "Start the capture again"
+                )
+            time.sleep(0.05)
+
+    def _prepare_depth_exposure(self, worker: Worker, session: DepthExposureSession) -> None:
+        """The quiet window and the baseline read, told to the operator. WORKER THREAD.
+
+        After :meth:`_await_previous_stream_closed`, so the window it waits out
+        starts after the last stream closed. The session reads sysfs only for
+        six seconds, needs two of them to show one stable USB identity, and
+        only then opens a control descriptor and READS the timing - writing
+        nothing, and refusing anything but the power-on 20000 / 20000 / 0.
+
+        Tried twice at most, and the second time only when the first found the
+        scanner's USB identity missing or moving: the preview's close
+        re-enumerates the scanner about a second and a half later, and a
+        capture that started inside that moment has sent nothing yet - that
+        refusal is raised before any descriptor is opened. Every other refusal
+        is final.
+        """
+        requested = f"{session.exposure_us / 1000:g} ms"
+        worker.progress.emit(
+            f"\nDepth exposure {requested}: waiting {QUIET_STOP_S:.0f} s for the scanner to settle "
+            "after the last stream closed, then reading its timing baseline. Nothing is written "
+            "until the capture's own stream is running."
+        )
+        for attempt in (1, 2):
+            try:
+                session.prepare()
+                break
+            except DepthExposureRefused as exc:
+                unsettled = isinstance(exc.__cause__, UsbIdentityUnavailable)
+                if attempt == 2 or not unsettled or session.baseline is not None:
+                    raise
+                LOG.info("the scanner's identity had not settled; waiting once more: %s", exc)
+                worker.progress.emit(
+                    "\nThe scanner was still re-enumerating after the last stream closed; "
+                    "waiting once more before anything is read."
+                )
+        baseline = ", ".join(f"{key} {value}" for key, value in (session.baseline or {}).items())
+        worker.progress.emit(
+            f"\nTiming baseline read back as the scanner's power-on values ({baseline}); "
+            f"{requested} is written on the capture's stream at its first frame."
+        )
+
+    def _finish_depth_exposure(
+        self,
+        worker: Worker,
+        session: DepthExposureSession,
+        target: Path,
+        project_path: Path | None,
+    ) -> None:
+        """Put 20 ms back if it is owed, and record what happened. WORKER THREAD.
+
+        Runs in the capture job's ``finally``, after the stream has closed by
+        whatever route - so the session's quiet boundary, its read-only check
+        of the restore made in the stream (or the fallback write, if that one
+        did not verify) and the identity watch all happen before the job, and
+        with it the busy window, can end. Nothing else in this window opens the
+        scanner meanwhile: the preview and capture controls stay disabled until
+        the job has returned.
+
+        Never raises: the capture's own outcome is already on its way out, and
+        a failure here is recorded as an unverified restoration, which
+        :meth:`_end_depth_exposure` puts in front of the operator.
+        """
+        requested = f"{session.exposure_us / 1000:g} ms"
+        if session.written:
+            worker.exposure_state.emit(
+                _exposure_status(
+                    "RESTORING THE 20 ms EXPOSURE",
+                    "The capture's stream has closed; the scanner's exposure is being read back.",
+                    "Do not unplug the scanner; this takes about 10 seconds.",
+                    severity="warning",
+                    priority=98,
+                )
+            )
+            worker.progress.emit(
+                f"\nThe capture's stream has closed. Waiting {QUIET_STOP_S:.0f} s for the scanner "
+                f"to re-enumerate, then reading its exposure back to confirm it is no longer at "
+                f"{requested}."
+            )
+        try:
+            session.finish()
+        except Exception as exc:  # pragma: no cover - finish() records its own failures
+            LOG.error("the depth exposure session did not finish: %s", exc)
+        try:
+            (target / EXPOSURE_RECORD_NAME).write_text(
+                json.dumps(session.record(detail=True), indent=2) + "\n", encoding="utf-8"
+            )
+        except (OSError, TypeError, ValueError) as exc:
+            LOG.error("%s not written: %s", EXPOSURE_RECORD_NAME, exc)
+            worker.progress.emit(f"\n{EXPOSURE_RECORD_NAME} was NOT written: {exc}")
+        if project_path is not None:
+            try:
+                update_capture(project_path, depth_exposure=session.record())
+            except (ProjectError, OSError) as exc:
+                LOG.error("project file not updated with the depth exposure: %s", exc)
+        worker.exposure_state.emit(None)
+
+    def _end_depth_exposure(self) -> str | None:
+        """Say how the capture's exposure ended, and hold captures if it was not restored.
+
+        GUI THREAD, from every ending of a capture - completion, Stop and
+        failure - after its job has returned, so the session's ``finish`` has
+        already run in that job. Returns the operator's sentence when the
+        scanner may still be at the shorter exposure, having raised the banner
+        that holds every further capture; ``None`` otherwise, including for a
+        20 ms capture, which has no session.
+        """
+        session: DepthExposureSession | None = getattr(self, "_exposure_session", None)
+        if session is None:
+            return None
+        self._exposure_session = None
+        for line in session.summary_lines():
+            self._log(line)
+        if not session.written:
+            # Refused, stopped or failed before the first delivery: no setting
+            # was ever written, so there is nothing that could be left behind.
+            return None
+        if session.outcome in (Restoration.IN_STREAM_VERIFIED, Restoration.POST_QUIET_RESTORED):
+            if session.identity_unstable_after_close:
+                warning = (
+                    "WARNING: the scanner's USB identity changed within 2 s of the final "
+                    "readback's descriptor closing, which the proven sequence never showed. Its "
+                    "exposure had read back 20000 us before that close."
+                )
+                LOG.warning(warning)
+                self._log(warning)
+            return None
+        if session.outcome is Restoration.FAILED:
+            message = session.failure_message()
+        else:
+            message = (
+                "DEPTH EXPOSURE NOT RESTORED: the capture ended before the scanner's exposure "
+                f"could be read back. The scanner may still be at the "
+                f"{session.exposure_us / 1000:g} ms exposure until it is power-cycled: unplug "
+                "it and plug it back in before the next capture."
+            )
+        ScannerWindow._hold_captures_for_replug(self, message)
+        return message
+
+    def _hold_captures_for_replug(self, message: str) -> None:
+        """Raise the banner, and refuse captures until the operator acknowledges it."""
+        LOG.error("%s", message)
+        self._exposure_unrestored = message
+        self._log("\n" + message)
+        self._exposure_alert_text.setText(message)
+        self._exposure_alert.setVisible(True)
+        ScannerWindow._show_scan_status(
+            self,
+            _exposure_status(
+                "DEPTH EXPOSURE NOT RESTORED",
+                "The scanner may still be at the shorter exposure.",
+                f'Unplug the scanner, plug it back in, then press "{EXPOSURE_ACKNOWLEDGE_TITLE}".',
+                severity="error",
+                priority=110,
+                detail=message,
+            ),
+        )
+
+    def _acknowledge_exposure_failure(self) -> None:
+        """The operator says the scanner has been unplugged and replugged. GUI THREAD.
+
+        Nothing is sent to the scanner to check it. A power cycle is what puts
+        the timing back to 20/20 ms; the next shorter-exposure capture reads
+        the baseline and refuses anything else anyway, and a 20 ms capture
+        reads nothing - which is exactly why captures wait for this.
+        """
+        message = self._exposure_unrestored
+        if message is None:
+            return
+        self._exposure_unrestored = None
+        self._exposure_alert.setVisible(False)
+        self._exposure_alert_text.setText("")
+        LOG.warning("the operator acknowledged power-cycling the scanner after: %s", message)
+        self._log(
+            "Acknowledged: the scanner was unplugged and plugged back in, so its exposure is back "
+            "at the power-on 20 ms. Captures can start again."
+        )
+        ScannerWindow._clear_scan_status(self, SCAN_STATUS_EXPOSURE_SOURCE)
+        self.statusBar().showMessage("captures can start again", 6000)
 
     def _refresh_captures_action(self) -> None:
         """Keep the toolbar honest about where the next capture will land."""
@@ -4152,6 +5238,19 @@ class ScannerWindow(QMainWindow):
 
     # -- capture -----------------------------------------------------------
     def _start_capture(self) -> None:
+        # First of all: a scanner that may still be at a shorter exposure is
+        # not captured from until the operator says it has been power-cycled.
+        # A 20 ms capture reads nothing that would notice, and its frames and
+        # project file would then describe an exposure they were not taken at.
+        unrestored = getattr(self, "_exposure_unrestored", None)
+        if unrestored is not None:
+            QMessageBox.warning(
+                self,
+                "3D Scanner",
+                f"{unrestored}\n\nNo capture was started. Unplug the scanner, plug it back in, "
+                f'then press "{EXPOSURE_ACKNOWLEDGE_TITLE}" above the views.',
+            )
+            return
         # Before a capture directory exists: a band the clip cannot apply is
         # the operator's to fix, and an empty dated folder is not a capture.
         try:
@@ -4159,6 +5258,15 @@ class ScannerWindow(QMainWindow):
         except DepthBandUnusable as exc:
             QMessageBox.warning(self, "3D Scanner", str(exc))
             return
+        # Read once, here, and fixed for the whole capture. 20 ms - the
+        # scanner's power-on value - makes no session at all, so the capture
+        # below is the one this window always ran: no wait, no control, colour.
+        exposure_us = ScannerWindow._depth_exposure_us(self)
+        session: DepthExposureSession | None = None
+        if exposure_us != POWER_ON_EXPOSURE_US:
+            session = ScannerWindow._exposure_session_for(self, exposure_us)
+            if session is None:
+                return
         target = self._capture_target()
         if target is None:
             return
@@ -4221,49 +5329,82 @@ class ScannerWindow(QMainWindow):
         backend = self._backend.currentText()
         self._report.clear()
         self._log(f"Capturing to {target}")
-        self._project_path = self._write_project(
-            target,
-            {
-                "frames_requested": frames,
-                "decimate": decimate,
-                "hold_cadence": hold_cadence,
-                "depth_band": band.as_dict(),
-                "backend": backend,
-                "gpu_normals_requested": bool(
-                    getattr(self, "_gpu_normals", None) is not None
-                    and self._gpu_normals.isChecked()
-                    and backend in ("auto", "scipy")
-                ),
-            },
-        )
+        capture_record: dict[str, object] = {
+            "frames_requested": frames,
+            "decimate": decimate,
+            "hold_cadence": hold_cadence,
+            "depth_band": band.as_dict(),
+            "backend": backend,
+            "gpu_normals_requested": bool(
+                getattr(self, "_gpu_normals", None) is not None
+                and self._gpu_normals.isChecked()
+                and backend in ("auto", "scipy")
+            ),
+        }
+        if session is not None:
+            # The record ``scanner3d sweep`` writes, under the same key. Stated
+            # now, before anything has been sent, so a capture that never
+            # finishes still says what was asked for and that its restoration
+            # outcome is unknown; the job replaces it with the finished record
+            # - and writes the detailed one beside the frames - once the
+            # session has read the scanner back.
+            capture_record["depth_exposure"] = session.record()
+        self._project_path = self._write_project(target, capture_record)
+        project_path = self._project_path
         self._log(f"Registering depths from {band.describe()} mm only.")
+        if session is not None:
+            self._log(
+                f"Depth exposure {exposure_us / 1000:g} ms for this capture's own stream only; "
+                "the preview stays at 20 ms, and the colour camera is off until the capture "
+                "has ended."
+            )
         self._log("Move all the way around, and come BACK to where you started.")
+        # Before ``_busy``: every ending reads it back, and from here on the
+        # capture's ending is the only thing that clears it.
+        self._exposure_session = session
         self._busy(True)
         # Read here rather than on the worker, once, and used for both things
         # that need an identity: which scanner the readiness wait waits for and
         # whether the colour camera can be pumped alongside the depth stream. A
         # scanner that will not say who it is is still perfectly capturable -
-        # None means "any scanner" to the wait and "no colour" to the pump.
-        serial = self._scanner_serial()
+        # None means "any scanner" to the wait and "no colour" to the pump. A
+        # shorter-exposure capture already resolved its one identity, and the
+        # wait, the session and the stream all use that one.
+        serial = self._scanner_serial() if session is None else session.serial
         control = self._pause
         gpu_runtime_notes: list[dict[str, object]] = []
 
         def job(worker: Worker) -> object:
+            """The capture, and for a shorter exposure the restore it always owes.
+
+            ``finally`` rather than a handler, because every way out owes it:
+            completion, Stop, a tracking loss, a refusal, an exception from
+            the stream. The session's ``finish`` sends nothing when nothing
+            was written, so a capture refused before its stream costs only
+            the record of why.
+            """
+            if session is None:
+                return capture(worker)
+            try:
+                return capture(worker)
+            finally:
+                ScannerWindow._finish_depth_exposure(self, worker, session, target, project_path)
+
+        def capture(worker: Worker) -> object:
             from scanner3d.capture_evidence import CaptureEvidence
             from scanner3d.capture_sequence import (
                 FRAME_TEMPLATE,
+                MIN_PIECE_FRAMES,
                 TRACKING_INPUT_EMPTY_TYPE,
                 TRACKING_INPUT_UNUSABLE_TYPE,
                 AlignmentFailure,
-                TrackingLoss,
-                publish_recovery_segment,
-                publish_segment,
+                publish_piece,
                 publish_tracking_loss,
-                read_tracking_loss,
+                record_piece_end,
+                record_piece_join,
             )
             from scanner3d.geometry import Rigid
             from scanner3d.tracking import (
-                ADJACENT_ONLY_POLICY,
                 ANCHOR_ORIGIN,
                 MODEL_ORIGIN,
                 PRIOR_SEED,
@@ -4273,6 +5414,16 @@ class ScannerWindow(QMainWindow):
                 TrackDecision,
             )
 
+            if session is not None:
+                # Said before the wait below, which can outlast a colour grab's
+                # whole deadline: the card must not spend it saying the scan
+                # is starting.
+                worker.exposure_state.emit(_preparing_status(session))
+                # Every stream closed - the preview's depth stream and its
+                # colour grabber's - BEFORE the quiet window that precedes the
+                # first control can begin. See the note above
+                # DEPTH_EXPOSURE_CHOICES_US for why the order is the point.
+                ScannerWindow._await_previous_stream_closed(self)
             try:
                 self._await_device(serial)
             except StreamDeviceNotReady:
@@ -4293,6 +5444,14 @@ class ScannerWindow(QMainWindow):
             # owned, so there is no VIDIOC_QBUF to skip, and no artifact has
             # been written.
             worker.check()
+            if session is not None:
+                # Six seconds of sysfs only, then one READ of the timing on a
+                # control descriptor - nothing is written before the stream.
+                # A Stop pressed meanwhile is honoured once it has returned,
+                # before any stream is opened, so no write is made only to be
+                # restored a frame later.
+                ScannerWindow._prepare_depth_exposure(self, worker, session)
+                worker.check()
 
             target.mkdir(parents=True, exist_ok=True)
             kept = 0
@@ -4366,21 +5525,57 @@ class ScannerWindow(QMainWindow):
             #: relating the frames after it to the ones before it and nothing
             #: here can do that. Owned by the stream thread alone, like ``mode``.
             tracking_lost = False
-            #: Whether the capture is currently trying to find the object again
-            #: by itself. True only between a DURABLE loss and its answer: an
-            #: accepted recovery clears both this and ``tracking_lost``, and a
-            #: bounded search that runs out clears this alone and leaves the
-            #: loss standing. Owned by the stream thread, like ``mode``.
-            recovering = False
-            #: The loss a recovery must close, as it was read back off disk, and
-            #: the run it was recorded in. Read back rather than remembered:
-            #: what binds a recovery is the record's own bytes, so the capture
-            #: works from the file it just published and not from the values it
-            #: believes it wrote.
-            recovery_loss: TrackingLoss | None = None
-            recovery_dir = target
+            #: The piece frames are written into and tracked in NOW (since
+            #: 2026-09-30): 1 is the capture root, and a Resume and a tracking
+            #: loss each start the next one at once (``start_piece``).
+            piece_number = 1
+            #: The current piece's frames as its own tracker accepted them, in
+            #: its own coordinates, with their global indices.
+            piece_clouds: list[tuple[tuple[float, float, float], ...]] = []
+            piece_poses: list[Rigid] = []
+            piece_frames: list[int] = []
+            #: Carries the current piece's coordinates into the live model's -
+            #: the identity for the root piece, ``None`` for a piece no live
+            #: search has joined yet.
+            piece_bridge: Rigid | None = Rigid.identity()
+            #: Frames written into the current piece, the last one, and the last
+            #: one its tracker placed (``-1`` for none: a loss records it).
+            piece_written = 0
+            piece_last_written: int | None = None
+            piece_last_aligned = -1
+            #: The global index of each frame of the live model, beside
+            #: ``clouds`` and ``poses``: what a live join is recorded against.
+            model_frames: list[int] = []
+            #: Pieces after the first that a live search joined.
+            pieces_joined_live = 0
+            #: When the current piece's live search began.
+            search_started = 0.0
+            #: Searches made for the current piece.
+            searches_made = 0
+            #: Accepted searches a later one did not confirm, for the current
+            #: piece.
+            unconfirmed = 0
+            #: Every selected frame this capture has been handed, whatever it
+            #: then did with it.
+            selected_frames = 0
+            #: Frames tracked since the last search started. A search is only
+            #: worth making once new evidence has arrived.
+            fresh_frames = 0
+            #: The clock before which no further search may start.
+            next_search_at = 0.0
+            #: What the in-flight search was asked about.
+            search_ticket: _SearchTicket | None = None
+            #: An accepted answer waiting for a later search to confirm it.
+            candidate: _Acceptance | None = None
+            #: The newest frame the last search started was over: a search
+            #: shifted back to share frames with ``candidate`` must still hold a
+            #: frame newer than this, so none repeats another's evidence.
+            last_searched: int | None = None
+            #: The latest reason the piece has not been placed live, in the
+            #: operator's words, for the status line.
+            search_reason = ""
             #: The refusal to raise once the device has been let go, when the
-            #: loss could not be made durable or a recovery could not be
+            #: loss could not be made durable or the next piece could not be
             #: published. Either one is a capture whose disk does not say what
             #: happened, which is the exact silent state all of this exists to
             #: prevent, so it fails the capture instead of ending it quietly.
@@ -4389,7 +5584,7 @@ class ScannerWindow(QMainWindow):
             #: The 2026-08-28 capture wrote 120-odd of these; counting them is
             #: how a later reader sees that this run did not.
             dropped_after_loss = 0
-            #: ``"running"``, ``"paused"`` or ``"relocalizing"``. Owned by this
+            #: ``"running"`` or ``"paused"``. Owned by this
             #: thread alone; the operator's REQUEST lives in ``control`` and is
             #: read here, which is what keeps the state and the request from
             #: ever being the same variable.
@@ -4398,44 +5593,46 @@ class ScannerWindow(QMainWindow):
             #: that both land between two frames leave the state unchanged and
             #: the epoch advanced, and the epoch is what makes that still count.
             handled_epoch = 0
-            #: Where ordinary frames are written NOW: the capture root until a
-            #: relocalization is accepted, and that boundary's own directory
-            #: afterwards. Global frame indices carry on regardless.
+            #: Where frames are written NOW: the capture root for the first
+            #: piece, and each later piece's own directory once it starts.
+            #: Global frame indices carry on regardless.
             current_dir = target
             #: Global index of the last frame that both reached disk and
-            #: aligned. A pause may only take effect immediately after one of
-            #: those, because the bridge is measured against its pose and the
-            #: durable record relates it to the frame IMMEDIATELY before the
-            #: segment - if the two were different frames the record would be
-            #: describing a pair that does not exist.
+            #: aligned. A pause takes effect immediately after one of those,
+            #: so a piece always ends on a frame its tracker placed.
             last_aligned = -1
             #: Frames a wanted pause has waited for a boundary to arrive.
             waiting_to_pause = 0
+            #: The window of the current piece's newest tracked frames its live
+            #: search is made over (since 2026-09-30; raw bytes are not kept -
+            #: every frame is already on disk).
             tentative = TentativeSegment.empty()
             #: The thread the global search runs on, made on first use so an
             #: ordinary capture that is never paused never starts one.
             searcher: Executor | None = None
+            #: Why the placement search cannot use local features on this
+            #: capture's backend, or ``None`` when it can (since 2026-09-28; see
+            #: :mod:`scanner3d.feature_search`). Decided once: a capture's
+            #: backend does not change while it runs.
+            feature_unavailable = unavailable_reason(backend)
+            #: The accepted model as the feature search reads it - voxel grid,
+            #: descriptors and what its cameras saw through - with the model it
+            #: was built from, keyed by how many frames had been accepted and
+            #: the last pose. Built on the search thread by the first search
+            #: that needs it and reused while the model is unchanged, which it
+            #: is while a piece is unjoined: its frames are not in the model
+            #: until a join is recorded. Touched only by the search thread.
+            feature_model: list[tuple[tuple[int, Rigid | None], FeatureCloud | None]] = []
             #: The search currently running, or ``None``. A search in flight is
-            #: the only thing that stops another starting, and it also freezes
-            #: the held segment: a selected frame that arrives while one is
-            #: running is skipped entirely rather than added underneath it, so
-            #: the answer always describes the frames it was asked about.
+            #: the only thing that stops another starting; it is over a
+            #: snapshot of the piece's frames, so the answer always describes
+            #: the frames it was asked about.
             searching: Future[Relocalization] | None = None
             #: Searches abandoned mid-flight, for the log. An answer for a
             #: segment the operator has already thrown away reaches nobody:
             #: ``searching`` is cleared, so nothing ever asks the future for its
             #: result, and the frames it was about no longer exist.
             abandoned = 0
-            #: The epoch of the resume that started the current tentative
-            #: segment. Recorded once, at the resume, rather than read off
-            #: whichever frame happens to be in hand when the answer arrives.
-            resume_epoch = 0
-            #: Set by ``on_frame`` when the frame in hand belongs to the
-            #: tentative path, and consumed by ``after_frame``. This is the whole
-            #: shape of the fix: the pre-requeue callback decides, and every
-            #: expensive thing that follows from the decision happens after the
-            #: driver has its buffer back.
-            tentative_pending = False
 
             def note_failure(stage: str, exc: BaseException | str) -> None:
                 """Say why a live-preview stage failed, without flooding the log.
@@ -4711,6 +5908,9 @@ class ScannerWindow(QMainWindow):
             def enter_tracking_lost() -> None:
                 """Stop the scan pretending it knows where the object is. NEVER raises.
 
+                Since 2026-09-30 the loss ends the PIECE, not the scan: once it is
+                on disk, the next piece starts at once (:func:`start_piece`).
+
                 Three steps, and the ORDER is the whole of this function:
 
                 1. The containment flag is set FIRST, before the record is even
@@ -4741,9 +5941,9 @@ class ScannerWindow(QMainWindow):
                 tracking_lost = True
                 frames_failed = ", ".join(str(item.frame_index) for item in streak)
                 frozen = (
-                    f"frame {last_aligned}"
-                    if last_aligned >= 0
-                    else "nothing at all - no frame in this capture ever aligned"
+                    f"frame {piece_last_aligned}"
+                    if piece_last_aligned >= 0
+                    else f"nothing at all - no frame of piece {piece_number} ever aligned"
                 )
                 try:
                     # Into the run that actually lost tracking, which is the
@@ -4754,7 +5954,7 @@ class ScannerWindow(QMainWindow):
                     # describe frames that are not in the directory it sits in.
                     record = publish_tracking_loss(
                         current_dir,
-                        last_aligned_frame_index=last_aligned,
+                        last_aligned_frame_index=piece_last_aligned,
                         failures=streak,
                     )
                 except Exception as exc:
@@ -4784,101 +5984,105 @@ class ScannerWindow(QMainWindow):
                     return
                 LOG.error(
                     "tracking lost after %d saved frames: %d consecutive live alignment "
-                    "failures on frames %s; model frozen at %s; recorded in %s",
+                    "failures on frames %s; piece %d frozen at %s; recorded in %s",
                     kept,
                     len(streak),
                     frames_failed,
+                    piece_number,
                     frozen,
                     record,
                 )
+                # Since 2026-09-30 a loss never ends the scan and never waits:
+                # the piece that lost tracking ends at its last aligned frame,
+                # the failed frames stay on disk as the evidence and out of
+                # every piece, and the NEXT piece starts at once, from the next
+                # frame, tracked on its own. Reconstruct joins it by evidence,
+                # or leaves it out; a live search may join it sooner.
                 detail = (
-                    f"TRACKING LOST after {kept} frames. Live alignment failed "
-                    f"{len(streak)} times in a row, on frames {frames_failed}, and the scan no "
-                    f"longer knows where the object is. The model is FROZEN at {frozen}; the "
-                    "frames after it are NOT a valid continuation of the scan and nothing more "
-                    "is being written. Every frame written before the loss is safe on disk and "
-                    f"{record.name} beside them records what happened. Reconstruct will refuse "
-                    "this folder until the loss is closed."
-                )
-                # The prospect of a recovery is decided BEFORE the loss is
-                # announced, so that the operator is told once what has
-                # happened and what happens next, rather than being told the
-                # scan is over and then contradicted a line later.
-                loss, why_not = recovery_prospect(record)
-                worker.progress.emit("\n" + detail + why_not)
-                say(TRACKING_LOST_STATE, detail + why_not)
-                if loss is not None:
-                    enter_recovering(loss, record.parent)
-
-            def recovery_prospect(record: Path) -> tuple[TrackingLoss | None, str]:
-                """Whether an automatic recovery can honestly be tried. NEVER raises.
-
-                Returns the loss to recover from, read back off the disk, or
-                ``None`` and the sentence saying why not. Read back rather than
-                remembered: what binds a recovery is the record's own bytes, so
-                the capture works from the file it has just published and not
-                from the values it believes it wrote.
-                """
-                if len(clouds) < MIN_PAUSE_REFERENCE_CLOUDS:
-                    # Below this there is no model to recognise the object by,
-                    # so a search could only ever end in a refusal - after
-                    # spending the whole bounded budget to get there, and after
-                    # telling the operator something was being tried.
-                    return None, (
-                        f" Only {len(clouds)} frames had aligned before the loss, under the "
-                        f"{MIN_PAUSE_REFERENCE_CLOUDS} needed for the scan to recognise the "
-                        "object again, so nothing can be placed against them and no recovery "
-                        "will be attempted. Press Stop and start a new scan."
-                    )
-                try:
-                    loss = read_tracking_loss(record.parent)
-                except Exception as exc:  # pragma: no cover - just published
-                    note_failure("relocalization", exc)
-                    loss = None
-                if loss is None:
-                    return None, (
-                        " The record was written and could not be read back, so nothing can be "
-                        "bound to it and no recovery will be attempted. Press Stop."
-                    )
-                return loss, ""
-
-            def enter_recovering(loss: TrackingLoss, loss_dir: Path) -> None:
-                """Begin trying to find the object again. NEVER raises.
-
-                Reached only from the line after a successful publication, and
-                that ordering is the contract: there is nothing to recover FROM
-                until the loss is durable, and a capture that began collecting
-                against an unwritten loss could publish a segment binding a
-                record that does not exist.
-
-                Nothing is relaxed here. The frames are held in exactly the
-                bounded container a resume uses, chained by exactly the same
-                judged local edges, and placed - if they are placed at all - by
-                exactly the same strict global relocalization against the model
-                already accepted. What is different is only that the operator
-                did not ask for it.
-                """
-                nonlocal recovering, recovery_loss, recovery_dir
-                recovery_loss = loss
-                recovery_dir = loss_dir
-                recovering = True
-                abandon_search()
-                tentative.clear(now=time.monotonic())
-                LOG.info(
-                    "recovering: collecting up to %d tentative frames to relocalize against "
-                    "%d accepted clouds",
-                    MAX_TENTATIVE_FRAMES,
-                    len(clouds),
-                )
-                detail = (
-                    "Trying to find the object again. The scan is collecting a small segment "
-                    "of frames and looking for the model it had already accepted. None of "
-                    "those frames are in the scan. Bounded diagnostic copies may be kept "
-                    "separately, without making them reconstructable. Move back "
-                    "over a part you have already scanned."
+                    f"TRACKING LOST after {kept} frames: live alignment failed {len(streak)} "
+                    f"times in a row, on frames {frames_failed}, and {record.name} records it. "
+                    f"Every frame written before the loss is safe on disk. The scan does not stop: "
+                    f"piece {piece_number + 1} starts now, from the next frame, tracked on its own "
+                    "- keep scanning. It will be joined to the rest when you reconstruct (sooner "
+                    "if the scanner recognises the overlap); the frames written as tracking was "
+                    "lost are kept as evidence and are not part of any piece."
                 )
                 worker.progress.emit("\n" + detail)
-                say(RECOVERING_TRACKING_STATE, detail)
+                if start_piece("tracking_loss", loss_dir=record.parent, detail=detail):
+                    tracking_lost = False
+
+            def model_for_search(
+                model_clouds: tuple[tuple[tuple[float, float, float], ...], ...],
+                model_poses: tuple[Rigid, ...],
+            ) -> FeatureCloud | None:
+                """The model's feature cloud, built once per model. NEVER raises.
+
+                ``None`` - and the search ranks the principal frames alone,
+                saying why - when the backend cannot run the feature search or
+                the cloud could not be built from these frames. Runs on the
+                search thread only, so :data:`feature_model` has one writer.
+                """
+                if feature_unavailable is not None:
+                    return None
+                key = (len(model_clouds), model_poses[-1] if model_poses else None)
+                if feature_model and feature_model[0][0] == key:
+                    return feature_model[0][1]
+                built: FeatureCloud | None
+                try:
+                    built = view_cloud(model_clouds, model_poses, with_free_space=True)
+                except Exception as exc:
+                    LOG.warning(
+                        "the feature search's model could not be built (%s: %s); ranking "
+                        "principal frames only",
+                        type(exc).__name__,
+                        exc,
+                    )
+                    built = None
+                feature_model[:] = [(key, built)]
+                return built
+
+            def warm_model() -> None:
+                """Build the model's feature cloud before a search asks for it. NEVER raises.
+
+                Since 2026-09-29, as a piece's live search begins: on the
+                search thread, ahead of any search, from the joined model as
+                it stands - which is the model every search for this piece
+                reads, since nothing joins it while the piece is unjoined (the
+                piece's frames go to the piece). It takes about 0.4 s on this
+                host with a hundred frames accepted, and the first search
+                cannot start before three of the piece's frames are tracked,
+                about 0.7 s in; so the first search finds it built instead of
+                building it. The same cloud either way.
+                """
+                nonlocal searcher
+                if feature_unavailable is not None or not clouds:
+                    return
+                try:
+                    if searcher is None:
+                        searcher = _relocalization_executor()
+                    searcher.submit(model_for_search, tuple(clouds), tuple(poses))
+                except Exception as exc:
+                    note_failure("relocalization", exc)
+
+            def begin_search() -> None:
+                """Start the live search of a new piece from nothing. NEVER raises.
+
+                No search in flight, no acceptance waiting, the counters a join
+                record carries reset, and the next search due as soon as three
+                of the piece's frames are tracked.
+                """
+                nonlocal search_started, searches_made, unconfirmed, fresh_frames
+                nonlocal next_search_at, candidate, search_reason, last_searched
+                abandon_search()
+                search_started = _recovery_clock()
+                searches_made = unconfirmed = fresh_frames = 0
+                next_search_at = 0.0
+                candidate = None
+                last_searched = None
+                search_reason = ""
+                tentative.clear(now=search_started)
+                if piece_searchable():
+                    warm_model()
 
             def on_delivery(buf: bytes, _record: FrameRecord) -> None:
                 """Show the depth camera at the rate it delivers. NEVER raises.
@@ -4899,29 +6103,39 @@ class ScannerWindow(QMainWindow):
                 journal.delivery(
                     buf,
                     _record,
-                    "recovering" if recovering else "lost" if tracking_lost else mode,
+                    # A delivery the exposure session will not let be kept is
+                    # named as such, so the journal never files a settle
+                    # discard as an ordinary running frame.
+                    "exposure_settle"
+                    if session is not None and not session.may_keep(_record)
+                    else "lost"
+                    if tracking_lost
+                    else mode,
                 )
 
-            def say(state: str, detail: str, *, paused: bool = False) -> None:
+            def say(state: str, detail: str, *, paused: bool = False, summary: str = "") -> None:
                 """Publish where the pause has got to, in one place. NEVER raises."""
-                worker.pause_state.emit(PauseState(state=state, detail=detail, paused=paused))
+                worker.pause_state.emit(
+                    PauseState(state=state, detail=detail, paused=paused, summary=summary)
+                )
 
             def enter_paused() -> None:
                 """Stop committing frames. Previews keep running; nothing is kept."""
-                nonlocal mode, waiting_to_pause
+                nonlocal mode, waiting_to_pause, candidate
                 mode = "paused"
                 waiting_to_pause = 0
                 # A search still running for the segment being thrown away is
                 # abandoned rather than waited for: its answer is about frames
                 # that no longer exist, and the operator is holding the object.
+                # An acceptance waiting to be confirmed goes with its frames.
                 abandon_search()
+                candidate = None
                 tentative.clear()
                 detail = (
                     f"PAUSED after {kept} frames. No scan frames are being written or added to the "
-                    f"model. Reposition the object, then press {RESUME_TITLE} to carry on - "
-                    "the scan will need to see surface it has already scanned, and a part of "
-                    "it that does not look like every other part, to work out where the "
-                    "object went."
+                    f"model. Reposition the object, then press {RESUME_TITLE}: scanning carries "
+                    f"on at once as piece {piece_number + 1}, and the pieces are joined when you "
+                    "reconstruct - sooner, if the scanner recognises surface it has already seen."
                 )
                 LOG.info("capture paused at %d saved frames, %d aligned", kept, len(clouds))
                 worker.progress.emit(f"\nPaused. Reposition, then press {RESUME_TITLE}.")
@@ -4929,319 +6143,314 @@ class ScannerWindow(QMainWindow):
 
             def refuse_pause(epoch: int, why: str) -> None:
                 """Answer a pause that cannot be honoured, and put the button back up."""
-                nonlocal mode, handled_epoch, waiting_to_pause
+                nonlocal mode, handled_epoch, waiting_to_pause, candidate
                 mode = "running"
                 waiting_to_pause = 0
                 handled_epoch = epoch
                 abandon_search()
+                candidate = None
                 control.resume()
                 LOG.info("pause refused: %s", why)
                 worker.progress.emit(f"\nPause not taken: {why}")
                 say("running", f"Pause not taken: {why}", paused=False)
 
-            def enter_relocalizing(epoch: int) -> None:
-                """Begin a tentative mini-segment. Nothing here reaches the scan."""
-                nonlocal mode, resume_epoch
-                mode = "relocalizing"
-                resume_epoch = epoch
-                abandon_search()
-                tentative.clear(now=time.monotonic())
-                LOG.info("relocalizing: collecting up to %d tentative frames", MAX_TENTATIVE_FRAMES)
-                worker.progress.emit(
-                    "\nResumed. Collecting a few frames and looking for surface already "
-                    "scanned, to work out where the object is now."
-                )
-                say("relocalizing", "Resuming - collecting frames to place the new position.")
-
-            def say_tentative(detail: str) -> None:
-                """Where the held frames have got to, on whichever state owns them.
-
-                One tentative buffer, two reasons to be filling it: a resume the
-                operator asked for, and a recovery nobody did. The window drives
-                a different label and a different Pause title from each, so
-                every line about the held frames has to travel on the state that
-                is actually in play - a recovery reporting itself as an ordinary
-                relocalization would put the Pause control back up mid-loss.
-                """
-                say(RECOVERING_TRACKING_STATE if recovering else "relocalizing", detail)
-
-            def recovery_expired() -> str | None:
-                """Why the automatic recovery's own clock has run out, or ``None``.
-
-                An automatic recovery has no operator behind it: nobody pressed
-                anything to start it and nobody is going to press anything to
-                end it, so the only thing that can end one that is not working
-                is this clock. It is an ACCEPTANCE BOUNDARY rather than a
-                watchdog for a hung search, so it is checked BEFORE any further
-                work on a post-loss delivery and BEFORE any search result is
-                looked at - not only after a frame has successfully deprojected,
-                chained and entered the buffer, which is the one path a capture
-                stuck on unusable or locally inconsistent frames never reaches,
-                and not only when a future is unfinished, which is the one state
-                a search that comes back accepted too late is never in.
-
-                Only while ``recovering``. An operator's resume is bounded by
-                the same constant in the same place it always was, because there
-                a person is watching, holding the object and able to press
-                Pause again; changing that here would change Pause/Resume.
-                """
-                if not recovering:
-                    return None
-                spent = time.monotonic() - tentative.started
-                if spent <= MAX_TENTATIVE_SECONDS:
-                    return None
+            def piece_banner(number: int) -> str:
+                """The one line an operator needs while a piece is not joined yet."""
                 return (
-                    f"Still cannot tell where the object is {spent:.0f}s after tracking was "
-                    f"lost, past the {MAX_TENTATIVE_SECONDS:.0f}s this search is allowed, over "
-                    f"{tentative.attempts} attempt(s) and {tentative.frames} held frame(s)."
+                    f"Piece {number} — keep scanning; it will be joined to the rest when you "
+                    "reconstruct (sooner if the scanner recognises the overlap)."
                 )
 
-            def report_collecting() -> None:
-                if recovering:
-                    say_tentative(
-                        f"Looking for where the object went: {tentative.frames} of at least "
-                        f"{MIN_TENTATIVE_FRAMES} frames collected, none of them in the scan. "
-                        "Move back over a part you have already scanned."
-                    )
-                    return
-                say(
-                    "relocalizing",
-                    f"Placing the new position: {tentative.frames} of at least "
-                    f"{MIN_TENTATIVE_FRAMES} frames collected. None of them are in the scan "
-                    "yet. Move back over a part you have already scanned.",
+            def piece_searchable() -> bool:
+                """Whether a live search can try to join the current piece now."""
+                return (
+                    piece_bridge is None
+                    and len(clouds) >= MIN_PAUSE_REFERENCE_CLOUDS
+                    and not worker.cancelled
                 )
 
-            def accept_segment(result: Relocalization, epoch: int) -> bool:
-                """Publish the buffered batch and join it to the model. NEVER raises.
+            def end_piece() -> None:
+                """Record how the current piece ended, and whether it can join. NEVER raises.
 
-                Everything or nothing, in this order: the raw frames and the
-                boundary record become visible as one directory rename first,
-                and only once that has returned do the counts move, the poses
-                grow and a model reach the screen. A publication that fails
-                leaves the segment tentative and the capture folder untouched,
-                which is the state it was already in.
+                Written once, when the next piece starts or the capture ends,
+                and only for a capture in pieces - a capture that was never
+                paused and never lost tracking is byte for byte what it was.
                 """
-                nonlocal kept, refreshed_at, mode, handled_epoch, current_dir, last_aligned
-                bridge = result.bridge
-                if bridge is None:
-                    return False
-                batch = [(kept + offset, raw) for offset, raw in enumerate(tentative.raws)]
-                # Relative to the frame IMMEDIATELY before the segment, which is
-                # the last aligned frame because a pause is only taken at such a
-                # boundary. That is the direction a sequential pose chain
-                # composes, so a reconstruction drops it in exactly where it
-                # would have dropped in a fitted pair.
-                relative = poses[-1].inverse().compose(bridge)
-                # The global decision AND the chain it was decided over. A
-                # record that carried only the first says where a segment was
-                # put and nothing about whether the segment was a segment; the
-                # local edges are what a later reader needs to re-judge that.
-                evidence = dict(result.as_dict())
-                evidence["local_chain"] = tentative.chain_record()
                 try:
-                    publication = publish_segment(
-                        target,
-                        frames=batch,
-                        predecessor_index=kept - 1,
-                        transform=relative,
-                        evidence=evidence,
-                        limitations=result.limitations,
+                    record_piece_end(
+                        current_dir,
+                        number=piece_number,
+                        frames_written=piece_written,
+                        frames_tracked=len(piece_clouds),
+                        last_frame_index=piece_last_written,
                     )
                 except Exception as exc:
                     note_failure("relocalization", exc)
+                    LOG.warning("the end of piece %d could not be recorded: %s", piece_number, exc)
+                    return
+                if len(piece_clouds) < MIN_PIECE_FRAMES:
+                    worker.progress.emit(
+                        f"\nPiece {piece_number} ended with {len(piece_clouds)} tracked frame(s), "
+                        f"under the {MIN_PIECE_FRAMES} a piece is joined from; it is recorded as "
+                        "too short to join, and Reconstruct will leave it out."
+                    )
+
+            def start_piece(
+                started_by: str,
+                *,
+                epoch: int | None = None,
+                loss_dir: Path | None = None,
+                detail: str = "",
+            ) -> bool:
+                """Start the next piece AT ONCE: a directory, a fresh tracker. NEVER raises.
+
+                Since 2026-09-30, for a Resume and for a tracking loss alike.
+                The piece's directory is published - with a record saying it
+                is NOT joined and carries no transform - before any frame of
+                it is written, every frame after it is written into it as it
+                arrives, and a fresh tracker anchored on its first frame places
+                them. Nothing is held and nothing waits on a search: a live
+                search tries to join the piece in the background
+                (:func:`take_answer`), and Reconstruct joins it by evidence
+                whether or not that ever happens.
+
+                A piece that cannot be published stops the capture: a frame
+                written without one would sit in the last piece's directory as
+                though it continued it, which is the one thing a piece exists
+                to prevent.
+                """
+                nonlocal piece_number, current_dir, tracker, piece_clouds, piece_poses
+                nonlocal piece_frames, piece_bridge, piece_written, piece_last_aligned
+                nonlocal piece_last_written, mode, handled_epoch, loss_failure, waiting_to_pause
+                nonlocal refreshed_at
+                end_piece()
+                try:
+                    publication = publish_piece(
+                        target,
+                        number=piece_number + 1,
+                        start_index=kept,
+                        started_by=started_by,
+                        loss_dir=loss_dir,
+                    )
+                except Exception as exc:
+                    loss_failure = exc
+                    note_failure("relocalization", exc)
+                    LOG.error("piece %d could NOT be started: %s", piece_number + 1, exc)
+                    text = (
+                        f"A new piece could NOT be started: {exc}. A frame written now would sit "
+                        f"in piece {piece_number} as though it continued it, so nothing more is "
+                        "being written and this capture is stopping; every frame already on disk "
+                        "is safe."
+                    )
+                    worker.progress.emit("\n" + text)
+                    say(
+                        TRACKING_LOSS_UNRECORDED_STATE
+                        if started_by == "tracking_loss"
+                        else "running",
+                        text,
+                    )
+                    worker.cancel()
                     return False
+                piece_number = publication.number
                 current_dir = publication.directory
-                journal.event(
-                    "segment_published",
-                    segment_kind="resume",
-                    directory=str(current_dir.relative_to(target)),
-                    first_frame_index=kept,
-                    delivery_indices=list(tentative.delivery_indices),
-                )
-                for offset, (cloud, local) in enumerate(
-                    zip(tentative.clouds, tentative.poses, strict=True)
-                ):
-                    placed = bridge.compose(local)
-                    clouds.append(cloud)
-                    poses.append(placed)
-                    # Seeded, never refitted. The boundary was decided by the
-                    # relocalization against evidence in its own record, and the
-                    # tracker continues from there against the same accepted
-                    # model - which is exactly what the offline reconstruction
-                    # does with the bridge this publication just wrote.
-                    tracker.seed(cloud, placed, anchor=offset == 0)
-                kept += len(batch)
-                last_aligned = kept - 1
+                tracker = IncrementalTracker(backend=backend)
+                piece_clouds = []
+                piece_poses = []
+                piece_frames = []
+                piece_bridge = None
+                piece_written = 0
+                piece_last_aligned = -1
+                piece_last_written = None
+                streak.clear()
+                waiting_to_pause = 0
                 mode = "running"
-                handled_epoch = epoch
-                summary = evidence_summary(result)
-                tentative.clear()
-                worker.saved.emit(kept)
-                LOG.info(
-                    "relocalization accepted: %s; published %d frames as %s",
-                    summary,
-                    len(batch),
-                    publication.directory.name,
+                if epoch is not None:
+                    handled_epoch = epoch
+                begin_search()
+                # The model panel shows this piece from its first picture, and
+                # never a picture of the piece that just ended: one still being
+                # built in the background is discarded unseen.
+                refreshed_at = 0
+                if model_builder is not None:
+                    try:
+                        model_builder.discard()
+                    except Exception as exc:
+                        note_failure("model", exc)
+                journal.event(
+                    "piece_started",
+                    piece=piece_number,
+                    directory=str(current_dir.relative_to(target)),
+                    started_by=started_by,
+                    first_frame_index=kept,
                 )
-                worker.progress.emit(
-                    f"\nPlaced. {len(batch)} frames joined the scan through "
-                    f"{publication.directory.name} - {summary}"
+                banner = piece_banner(piece_number)
+                searchable = piece_searchable()
+                LOG.info(
+                    "piece %d started by %s at frame %d in %s; %s",
+                    piece_number,
+                    started_by,
+                    kept,
+                    current_dir.name,
+                    "a live search will try to join it"
+                    if searchable
+                    else "too little is joined yet for a live search; Reconstruct will join it",
+                )
+                worker.progress.emit(f"\n{banner}")
+                worker.scan_status.emit(
+                    ScanStatus(
+                        source=SCAN_STATUS_PIECE_SOURCE,
+                        title=f"PIECE {piece_number} — NOT JOINED YET",
+                        summary=banner,
+                        action="Keep scanning.",
+                        severity="info",
+                        priority=40,
+                        detail=detail or banner,
+                    )
+                )
+                say("running", detail or banner, summary=banner)
+                return True
+
+            def report_searching(note: str = "") -> None:
+                """Say where the current piece's live search has got to. NEVER raises."""
+                if piece_bridge is not None or worker.cancelled:
+                    return
+                confirming = candidate is not None
+                banner = piece_banner(piece_number)
+                parts = [banner]
+                if confirming:
+                    parts.append(
+                        f"{FOUND_CONFIRMING_SUMMARY}: the next search has to put the same "
+                        "frames in the same place before the piece is joined live."
+                    )
+                parts.append(
+                    f"{len(piece_clouds)} frame(s) of this piece tracked; {searches_made} live "
+                    "search(es) so far."
+                )
+                if note or search_reason:
+                    parts.append(note or f"Last search: {search_reason}")
+                worker.scan_status.emit(
+                    ScanStatus(
+                        source=SCAN_STATUS_PIECE_SOURCE,
+                        title=f"PIECE {piece_number} — NOT JOINED YET",
+                        summary=FOUND_CONFIRMING_SUMMARY if confirming else banner,
+                        action="Hold still a moment." if confirming else "Keep scanning.",
+                        severity="info",
+                        priority=40,
+                        detail=" ".join(parts),
+                    )
                 )
                 say(
                     "running",
-                    f"Placed: {len(batch)} frames joined the scan ({summary}).",
+                    " ".join(parts),
+                    summary=FOUND_CONFIRMING_SUMMARY if confirming else banner,
                 )
-                # Immediately, and not at the next scheduled refresh: the whole
-                # point of the wait was to find out where the new frames go, and
-                # an operator who has just been told it worked has to be able to
-                # SEE it worked.
-                refresh_model(force=True)
-                return True
 
-            def accept_recovery(result: Relocalization) -> bool:
-                """Close the loss with a published recovery, or fail. NEVER raises.
+            def accept_piece_join(
+                result: Relocalization,
+                confirmation: dict[str, object],
+                segment: TentativeSegment | None,
+            ) -> bool:
+                """Record where the live search placed this piece; join it live. NEVER raises.
 
-                The same order ``accept_segment`` uses, for the same reason: the
-                frames, the bridge AND the binding to the loss record become
-                visible as one directory rename first, and only once that has
-                returned do the counts move, the poses grow, the lost state
-                clear and a model reach the screen.
-
-                The one deliberate difference is what a failed publication
-                means. A pause boundary that cannot be published leaves the
-                segment tentative and the capture exactly as it was, which is a
-                state the operator can act on. A recovery that cannot be
-                published is not that: the capture has a durable loss, it has
-                just been told it found the object, and carrying on would leave
-                a folder whose loss looks closed. So it FAILS the capture, and
-                it never reports a recovery it did not write.
+                ``segment`` is the confirming search's snapshot of the piece's
+                frames, its poses anchored on its first. The placement carries
+                the piece's own coordinates into the model's; it is recorded
+                once, in the piece's ``join.json``, against the newest frame of
+                the model - and only once it is on disk do the piece's frames
+                join the live model. A join that cannot be recorded joins
+                nothing: the piece stays unjoined, and Reconstruct joins it.
                 """
-                nonlocal kept, mode, current_dir, last_aligned
-                nonlocal recovering, recovery_loss, tracking_lost, loss_failure
+                nonlocal piece_bridge, pieces_joined_live, refreshed_at, candidate
                 bridge = result.bridge
-                loss = recovery_loss
-                if bridge is None or loss is None:
+                if (
+                    bridge is None
+                    or segment is None
+                    or not segment.delivery_indices
+                    or not piece_frames
+                    or not model_frames
+                ):
                     return False
-                batch = [(kept + offset, raw) for offset, raw in enumerate(tentative.raws)]
-                # Against the last frame that ALIGNED, which is the frame the
-                # loss record names - not the last frame on disk, which is the
-                # end of the failed streak and has no pose at all.
-                relative = poses[-1].inverse().compose(bridge)
-                evidence = dict(result.as_dict())
-                evidence["local_chain"] = tentative.chain_record()
-                excluded = len(loss.failures)
                 try:
-                    publication = publish_recovery_segment(
-                        target,
-                        loss_dir=recovery_dir,
-                        loss=loss,
-                        frames=batch,
-                        transform=relative,
+                    first = piece_frames.index(cast(int, segment.delivery_indices[0]))
+                except ValueError:
+                    return False
+                placement = bridge.compose(piece_poses[first].inverse())
+                reference = model_frames[-1]
+                transform = poses[-1].inverse().compose(placement).compose(piece_poses[0])
+                evidence = dict(result.as_dict())
+                evidence["confirmation"] = confirmation
+                evidence["piece_search"] = {
+                    **piece_search_policy(),
+                    "searches": searches_made,
+                    "unconfirmed_acceptances": unconfirmed,
+                    "seconds_since_piece_started": round(
+                        max(0.0, _recovery_clock() - search_started), 3
+                    ),
+                    "frames_tracked": len(piece_clouds),
+                    "searched_frames": list(segment.delivery_indices),
+                }
+                try:
+                    path = record_piece_join(
+                        current_dir,
+                        number=piece_number,
+                        anchor_index=piece_frames[0],
+                        reference_index=reference,
+                        transform=transform,
                         evidence=evidence,
                         limitations=result.limitations,
                     )
                 except Exception as exc:
                     note_failure("relocalization", exc)
-                    loss_failure = exc
-                    recovering = False
-                    abandon_search()
-                    tentative.clear()
-                    LOG.error(
-                        "tracking was relocalized after the loss and the recovery could NOT be "
-                        "published: %s",
+                    LOG.warning(
+                        "piece %d was placed live and the join could NOT be recorded (%s); it "
+                        "stays unjoined and Reconstruct will join it",
+                        piece_number,
                         exc,
                     )
-                    detail = (
-                        "The scan found the object again, and the recovery could NOT be "
-                        f"written: {exc}. NOTHING was published, so the loss still stands and "
-                        "none of the held frames joined the scan. Diagnostic copies may remain. "
-                        "This capture is stopping now and "
-                        "will report that failure; every frame written before the loss is "
-                        "untouched."
-                    )
-                    worker.progress.emit("\n" + detail)
-                    say(TRACKING_LOST_STATE, detail)
-                    worker.cancel()
                     return False
-                current_dir = publication.directory
-                journal.event(
-                    "segment_published",
-                    segment_kind="recovery",
-                    directory=str(current_dir.relative_to(target)),
-                    first_frame_index=kept,
-                    delivery_indices=list(tentative.delivery_indices),
-                )
-                for offset, (cloud, local) in enumerate(
-                    zip(tentative.clouds, tentative.poses, strict=True)
-                ):
-                    placed = bridge.compose(local)
+                for frame, cloud, pose in zip(piece_frames, piece_clouds, piece_poses, strict=True):
                     clouds.append(cloud)
-                    poses.append(placed)
-                    # Seeded, never refitted - see ``accept_segment``.
-                    tracker.seed(cloud, placed, anchor=offset == 0)
-                kept += len(batch)
-                last_aligned = kept - 1
-                # Only now, and only in this order: the loss is closed on disk,
-                # so the capture may stop being a capture that lost tracking.
-                recovering = False
-                tracking_lost = False
-                recovery_loss = None
-                streak.clear()
-                mode = "running"
-                summary = evidence_summary(result)
+                    poses.append(placement.compose(pose))
+                    model_frames.append(frame)
+                piece_bridge = placement
+                pieces_joined_live += 1
+                abandon_search()
+                candidate = None
                 tentative.clear()
-                worker.saved.emit(kept)
+                summary = evidence_summary(result)
+                journal.event(
+                    "piece_joined",
+                    piece=piece_number,
+                    record=str(path.relative_to(target)),
+                    summary=summary,
+                )
                 LOG.info(
-                    "tracking recovered: %s; published %d frames as %s, excluding %d failed "
-                    "frame(s)",
+                    "relocalization accepted: piece %d joined live: %s; recorded in %s",
+                    piece_number,
                     summary,
-                    len(batch),
-                    publication.directory.name,
-                    excluded,
+                    path,
                 )
-                detail = (
-                    f"TRACKING RECOVERED. {len(batch)} frames joined the scan through "
-                    f"{publication.directory.name} - {summary}. The {excluded} frame(s) written "
-                    "while tracking was lost are still on disk as evidence and are NOT part of "
-                    "the scan. Scanning has carried on."
+                text = (
+                    f"Piece {piece_number} was recognised and joined to the scan - {summary}, "
+                    f"confirmed by the search before it ({_confirmation_words(confirmation)}). "
+                    "Reconstruct re-checks this join before it uses it."
                 )
-                worker.progress.emit("\n" + detail)
-                say(TRACKING_RECOVERED_STATE, detail)
+                worker.progress.emit("\n" + text)
+                worker.scan_status.emit(
+                    ScanStatus(
+                        source=SCAN_STATUS_PIECE_SOURCE,
+                        title=f"PIECE {piece_number} — JOINED",
+                        summary=f"Piece {piece_number} was recognised and joined to the scan.",
+                        action="Keep scanning.",
+                        severity="ok",
+                        priority=25,
+                        detail=text,
+                    )
+                )
+                say("running", text)
+                refreshed_at = 0
                 refresh_model(force=True)
                 return True
-
-            def abandon_recovery(reason: str) -> None:
-                """The bounded search did not find the object. NEVER raises.
-
-                Nothing is written, nothing is retried, and the loss stays
-                exactly as it was recorded. That is the whole answer: an
-                automatic recovery that kept trying would spend the rest of the
-                capture proving the same thing, and one that lowered a gate to
-                succeed would produce the confident wrong model this exists to
-                prevent.
-                """
-                nonlocal recovering
-                recovering = False
-                abandon_search()
-                held = tentative.frames
-                tentative.clear()
-                frozen = (
-                    f"frame {last_aligned}"
-                    if last_aligned >= 0
-                    else "nothing at all - no frame in this capture ever aligned"
-                )
-                detail = (
-                    f"TRACKING LOST and NOT recovered. {reason} The {held} frames held while "
-                    "looking did not join the scan; bounded diagnostic copies may remain "
-                    "separately. Nothing has been added to the "
-                    f"scan and nothing more will be. The model is FROZEN at {frozen}, the "
-                    "frames written while tracking was lost are still on disk as evidence, and "
-                    f"{TRACKING_LOSS_RECORD_NAME} records what happened. Press Stop and rescan "
-                    "- Reconstruct will refuse this folder while the loss is unresolved."
-                )
-                LOG.warning("automatic recovery gave up: %s", reason)
-                worker.progress.emit("\n" + detail)
-                say(TRACKING_LOST_STATE, detail)
 
             def publish_model(snapshot: ModelSnapshot, elapsed: float, *, blocking: bool) -> None:
                 nonlocal refreshed_at, next_refresh_at
@@ -5270,7 +6479,13 @@ class ScannerWindow(QMainWindow):
             def refresh_model(*, force: bool = False) -> None:
                 """Publish only completed snapshots; independent display jobs never hold capture."""
                 nonlocal model_builder
-                aligned = len(clouds)
+                # The current piece and every piece joined to it (since
+                # 2026-09-30): a piece nothing has placed is shown on its own,
+                # because no transform relates it to the rest yet.
+                shown_clouds, shown_poses = (
+                    (clouds, poses) if piece_bridge is not None else (piece_clouds, piece_poses)
+                )
+                aligned = len(shown_clouds)
                 if aligned < MIN_COVERAGE_CLOUDS or worker.cancelled:
                     return
                 if model_builder is not None:
@@ -5298,7 +6513,9 @@ class ScannerWindow(QMainWindow):
                 # boundaries remain synchronous and discard every older request.
                 if model_builder is not None and refreshed_at and not force:
                     try:
-                        model_builder.request(clouds, poses, saved=kept, aligned=aligned)
+                        model_builder.request(
+                            shown_clouds, shown_poses, saved=kept, aligned=aligned
+                        )
                         return
                     except Exception as exc:
                         model_builder.close()
@@ -5309,7 +6526,11 @@ class ScannerWindow(QMainWindow):
                         )
                 try:
                     snapshot = _live_snapshot(
-                        clouds, poses, saved=kept, aligned=aligned, reframe=refreshed_at == 0
+                        shown_clouds,
+                        shown_poses,
+                        saved=kept,
+                        aligned=aligned,
+                        reframe=refreshed_at == 0,
                     )
                 except Exception as exc:
                     note_failure("model", exc)
@@ -5326,7 +6547,7 @@ class ScannerWindow(QMainWindow):
                 it is what must not happen - the operator has just pressed
                 something, and this runs on the stream thread.
                 """
-                nonlocal searching, abandoned
+                nonlocal searching, abandoned, search_ticket
                 if searching is not None:
                     # Cancelling only works if the worker has not started it.
                     # Either way this stops caring: ``abandoned`` is what makes
@@ -5334,47 +6555,104 @@ class ScannerWindow(QMainWindow):
                     searching.cancel()
                     abandoned += 1
                 searching = None
+                search_ticket = None
 
             def start_search() -> None:
-                """Ask, off this thread, where the held segment belongs. NEVER raises."""
-                nonlocal searching, searcher
+                """Ask, off this thread, where the current piece belongs. NEVER raises."""
+                nonlocal searching, searcher, search_ticket, last_searched
                 # Snapshots, taken here on the stream thread, of everything the
-                # search reads. The accepted model is not mutated while a resume
-                # is in play - no frame is committed until the segment is - but
-                # a search reading lists another thread OWNS is a race waiting
-                # for the first exception to that rule, and a tuple costs
-                # pointers.
-                segment_clouds = tuple(tentative.clouds)
-                segment_poses = tuple(tentative.poses)
+                # search reads. The joined model is not mutated while the piece
+                # is unjoined - its frames go to the piece - but a search
+                # reading lists another thread OWNS is a race waiting for the
+                # first exception to that rule, and a tuple costs pointers. The
+                # piece's window DOES change while the search runs - every
+                # tracked frame goes into it - so the search is over a snapshot
+                # of the newest of them, which is also what a confirmed join
+                # is measured over (``TentativeSegment.snapshot``).
+                segment = tentative.snapshot()
+                if candidate is not None:
+                    segment = shared_snapshot(candidate, segment)
+                last_searched = segment.delivery_indices[-1] if segment.delivery_indices else None
+                segment_clouds = tuple(segment.clouds)
+                segment_poses = tuple(segment.poses)
                 model_clouds = tuple(clouds)
                 model_poses = tuple(poses)
+                # And what the answer will be ABOUT - which deliveries were
+                # held, their chained poses, and how far the capture had got -
+                # so that its age can be judged and two answers compared frame
+                # for frame. A Resume and a recovery both publish only on two
+                # agreeing answers, so both keep it.
+                ticket = _SearchTicket(
+                    submitted_at=_recovery_clock(),
+                    delivered_at=selected_frames,
+                    frame_ids=tuple(segment.delivery_indices),
+                    local_poses=segment_poses,
+                    segment=segment,
+                )
 
                 def search() -> Relocalization:
-                    reference = bounded_reference(model_clouds, model_poses)
-                    return relocalize(
-                        list(segment_clouds),
-                        list(segment_poses),
-                        reference,
-                        backend=backend,
-                    )
+                    ticket.started_at = _recovery_clock()
+                    try:
+                        reference = bounded_reference(model_clouds, model_poses)
+                        return relocalize(
+                            list(segment_clouds),
+                            list(segment_poses),
+                            reference,
+                            backend=backend,
+                            model=model_for_search(model_clouds, model_poses),
+                        )
+                    finally:
+                        ticket.finished_at = _recovery_clock()
 
                 try:
                     if searcher is None:
                         searcher = _relocalization_executor()
                     searching = searcher.submit(search)
+                    search_ticket = ticket
                 except Exception as exc:
                     # A thread that could not be started is a refusal to search,
                     # not a capture that ends. The frames stay held and the next
                     # one tries again.
                     note_failure("relocalization", exc)
                     searching = None
-                    report_collecting()
+                    search_ticket = None
                     return
-                say_tentative(
-                    f"Looking for where the object went: attempt {tentative.attempts} of "
-                    f"{MAX_ATTEMPTS}, over {tentative.frames} held frames. The scanner keeps "
-                    "running while it looks, and none of those frames are in the scan."
+                LOG.debug(
+                    "piece %d search %d started over %d of its frames",
+                    piece_number,
+                    searches_made,
+                    len(segment_clouds),
                 )
+
+            def shared_snapshot(waiting: _Acceptance, newest: TentativeSegment) -> TentativeSegment:
+                """What a search can confirm ``waiting`` over: ``newest``, or shifted back.
+
+                The newest held frames when they include
+                :data:`CONFIRM_SHARED_FRAMES` of the acceptance's. Otherwise -
+                the search that found it was slow, or one after it was refused
+                without contradicting it - the frames from that many of its
+                newest onwards, or from fewer of them as the searches go on:
+                always sharing frames with it, always holding a frame delivered
+                after its answer came back (without one no search can confirm
+                it: ``confirm_acceptance``), and always holding a frame newer
+                than any the last search was over, so a search never repeats
+                another's evidence. When no such frames are held, ``newest`` -
+                which cannot confirm it, and may find a placement of its own.
+                """
+                placed = set(waiting.placements)
+                held = tentative.delivery_indices
+                if len(placed.intersection(newest.delivery_indices)) >= CONFIRM_SHARED_FRAMES:
+                    return newest
+                mine = [position for position, index in enumerate(held) if index in placed]
+                searched = tentative.position_of(last_searched)
+                for share in range(min(CONFIRM_SHARED_FRAMES, len(mine)), 0, -1):
+                    shifted = tentative.snapshot(first=mine[-share])
+                    last = mine[-share] + shifted.frames - 1
+                    if set(shifted.delivery_indices) - waiting.held_then and (
+                        searched is None or last > searched
+                    ):
+                        return shifted
+                return newest
 
             def take_search_result() -> bool:
                 """Apply a finished search, if one finished. NEVER raises.
@@ -5383,300 +6661,287 @@ class ScannerWindow(QMainWindow):
                 still running, and the caller must not start another or add to
                 the segment underneath it.
                 """
-                nonlocal searching
+                nonlocal searching, search_ticket
                 if searching is None:
                     return True
                 if not searching.done():
                     return False
                 finished = searching
+                ticket = search_ticket
                 searching = None
+                search_ticket = None
                 try:
                     result = finished.result()
                 except CancelledError:
                     return True
                 except Exception as exc:
                     note_failure("relocalization", exc)
-                    report_collecting()
+                    schedule_next_search(ticket)
+                    report_searching()
                     return True
-                if result.accepted:
-                    if recovering:
-                        # Publishes its own state whichever way it went, and a
-                        # failure has already stopped the capture, so there is
-                        # never a "still collecting" line to print after it.
-                        accept_recovery(result)
-                        return True
-                    if accept_segment(result, resume_epoch):
-                        return True
-                    report_collecting()
-                    return True
-                reason = result.refusals[0] if result.refusals else "not enough evidence yet"
-                LOG.info(
-                    "relocalization attempt %d of %d refused: %s",
-                    tentative.attempts,
-                    MAX_ATTEMPTS,
-                    reason,
-                )
-                worker.progress.emit(f"  not placed yet ({tentative.frames} frames): {reason}")
-                say_tentative(
-                    f"Not placed yet, after {tentative.attempts} of {MAX_ATTEMPTS} attempts "
-                    f"over {tentative.frames} held frames: {reason}"
-                )
+                take_answer(result, ticket)
                 return True
 
-            def give_up(reason: str) -> None:
-                """Record that this resume is over, once. NEVER raises.
+            def confirm_acceptance(
+                result: Relocalization, ticket: _SearchTicket | None
+            ) -> dict[str, object] | None:
+                """The confirmation rule, for a Resume and a recovery alike. NEVER raises.
 
-                A recovery ends differently from a resume: there is no Pause to
-                press twice and no unpaused scan to go back to, so it gets its
-                own ending rather than this one with the words changed.
+                ``result`` is an accepted answer, fresh enough to use and about
+                frames still held. It joins the scan only if a waiting
+                acceptance shares frames with it, and this one holds at least
+                one frame that one did not, and every frame both held lands in
+                the same place (:func:`~scanner3d.relocalize.placement_agreement`,
+                the relocalization's own same-placement tolerance). Then this
+                returns the confirmation record the published segment carries,
+                and nothing is left waiting. Otherwise ``result`` becomes the
+                acceptance a later search has to confirm, and this returns
+                ``None``.
+
+                See :func:`~scanner3d.relocalize.placement_agreement` for why:
+                on 20260924-144314 four accepted searches over the same frames
+                placed them up to 13 degrees and 30 mm apart. The owner asked
+                for it on an automatic recovery and then on a Resume, on
+                2026-09-24. Until 2026-09-30 only the NEXT search could
+                confirm; since then any later one sharing the frames can, while
+                they are held (``CONFIRMATION_RULE``).
                 """
-                if recovering:
-                    abandon_recovery(reason)
-                    return
-                tentative.exhausted = True
-                tentative.exhausted_reason = reason
-                detail = (
-                    f"{reason} Nothing has been added to the scan. Move back over a part you "
-                    "have already scanned and press Pause twice to try again, or press Stop - "
-                    "every frame written before the pause is safe."
+                nonlocal candidate, unconfirmed
+                placements = (
+                    ticket.placements(result.bridge)
+                    if ticket is not None and result.bridge is not None
+                    else {}
                 )
-                LOG.warning("relocalization gave up: %s", reason)
-                worker.progress.emit("\n" + detail)
-                say("relocalizing", detail)
-
-            def collect_tentative(buf: bytes, record: FrameRecord) -> None:
-                """Hold one frame back and try to place the segment. NEVER raises.
-
-                POST-REQUEUE, always. Everything below - deprojecting half a
-                megabyte, an adjacent ICP solve, and the decision to start a
-                global search - used to run between the driver handing this
-                buffer over and getting it back, which froze the depth view for
-                the whole of it and made Stop wait for a search to finish.
-                """
-                # Before the deprojection, and that is the whole point of the
-                # order: an exhausted attempt used to keep deprojecting and
-                # locally aligning every selected frame forever, spending the
-                # cost of a resume that had already been declared over. Only the
-                # operator restarts it, by pausing and resuming again.
-                if tentative.exhausted:
-                    return
-                # Before the deprojection too, and for the reason the check
-                # after ``tentative.add`` is not enough: a frame that yields an
-                # empty cloud, raises on the way out of the deprojection, throws
-                # from the adjacent ICP or is refused by the local chain returns
-                # from BELOW this line and above that one. A stream of those is
-                # exactly what a lost scanner pointed at nothing delivers, and
-                # without this the capture would sit in ``recovering_tracking``
-                # for the rest of the run.
-                expired = recovery_expired()
-                if expired is not None:
-                    abandon_recovery(expired)
-                    return
-                try:
-                    cloud = _cloud_from_bytes(buf, PREVIEW_POINTS, band)
-                except Exception as exc:
-                    note_failure("relocalization", exc)
-                    return
-                if not cloud:
-                    return
-
-                edge: LocalEdge | None = None
-                if tentative.poses:
-                    # The SAME tracker, under a policy that names what a
-                    # tentative segment does not have: it is chained against
-                    # itself, so there is no accepted model and no keyframe set
-                    # to refer to, and :data:`~scanner3d.tracking.ADJACENT_ONLY_POLICY`
-                    # switches those two references off rather than loosening a
-                    # gate. Built per link over exactly the previous held frame,
-                    # because the segment's buffer slides and a tracker holding
-                    # its own copy of it could disagree with it.
-                    link = IncrementalTracker(policy=ADJACENT_ONLY_POLICY, backend=backend)
-                    try:
-                        link.seed(tentative.clouds[-1], tentative.poses[-1])
-                        decision = link.offer(cloud)
-                    except Exception as exc:
-                        # The tentative segment failed to chain to ITSELF, which
-                        # is ordinary adjacent alignment and nothing to do with
-                        # the reposition. The frame is dropped from the segment;
-                        # it was never on disk and never counted.
-                        note_failure("relocalization", exc)
-                        report_collecting()
-                        return
-                    journal.event(
-                        "recovery_tracking",
-                        delivery_index=record.index,
-                        decision=decision.as_dict(),
-                    )
-                    # A returned fit is not a link. It is judged against named
-                    # gates in the same vocabulary as everything else here, and
-                    # a link that fails them is dropped rather than chained -
-                    # otherwise a global match could place a segment whose own
-                    # chain nothing had ever looked at.
-                    adjacent = next(iter(decision.candidates), None)
-                    if adjacent is not None:
-                        edge = replace(adjacent.edge, frame=tentative.frames)
-                    if not decision.accepted or decision.pose is None:
+                expire_candidate()
+                if candidate is not None:
+                    agreement = placement_agreement(candidate.placements, placements)
+                    fresh = set(placements) - set(candidate.placements)
+                    # Delivered after the waiting answer came back: without one
+                    # the two searches are over the same moment's frames, and
+                    # an ambiguous view gives the same wrong answer twice
+                    # (20260928-150210's first Resume, replayed 2026-09-30).
+                    later = set(placements) - candidate.held_then
+                    if agreement.compared and agreement.agree and later:
+                        earlier = candidate.result
+                        candidate = None
+                        return {
+                            **agreement.as_dict(),
+                            "rule": CONFIRMATION_RULE,
+                            "earlier_search": {
+                                "frames": earlier.frames,
+                                "summary": evidence_summary(earlier),
+                                "runner_up_margin": (
+                                    earlier.runner_up_margin
+                                    if math.isfinite(earlier.runner_up_margin)
+                                    else None
+                                ),
+                                "bridge": (
+                                    earlier.bridge.as_dict() if earlier.bridge is not None else None
+                                ),
+                            },
+                            "frames_new_to_the_confirming_search": len(fresh),
+                            "frames_delivered_after_the_earlier_answer": len(later),
+                        }
+                    unconfirmed += 1
+                    if agreement.compared and agreement.agree:
                         LOG.info(
-                            "tentative frame rejected by the local chain: %s",
-                            "; ".join(decision.refusals),
+                            "an accepted search agreed with the waiting one but held no frame "
+                            "delivered after its answer came back, so it cannot confirm it"
                         )
-                        say_tentative(
-                            f"That frame did not line up with the one before it, so it was not "
-                            f"held: {decision.refusals[0]} Still holding {tentative.frames} "
-                            "frames, none of them in the scan."
+                        worker.progress.emit(
+                            "  an accepted search held no frame delivered after the waiting one's "
+                            "answer, so it cannot confirm it; searching on."
                         )
-                        return
-                    pose = decision.pose
-                else:
-                    pose = Rigid.identity()
+                    else:
+                        LOG.warning(
+                            "two accepted searches did not agree over %d shared frame(s): worst "
+                            "%.2f deg, %.2f apart; neither is used",
+                            agreement.compared,
+                            agreement.worst_degrees,
+                            agreement.worst_distance,
+                        )
+                        worker.progress.emit(
+                            "  two accepted searches put the same held frames in different places "
+                            f"({agreement.worst_degrees:.1f} degrees, "
+                            f"{agreement.worst_distance:.1f} mm apart at worst), so neither joins "
+                            "the scan; searching on."
+                            if agreement.compared
+                            else "  an accepted search held none of the frames the waiting one "
+                            "placed, so it cannot confirm it; searching on."
+                        )
+                candidate = _Acceptance(
+                    result=result,
+                    placements=placements,
+                    held_then=frozenset(tentative.delivery_indices),
+                )
+                return None
 
-                refused = tentative.add(buf, cloud, pose, edge, delivery_index=record.index)
-                if refused:
-                    give_up(refused)
+            def expire_candidate() -> None:
+                """Withdraw a waiting acceptance none of whose frames is still held. NEVER raises.
+
+                A later search can only confirm it by sharing its frames, so
+                once they have all left the held window - slid out, cut, or
+                dropped by a restart - nothing can.
+                """
+                if candidate is None:
                     return
-                if worker.cancelled:
+                held = set(tentative.delivery_indices)
+                if not any(frame in held for frame in candidate.placements):
+                    withdraw_acceptance(
+                        "its frames all left the held frames before a later search confirmed it"
+                    )
+
+            def refusal_contradicts(result: Relocalization, ticket: _SearchTicket | None) -> bool:
+                """Whether a refused search put a waiting acceptance's frames somewhere else.
+
+                A refusal says a gate did not clear; where its best refined
+                placement put the frames it shares with the waiting acceptance
+                is still a measurement. Different - outside the same-placement
+                tolerance - and the waiting acceptance is contradicted and
+                withdrawn; the same, or no placement at all to compare, and
+                it keeps waiting (since 2026-09-30; until then every refusal
+                withdrew it).
+                """
+                if candidate is None or ticket is None:
+                    return False
+                best = result.best
+                if best is None or not best.finite:
+                    return False
+                agreement = placement_agreement(
+                    candidate.placements, ticket.placements(best.transform)
+                )
+                return agreement.compared > 0 and not agreement.agree
+
+            def withdraw_acceptance(why: str) -> bool:
+                """A waiting acceptance was contradicted or can no longer be confirmed: not used.
+
+                Returns whether there was one to withdraw.
+                """
+                nonlocal candidate, unconfirmed
+                if candidate is None:
+                    return False
+                unconfirmed += 1
+                candidate = None
+                LOG.info("an accepted search was not confirmed: %s", why)
+                return True
+
+            def schedule_next_search(ticket: _SearchTicket | None) -> None:
+                """Hold the next search back by what the last one cost.
+
+                At least :data:`RECOVERY_SEARCH_MIN_GAP_S` after it finished, and
+                long enough that searching occupies no more than
+                :data:`RECOVERY_SEARCH_DUTY` of the wall clock. Timed on the
+                search thread itself, so the time it spent queued behind
+                nothing and the time the answer sat waiting to be looked at are
+                not charged to it.
+                """
+                nonlocal next_search_at
+                now = _recovery_clock()
+                started = ticket.started_at if ticket is not None else None
+                ended = ticket.finished_at if ticket is not None else None
+                took = (
+                    max(0.0, ended - started) if started is not None and ended is not None else 0.0
+                )
+                after = ended if ended is not None else now
+                next_search_at = after + max(
+                    RECOVERY_SEARCH_MIN_GAP_S, took * (1.0 / RECOVERY_SEARCH_DUTY - 1.0)
+                )
+
+            def take_answer(result: Relocalization, ticket: _SearchTicket | None) -> None:
+                """What the current piece's live search does with one finished search. NEVER raises.
+
+                The next search is scheduled from what this one cost. A
+                refusal is reported, and withdraws an acceptance waiting to be
+                confirmed only when it puts the frames they share somewhere
+                else. An acceptance joins the piece live only when a later
+                search confirms it (:func:`confirm_acceptance`). An answer is
+                never too old: the frames it places are the piece's own, on
+                disk, in the piece's own coordinates, and they stay where it
+                put them however long the search took.
+                """
+                nonlocal search_reason
+                schedule_next_search(ticket)
+                if piece_bridge is not None or ticket is None:
                     return
-                if tentative.frames < MIN_TENTATIVE_FRAMES:
-                    report_collecting()
-                    return
-                spent = time.monotonic() - tentative.started
-                if tentative.attempts >= MAX_ATTEMPTS or spent > MAX_TENTATIVE_SECONDS:
-                    give_up(
-                        f"Still cannot tell where the object is, after {tentative.attempts} "
-                        f"attempts over {spent:.0f}s."
+                if not result.accepted or result.bridge is None:
+                    reason = result.refusals[0] if result.refusals else "not enough evidence yet"
+                    withdrawn = refusal_contradicts(result, ticket) and withdraw_acceptance(
+                        f"the search after it put the same frames elsewhere ({reason})"
+                    )
+                    search_reason = f"not placed: {reason}"
+                    LOG.info("piece %d search %d refused: %s", piece_number, searches_made, reason)
+                    report_searching(
+                        "A later search put the frames of the placement found before somewhere "
+                        f"else, so it is not used. Last search: {search_reason}"
+                        if withdrawn
+                        else ""
                     )
                     return
-                # Only ever with a NEW frame in the buffer, which is what stops
-                # this from being a loop that re-runs the same failed decision
-                # at the frame rate.
-                tentative.attempts += 1
+                confirmation = confirm_acceptance(result, ticket)
+                if confirmation is not None:
+                    accept_piece_join(result, confirmation, ticket.segment)
+                    return
+                summary = evidence_summary(result)
+                search_reason = (
+                    f"a match was found ({summary}); the piece joins live only if a later search, "
+                    "holding newer frames too, puts the same frames in the same place."
+                )
+                LOG.info(
+                    "piece %d search %d accepted; waiting for confirmation: %s",
+                    piece_number,
+                    searches_made,
+                    summary,
+                )
+                report_searching()
+
+            def maybe_search() -> None:
+                """Start the current piece's next live search if one is due. NEVER raises.
+
+                Due means all of: the piece is not joined and a live search can
+                place it at all; no search is in flight - one at a time, on one
+                thread; at least :data:`~scanner3d.relocalize.MIN_TENTATIVE_FRAMES`
+                of its frames are tracked; at least one has been tracked since
+                the last search started; and the clock has reached what the
+                last search's cost allows (:func:`schedule_next_search`).
+                """
+                nonlocal searches_made, fresh_frames
+                if searching is not None or not piece_searchable():
+                    return
+                if tentative.frames < MIN_TENTATIVE_FRAMES or fresh_frames < 1:
+                    return
+                if _recovery_clock() < next_search_at:
+                    return
+                searches_made += 1
+                fresh_frames = 0
                 start_search()
-                # An answer that is ALREADY here is applied now rather than at
-                # the next frame. There is nothing to wait for in that case, and
-                # a segment that could be published one frame earlier should be;
-                # a search that is genuinely still running is untouched by this
-                # and is picked up when it finishes.
+                # An answer that is already here is used now rather than at the
+                # next frame.
                 take_search_result()
 
-            def on_frame(buf: bytes, _record: FrameRecord) -> None:
-                """Save the frame, then keep the model view honest about it.
+            def commit_frame(buf: bytes, _record: FrameRecord) -> None:
+                """The ordinary route for one delivery: write it, track it, grow the model.
 
-                Never raises, and specifically never raises
-                :class:`Stopped`: this runs between the driver handing a buffer
-                over and ``stream_frames`` handing it back, and an exception here
-                would skip that ``VIDIOC_QBUF`` and leave userspace owning a
-                buffer at teardown - which this hardware answers by
-                re-enumerating. Cancellation is read, not thrown.
-
-                The pause state machine sits at the top of it, before anything
-                is written, because everything below this is what a pause exists
-                to prevent: a paused capture writes no file, moves no count,
-                places no pose and draws no model, and a resumed one does none
-                of those either until the frames it is holding have been placed
-                against the model by evidence.
+                NEVER raises, for the reason ``on_frame`` never does. Taken out
+                of ``on_frame`` on 2026-09-30 so that the frames a Resume or a
+                recovery held after the ones it published can follow them down
+                exactly this route, in order (``follow_published``): every one of
+                them written, counted and tracked by the ordinary tracker under
+                its ordinary gates, as if it had just arrived.
                 """
-                nonlocal kept, refreshed_at, mode, handled_epoch, waiting_to_pause, last_aligned
-                nonlocal tentative_pending, dropped_after_loss
-                tentative_pending = False
-                if tracking_lost:
-                    # Terminal, and checked before anything else this callback
-                    # does. The depth preview is fed from ``on_delivery`` and
-                    # the colour view from the pump, neither of which is on this
-                    # path, and the stream polls for Stop after every re-queue -
-                    # so both stay live and bounded. What stops here is
-                    # everything that would extend a scan that has come apart:
-                    # no frame is written, no count moves, no pose is placed, no
-                    # model or surface is refreshed, and no relocalization is
-                    # started. Pause is disabled in the window rather than
-                    # answered here, because the machinery a pause needs is
-                    # exactly the machinery that has stopped working.
-                    #
-                    # While a recovery is in play the frame goes down the
-                    # TENTATIVE path instead - the same one a resume uses, held
-                    # in the same bounded buffer - and the expensive half of
-                    # that runs in ``after_frame``, once the driver has its
-                    # buffer back. It is still not written, still not counted
-                    # and still not in the model; the only thing that can move
-                    # it into the scan is a published recovery. on_delivery's
-                    # bounded diagnostic copies cannot authorize that step.
-                    if recovering:
-                        tentative_pending = True
-                        return
-                    dropped_after_loss += 1
-                    return
-                paused_now, epoch = control.state()
-                #: A pause that has been asked for and is waiting for a frame it
-                #: can be taken at. The frame in hand is committed as usual, and
-                #: it must NOT be mistaken for a resume by the epoch check
-                #: below - the request has not been answered yet, it has been
-                #: deferred, and answering it here would start a relocalization
-                #: against a pause that never happened.
-                deferring = False
-
-                if paused_now and mode != "paused":
-                    if len(clouds) < MIN_PAUSE_REFERENCE_CLOUDS:
-                        refuse_pause(
-                            epoch,
-                            f"only {len(clouds)} frames have aligned so far, under the "
-                            f"{MIN_PAUSE_REFERENCE_CLOUDS} needed for the scan to recognise "
-                            "the object again after it is moved. Keep scanning, then Pause.",
-                        )
-                        paused_now = False
-                    elif last_aligned != kept - 1:
-                        # The bridge is measured against the last aligned pose
-                        # and RECORDED against the frame immediately before the
-                        # segment, so a pause is only safe where those are the
-                        # same frame. Normally the very next frame is one.
-                        waiting_to_pause += 1
-                        if waiting_to_pause > PAUSE_BOUNDARY_GRACE:
-                            refuse_pause(
-                                epoch,
-                                f"the last {waiting_to_pause} frames would not align, so there "
-                                "is no reliable position to pause from. Hold still until the "
-                                "model is moving again, then Pause.",
-                            )
-                            paused_now = False
-                        else:
-                            deferring = True
-                            say(
-                                "running",
-                                "Pausing at the next frame that aligns - the scan has to know "
-                                "where it is before it can be moved.",
-                                paused=True,
-                            )
-                        # Committed anyway, on both branches. The pause is
-                        # waiting for a frame that ALIGNS, and dropping frames
-                        # while it waits would guarantee there is never another
-                        # one - the wait would then always end in the refusal
-                        # above, which is the opposite of deferring it.
-                        paused_now = False
-                    else:
-                        enter_paused()
-                        return
-                if paused_now:
-                    # Paused, and staying paused. The depth and colour previews
-                    # are fed from ``on_delivery`` and the colour pump, neither
-                    # of which is on this path, so the operator can frame the
-                    # new position with everything still moving.
-                    return
-
-                if not deferring and (
-                    mode == "paused" or (mode == "running" and epoch != handled_epoch)
-                ):
-                    enter_relocalizing(epoch)
-                    journal.retain_recovery(buf, _record)
-                if mode == "relocalizing":
-                    # Nothing else here. The frame is not written, not counted
-                    # and not drawn, and the work of deciding where it belongs
-                    # is handed to ``after_frame`` - which runs once the driver
-                    # has this buffer back, so a global search that takes a
-                    # second costs the device and the previews nothing.
-                    tentative_pending = True
-                    return
-
+                nonlocal kept, last_aligned, piece_written, piece_last_aligned, piece_last_written
+                nonlocal fresh_frames
                 path = current_dir / FRAME_TEMPLATE.format(index=kept)
-                path.write_bytes(buf)
+                try:
+                    path.write_bytes(buf)
+                except OSError as exc:
+                    if session is None:
+                        raise
+                    # Never an OSError out of here while an exposure restore is
+                    # owed: see CaptureFrameNotWritten.
+                    raise CaptureFrameNotWritten(f"{path} could not be written: {exc}") from exc
                 kept += 1
+                piece_written += 1
+                piece_last_written = kept - 1
                 journal.event(
                     "saved",
                     delivery_index=_record.index,
@@ -5770,8 +7035,22 @@ class ScannerWindow(QMainWindow):
                         decision.message(),
                     )
                     return
-                poses.append(decision.pose)
-                clouds.append(cloud)
+                # Into the current piece, in its own coordinates; into the live
+                # model as well once the piece is joined to it - the root piece
+                # always is - and otherwise into the window its live search
+                # reads (since 2026-09-30).
+                piece_clouds.append(cloud)
+                piece_poses.append(decision.pose)
+                piece_frames.append(kept - 1)
+                piece_last_aligned = kept - 1
+                if piece_bridge is not None:
+                    clouds.append(cloud)
+                    poses.append(piece_bridge.compose(decision.pose))
+                    model_frames.append(kept - 1)
+                elif piece_searchable():
+                    tentative.add(b"", cloud, decision.pose, None, delivery_index=kept - 1)
+                    fresh_frames += 1
+                    expire_candidate()
                 placements[decision.origin or ""] = placements.get(decision.origin or "", 0) + 1
                 if decision.origin != ANCHOR_ORIGIN:
                     # Measured from the placement that was actually accepted, so
@@ -5802,75 +7081,147 @@ class ScannerWindow(QMainWindow):
                 # lost until the next multiple comes round.
                 refresh_model()
 
-            def after_frame(buf: bytes, _record: FrameRecord) -> None:
-                """The expensive half of a resume, with the buffer already back.
+            def on_frame(buf: bytes, _record: FrameRecord) -> None:
+                """Save the frame, then keep the model view honest about it.
 
-                NEVER raises, for the same reason ``on_frame`` never does: this
-                runs inside the stream's own loop, and an exception here would
-                unwind through it. It cannot skip a ``VIDIOC_QBUF`` - that has
-                already happened, which is the point of this callback existing -
-                but the stream's cleanup guarantees are still the stream's.
+                Never raises, and specifically never raises
+                :class:`Stopped`: this runs between the driver handing a buffer
+                over and ``stream_frames`` handing it back, and an exception here
+                would skip that ``VIDIOC_QBUF`` and leave userspace owning a
+                buffer at teardown - which this hardware answers by
+                re-enumerating. Cancellation is read, not thrown.
 
-                Nothing in here waits for the global search. A search still
-                running means this frame is skipped: it is not written, not
-                counted and not held, and the depth preview and the Stop poll
-                both carry on at the rate the scanner delivers.
+                The pause state machine sits at the top of it, before anything
+                is written, because everything below this is what a pause exists
+                to prevent: a paused capture writes no file, moves no count,
+                places no pose and draws no model. A resumed one starts the
+                next piece at once (since 2026-09-30): its frames are written
+                and tracked on their own, and join the model only by evidence.
                 """
-                nonlocal tentative_pending
-                if not tentative_pending:
+                nonlocal kept, refreshed_at, mode, handled_epoch, waiting_to_pause, last_aligned
+                nonlocal dropped_after_loss, selected_frames
+                if session is not None and not session.may_keep(_record):
+                    # The delivery the exposure was written on, a settle
+                    # discard, or anything after a write that did not verify:
+                    # exposed at a setting that is not the capture's, so it is
+                    # never written, counted, placed or drawn - exactly as
+                    # ``scanner3d sweep`` never keeps one. Before the pause and
+                    # loss machinery too, so none of them ever sees it.
                     return
-                tentative_pending = False
-                if worker.cancelled or not (recovering or mode == "relocalizing"):
+                # Whatever happens to it next. A search's answer is judged
+                # stale by how many of these arrived after the search began.
+                selected_frames += 1
+                if tracking_lost:
+                    # Only between a loss and the next piece starting - which is
+                    # at once, unless the piece could not be published and the
+                    # capture is stopping (see ``start_piece``). Nothing is
+                    # written into a run that has stopped knowing where it is.
+                    dropped_after_loss += 1
                     return
-                # BEFORE the result is even looked at. The clock is an
-                # acceptance boundary, not a watchdog for a hung search: a
-                # search that comes back accepted after the recovery was allowed
-                # to end must not place a segment, because by then nobody can
-                # say the object is still where that answer says it is. Checking
-                # it only when the future is unfinished would let exactly that
-                # late acceptance through. An already-done future is abandoned
-                # here as readily as a running one - ``abandon_search`` never
-                # waits either way - and its answer reaches nobody.
-                expired = recovery_expired()
-                if expired is not None:
-                    abandon_recovery(expired)
-                    return
-                if not take_search_result():
-                    # A search that is still going is left alone rather than
-                    # waited for: this frame is simply not written, not counted
-                    # and not held, and the deadline above is what ends the
-                    # recovery if the answer never comes.
-                    say_tentative(
-                        f"Still looking for where the object went (attempt "
-                        f"{tentative.attempts} of {MAX_ATTEMPTS}, {tentative.frames} frames "
-                        "held). No scan frames are being written."
-                    )
-                    return
-                # ``take_search_result`` can have ACCEPTED, which puts the
-                # capture back into ordinary running - in which case this frame
-                # belongs to the resumed scan and not to a segment. It is
-                # dropped rather than committed here: committing it would mean
-                # writing a frame from inside the tentative path, and the very
-                # next delivery takes the ordinary route. The same is true of a
-                # recovery that has just been published, and of one that has
-                # just run out of attempts.
-                if not (recovering or mode == "relocalizing"):
-                    return
-                collect_tentative(buf, _record)
+                paused_now, epoch = control.state()
+                #: A pause that has been asked for and is waiting for a frame it
+                #: can be taken at. The frame in hand is committed as usual, and
+                #: it must NOT be mistaken for a resume by the epoch check
+                #: below - the request has not been answered yet, it has been
+                #: deferred, and answering it here would start a relocalization
+                #: against a pause that never happened.
+                deferring = False
 
+                if paused_now and mode != "paused":
+                    if len(piece_clouds) < MIN_PAUSE_REFERENCE_CLOUDS:
+                        refuse_pause(
+                            epoch,
+                            f"only {len(piece_clouds)} frames of this piece have aligned so far, "
+                            f"under the {MIN_PAUSE_REFERENCE_CLOUDS} needed for the piece to be "
+                            "recognised again after the object is moved. Keep scanning, then "
+                            "Pause.",
+                        )
+                        paused_now = False
+                    elif last_aligned != kept - 1:
+                        # The bridge is measured against the last aligned pose
+                        # and RECORDED against the frame immediately before the
+                        # segment, so a pause is only safe where those are the
+                        # same frame. Normally the very next frame is one.
+                        waiting_to_pause += 1
+                        if waiting_to_pause > PAUSE_BOUNDARY_GRACE:
+                            refuse_pause(
+                                epoch,
+                                f"the last {waiting_to_pause} frames would not align, so there "
+                                "is no reliable position to pause from. Hold still until the "
+                                "model is moving again, then Pause.",
+                            )
+                            paused_now = False
+                        else:
+                            deferring = True
+                            say(
+                                "running",
+                                "Pausing at the next frame that aligns - the scan has to know "
+                                "where it is before it can be moved.",
+                                paused=True,
+                            )
+                        # Committed anyway, on both branches. The pause is
+                        # waiting for a frame that ALIGNS, and dropping frames
+                        # while it waits would guarantee there is never another
+                        # one - the wait would then always end in the refusal
+                        # above, which is the opposite of deferring it.
+                        paused_now = False
+                    else:
+                        enter_paused()
+                        return
+                if paused_now:
+                    # Paused, and staying paused. The depth and colour previews
+                    # are fed from ``on_delivery`` and the colour pump, neither
+                    # of which is on this path, so the operator can frame the
+                    # new position with everything still moving.
+                    return
+
+                # Since 2026-09-30 a Resume starts the next piece AT ONCE: this
+                # very frame is its first, written and tracked below by a fresh
+                # tracker anchored on it. Nothing is held, and nothing waits on
+                # a search.
+                if (
+                    not deferring
+                    and (mode == "paused" or (mode == "running" and epoch != handled_epoch))
+                    and not start_piece("resume", epoch=epoch)
+                ):
+                    return
+
+                commit_frame(buf, _record)
+
+            def after_frame(buf: bytes, _record: FrameRecord) -> None:
+                """The current piece's live search, with the buffer already back. NEVER raises.
+
+                Nothing in here waits for the search: a finished one is
+                applied, and the next is started if one is due. Every frame was
+                already written and tracked in ``on_frame``.
+                """
+                if worker.cancelled or mode != "running" or piece_bridge is not None:
+                    return
+                if take_search_result():
+                    maybe_search()
+
+            metadata: dict[str, object] = dict(
+                serial=serial,
+                frames_requested=frames,
+                decimate=decimate,
+                hold_cadence=hold_cadence,
+                backend_requested=backend,
+                depth_band=band.as_dict(),
+                device_settings_readback=None,
+                gpu_runtime_notes=list(gpu_runtime_notes),
+            )
+            if session is not None:
+                # The journal still holds no readback of its own; this says
+                # which exposure its deliveries were taken at, and where the
+                # readbacks that establish it are.
+                metadata["depth_exposure"] = dict(
+                    requested_us=session.exposure_us,
+                    baseline_readback=session.baseline,
+                    readbacks_in=EXPOSURE_RECORD_NAME,
+                    settle_deliveries_journaled_as="exposure_settle",
+                )
             journal = CaptureEvidence(
-                target,
-                dict(
-                    serial=serial,
-                    frames_requested=frames,
-                    decimate=decimate,
-                    hold_cadence=hold_cadence,
-                    backend_requested=backend,
-                    depth_band=band.as_dict(),
-                    device_settings_readback=None,
-                    gpu_runtime_notes=list(gpu_runtime_notes),
-                ),
-                lambda line: worker.progress.emit("\n" + line),
+                target, metadata, lambda line: worker.progress.emit("\n" + line)
             )
             stream_returned = False
             try:
@@ -5883,6 +7234,7 @@ class ScannerWindow(QMainWindow):
                     duration_s=900.0,
                     after_frame=after_frame,
                     on_delivery=on_delivery,
+                    exposure=session,
                 )
                 stream_returned = True
                 journal.event("stream", summary=result.as_dict())
@@ -5898,12 +7250,17 @@ class ScannerWindow(QMainWindow):
                     # Never after Stop/loss; refresh_model checks cancellation.
                     refresh_model(force=True)
             finally:
+                # The last piece ends with the capture, and says so - but only in
+                # a capture scanned in pieces, so one that never was is byte for
+                # byte what it always was.
+                if piece_number > 1:
+                    end_piece()
                 journal.event("gpu_runtime", notes=gpu_runtime_notes)
                 journal.close(
                     stream_returned=stream_returned,
                     tracking_lost=tracking_lost,
                     mode=mode,
-                    recovering=recovering,
+                    recovering=False,
                     scan_frames_written=kept,
                 )
                 if model_builder is not None:
@@ -5979,6 +7336,18 @@ class ScannerWindow(QMainWindow):
             # operator pressed nothing; routing this to the quiet "stopped"
             # outcome would file the one failure that must never be quiet under
             # the one ending that says nothing at all.
+            #
+            # An exposure the scanner did not read back stopped the stream the
+            # same way, through ``should_stop``, and is the same kind of
+            # ending: a failure the operator must be told about, never a
+            # quiet "stopped". The restore it is owed happens in the job's
+            # ``finally`` either way.
+            if session is not None and session.abort_reason is not None:
+                raise DepthExposureNotVerified(
+                    f"the scanner did not take the {session.exposure_us / 1000:g} ms depth "
+                    f"exposure ({session.abort_reason}), so the capture stopped at once and no "
+                    "frame was kept. Whether the 20 ms restore read back is in the report."
+                )
             if loss_failure is not None:
                 raise loss_failure
             if result.stopped_early and result.stop_reason == CALLER_STOP_REASON:
@@ -6032,24 +7401,18 @@ class ScannerWindow(QMainWindow):
         self._busy(False)
         interrupted = self._consume_preview_interrupted()
         self._finish_progress()
-        # A capture can reach its full frame count with tracking already lost -
-        # the 2026-08-28 sweep ran on for another 120-odd frames. Ending it with
-        # "press Reconstruct" would be the same silent lie in the last sentence
-        # of the run, so the loss owns this ending too.
+        # A capture can reach its full frame count with tracking still lost -
+        # the 2026-08-28 sweep ran on for another 120-odd frames, and since
+        # 2026-09-24 a recovery that never found the object runs on until the
+        # count or the duration ends it. An ordinary "Captured N frames" would
+        # say nothing about the loss, so the loss owns this ending too: what
+        # will reconstruct, what was left out, and where the evidence is.
         if self._tracking_loss is not None:
-            self._finish_project(frames=None, stopped=False, tracking_lost=True)
-            self._log(_tracking_loss_epilogue(self._capture_dir, "\nThe capture ended."))
-            self._replace_scan_statuses(
-                ScanStatus(
-                    source=SCAN_STATUS_CAPTURE_SOURCE,
-                    title="SCAN FAILED — TRACKING LOST",
-                    summary="The model is frozen at the last frame that aligned.",
-                    action="Start a new scan; this folder cannot be reconstructed.",
-                    severity="error",
-                    priority=100,
-                    detail=self._tracking_loss,
-                )
-            )
+            counts = _frame_counts(self._capture_dir)
+            self._finish_project(frames=counts.frames or None, stopped=False, tracking_lost=True)
+            self._log(_tracking_loss_epilogue(self._capture_dir, "\nThe capture ended.", counts))
+            self._replace_scan_statuses(_lost_ending_status(counts, self._tracking_loss))
+            ScannerWindow._report_depth_exposure_ending(self)
             return
         counts = _frame_counts(self._capture_dir)
         self._finish_project(frames=counts.frames, stopped=False)
@@ -6061,6 +7424,8 @@ class ScannerWindow(QMainWindow):
         excluded = _excluded_note(counts)
         if excluded:
             self._log(excluded)
+        if _pieces_note(counts):
+            self._log(_pieces_note(counts))
         # Said out loud only when it happened. The stream drops a buffer the
         # device delivered short of a whole frame, which is the right thing to
         # do with it and is also invisible from here: the folder simply holds
@@ -6084,6 +7449,20 @@ class ScannerWindow(QMainWindow):
                 priority=20,
             )
         )
+        ScannerWindow._report_depth_exposure_ending(self)
+
+    def _report_depth_exposure_ending(self) -> None:
+        """The exposure's part of a capture ending that is not a failure. GUI THREAD.
+
+        Last, after the ending has replaced the status card, so the banner's
+        own status outranks the ending's words; and with a dialog, because a
+        completed or stopped capture raises none of its own and a replug is
+        not a thing to find out about later. A failed capture folds the same
+        sentence into its own dialog instead - see :meth:`_fail`.
+        """
+        unrestored = ScannerWindow._end_depth_exposure(self)
+        if unrestored is not None:
+            QMessageBox.critical(self, "3D Scanner", unrestored)
 
     # -- reconstruct -------------------------------------------------------
     def _start_reconstruct(self) -> None:
@@ -6170,12 +7549,30 @@ class ScannerWindow(QMainWindow):
             # return neither.
             sequence = read_capture_sequence(frames_dir)
             paths = sequence.paths
-            boundaries = sequence.boundaries()
+            # Scanned in pieces (since 2026-09-30) - any segment at all, a
+            # legacy pause or recovery boundary included: each piece is
+            # registered on its own and joined by evidence (scanner3d.pieces),
+            # and a join recorded during the capture is re-checked, never
+            # simply used. One piece is the sweep it always was.
+            pieces = sequence.as_pieces()
+            in_pieces = len(pieces) > 1
+            boundaries = () if in_pieces else sequence.boundaries()
             if boundaries:
                 worker.progress.emit(
                     f"  {len(boundaries)} recorded relocalization bridge(s) in this capture; "
                     "those pairs are placed from their records rather than aligned."
                 )
+            if in_pieces:
+                worker.progress.emit(
+                    f"  scanned in {len(pieces)} pieces; each is registered on its own and the "
+                    "pieces are joined by evidence - a piece that cannot be placed safely is "
+                    "left out and named."
+                )
+            # The reader's own account of a capture that lost tracking: which
+            # frames are on disk and not in the scan, and a loss it ended in.
+            if sequence.excluded:
+                for limitation in sequence.limitations:
+                    worker.progress.emit(f"  capture: {limitation}")
             # The raw bytes are kept beside the thinned cloud, not re-read
             # later: the export fuses its final surface from the FULL-resolution
             # frames and registers from the thinned ones, and reading each file
@@ -6234,28 +7631,59 @@ class ScannerWindow(QMainWindow):
             # registers far better as that than as a chain of frames
             # (scanner3d.turntable). Tried first; a capture whose frames
             # never repeat is not one, and the chain is used as before.
+            #
+            # Not for a capture with recorded bridges: the model takes none,
+            # and would place the frames either side of a reposition about
+            # one axis as though nothing had moved. A scan made in pieces is
+            # registered frame by frame, through its bridges.
             turntable: TurntableRegistration | None = None
-            try:
-                turntable = register_turntable(
-                    clouds,
-                    raws=raw_frames,
-                    depth_scale=depth_scale,
-                    times=capture_frame_times(paths, project_path),
-                    backend=backend,
-                    on_progress=report_progress,
-                )
-            except TurntableNotDetected as exc:
-                report_progress(f"registering frame by frame: {exc}")
-            except TurntableUnusable as exc:
+            if in_pieces:
                 report_progress(
-                    f"registering frame by frame; the turntable model was refused: {exc}"
+                    f"registering piece by piece: this capture was scanned in {len(pieces)} "
+                    "pieces, and one turntable axis cannot describe a reposition"
                 )
+            elif boundaries:
+                report_progress(
+                    f"registering frame by frame: this capture has {len(boundaries)} recorded "
+                    "relocalization bridge(s) - it was paused and repositioned, or recovered "
+                    "from a tracking loss - and one turntable axis cannot describe a "
+                    "reposition, so the recorded bridges are used instead"
+                )
+            else:
+                try:
+                    turntable = register_turntable(
+                        clouds,
+                        raws=raw_frames,
+                        depth_scale=depth_scale,
+                        times=capture_frame_times(paths, project_path),
+                        backend=backend,
+                        on_progress=report_progress,
+                    )
+                except TurntableNotDetected as exc:
+                    report_progress(f"registering frame by frame: {exc}")
+                except TurntableUnusable as exc:
+                    report_progress(
+                        f"registering frame by frame; the turntable model was refused: {exc}"
+                    )
             registration_record: dict[str, object] = (
                 turntable.as_dict() if turntable is not None else {"registration": "frame-by-frame"}
             )
             if turntable is not None:
                 result = turntable.as_reconstruction()
                 report_progress(turntable.statement())
+            elif in_pieces:
+                from scanner3d.pieces import assemble_capture
+
+                registration_record["registration"] = "pieces"
+                result = assemble_capture(
+                    sequence,
+                    clouds,
+                    backend=backend,
+                    workers=workers,
+                    on_progress=report_progress,
+                )
+                for piece in result.pieces:
+                    report_progress(f"  {piece.get('statement', '')}")
             else:
                 result = reconstruct_sweep(
                     clouds,
@@ -6264,12 +7692,35 @@ class ScannerWindow(QMainWindow):
                     bridges=boundaries,
                     on_progress=report_progress,
                 )
+                if result.joint_refinement is not None:
+                    registration_record["joint_refinement"] = result.joint_refinement.as_dict()
+                if result.dropped:
+                    registration_record["placed_frames"] = len(result.poses)
+                    registration_record["dropped_frames"] = [
+                        {
+                            "frame": item.frame,
+                            "path": str(paths[item.frame]),
+                            "failure_type": item.failure_type,
+                            "message": item.message,
+                        }
+                        for item in result.dropped
+                    ]
+                    report_progress(result.placement_statement())
+            # The frames the poses belong to. A frame the registration could
+            # not place has no pose, and nothing below - the coherence check,
+            # the fusion, the export, the model panel - uses it.
+            positions = result.positions
+            clouds = [clouds[index] for index in positions]
+            fusion_frames = [fusion_frames[index] for index in positions]
+            raw_frames = [frame.raw for frame in fusion_frames]
+            if result.dropped:
+                fusion = FusionMaskSummary.of(fusion_frames)
             # Judged by the images themselves, and said before the export:
             # closure is scored on the constraints the optimiser was given, so
             # a trajectory bent between them reads as healthy there. See
             # scanner3d.coherence.
             coherence = check_coherence(
-                [frame.raw for frame in fusion_frames],
+                raw_frames,
                 list(result.poses),
                 intrinsics=intrinsics,
                 depth_scale=depth_scale,
@@ -6278,8 +7729,9 @@ class ScannerWindow(QMainWindow):
             report_progress(f"coherence: {coherence.statement()}")
             report_progress(
                 "exporting the registered cloud from the filtered points, and a mesh fused "
-                f"from all {len(raw_frames)} full-resolution frames, "
-                f"{fusion.masked_frames} of them with a proved support band masked out"
+                f"from all {len(raw_frames)} full-resolution frames"
+                + (" that were placed" if result.dropped else "")
+                + f", {fusion.masked_frames} of them with a proved support band masked out"
             )
             # Every frame and every point that was registered, into a folder of
             # its own. This happens BEFORE the model reaches the screen: a
@@ -6366,7 +7818,7 @@ class ScannerWindow(QMainWindow):
                     newest=np.zeros(len(points), dtype=bool),
                     well_covered=well_covered,
                     aligned=len(clouds),
-                    saved=len(clouds),
+                    saved=len(paths),
                     sampled=len(clouds),
                     note="registered -",
                     # A different object from whatever was on screen: every
@@ -6438,6 +7890,14 @@ class ScannerWindow(QMainWindow):
         chained = getattr(registration, "chained_score", None)
         self._log("")
         self._log(f"frames {getattr(registration, 'frames', '?')}")
+        # Each piece of a capture scanned in pieces, and what became of it:
+        # the anchor, joined live, joined offline, or left out and why.
+        for piece in getattr(registration, "pieces", ()) or ():
+            self._log(f"  {piece.get('statement', '')}")
+        placement = getattr(registration, "placement_statement", None)
+        if getattr(registration, "dropped", ()) and callable(placement):
+            # Before any score: every number below describes the placed frames.
+            self._log(str(placement()))
         self._log(f"revisited viewpoints found: {getattr(registration, 'revisits_found', 0)}")
         # Said where the score is said, because it is part of reading it: those
         # seams were not measured by this run, and the limitations below name
@@ -6449,7 +7909,12 @@ class ScannerWindow(QMainWindow):
                 "were placed from the evidence saved during the capture, not aligned here."
             )
         if optimised is None or chained is None:
-            self._log("\nNOT SCORED, and not corrected.")
+            joint = getattr(registration, "joint_refinement", None)
+            self._log(
+                "\nNOT SCORED by held-out closure; corrected by the joint refinement only."
+                if getattr(joint, "adopted", False)
+                else "\nNOT SCORED, and not corrected."
+            )
             self._log(
                 "Too few revisited viewpoints. Without somewhere the scanner returned to, a "
                 "drifting scan cannot be caught, so no number here would mean anything. "
@@ -6505,17 +7970,39 @@ class ScannerWindow(QMainWindow):
         forever either.
         """
         LOG.info("window closing, stopping workers")
-        for worker in (self._preview_worker, self._worker, self._previous_stream):
-            if worker is not None and worker.isRunning():
-                worker.cancel()
-        for worker in (self._preview_worker, self._worker, self._previous_stream):
-            if worker is not None and worker.isRunning():
-                worker.wait(4000)
+        ScannerWindow._stop_workers(self)
         LOG.info("workers stopped")
         # The window is going: whatever run was on screen ends with it, and a
         # frame still queued from it must not reach a torn-down panel.
         self._end_depth_run()
         super().closeEvent(event)  # type: ignore[arg-type]
+
+    def _stop_workers(self) -> None:
+        """Cancel every worker, then wait for each, boundedly. GUI THREAD, on close.
+
+        A capture holding a shorter exposure owes the scanner its 20 ms, and
+        the process going away mid-restore is the one ending that cannot finish
+        it. So that one worker is given long enough to - the stop, the restore
+        in the stream, the quiet boundary and the final readback - and every
+        other gets the four seconds it always had. Still bounded: a worker
+        that will not stop must not hold the window open forever.
+        """
+        workers = (self._preview_worker, self._worker, self._previous_stream)
+        for worker in workers:
+            if worker is not None and worker.isRunning():
+                worker.cancel()
+        restoring = getattr(self, "_exposure_session", None) is not None
+        for worker in workers:
+            if worker is not None and worker.isRunning():
+                owes = restoring and worker is self._worker
+                if owes:
+                    LOG.info("waiting for the capture to put the scanner's 20 ms exposure back")
+                worker.wait(EXPOSURE_CLOSE_WAIT_MS if owes else 4000)
+                if owes and worker.isRunning():
+                    LOG.error(
+                        "the window closed before the capture could put the scanner's exposure "
+                        "back; unplug the scanner and plug it back in before the next capture"
+                    )
 
 
 def main(argv: list[str] | None = None) -> int:

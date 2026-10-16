@@ -238,6 +238,8 @@ def replay(capture: Path, *, limit: int | None) -> dict[str, object]:
         )
         return report
     registered_s = time.perf_counter() - started
+    # The frames the poses belong to: a frame the registration left out has none.
+    clouds = [clouds[index] for index in result.positions]
 
     poses, pose_failures = pose_evidence(clouds, result.poses)
     coverage, coverage_failures = coverage_evidence(clouds, result.poses)

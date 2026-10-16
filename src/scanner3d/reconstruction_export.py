@@ -994,8 +994,9 @@ def _ensure_registration_describes(
 ) -> None:
     """Refuse unless ``registration`` is a record OF ``poses``, pose by pose.
 
-    Three claims, in the order that makes the message most useful: the frame
-    count the manifest publishes, the length of the pose sequence the
+    Three claims, in the order that makes the message most useful: the count of
+    PLACED frames the manifest publishes - every frame offered, less the ones
+    the registration left out - the length of the pose sequence the
     registration carries, and then every pose in it against the sequence that is
     actually about to be fused. The first difference is named by index, because
     "the record disagrees" over a hundred-frame sweep is a question about which
@@ -1004,9 +1005,15 @@ def _ensure_registration_describes(
 
     Raises :class:`RegistrationMismatch` and touches nothing.
     """
-    if registration.frames != len(poses):
+    placed = registration.frames - len(registration.dropped)
+    if placed != len(poses):
+        left_out = (
+            f" ({registration.frames} offered, {len(registration.dropped)} left out)"
+            if registration.dropped
+            else ""
+        )
         raise RegistrationMismatch(
-            f"the registration record says {registration.frames} frames and {len(poses)} poses "
+            f"the registration record says {placed} frames{left_out} and {len(poses)} poses "
             "were offered to fuse; the record published beside this geometry would then count "
             "frames that were never placed. Nothing was exported"
         )

@@ -156,3 +156,14 @@ report names the deprojection it used. What this does not do: check that the
 capture was taken by that unit (a capture records no serial), touch the factory
 record or anything on the device, or claim a residual smaller than the +0.03% to
 +0.17% the ball itself shows after correction, which grows with range.
+
+## 2026-09-16: the correction through the registration pipeline
+
+The cue ball fused through the frame-by-frame chain on the two 2026-09-11
+turntable captures reads 57.415 mm (+0.26%) and 57.603 mm (+0.59%) corrected,
+against the owner's 0.2 mm + 0.3% tolerance (0.372 mm on this ball): inside on
+both, and fusion inflates a sphere rather than shrinking it. The correction
+therefore cannot account for the fused platform's 0.66/0.57 mm width shortfall,
+which lies along axes the correction moves by 0.15%. Details, the registration
+scatter and what was not tested (the turntable model, on a full-turn ball
+capture) are in [cue-ball-fused-20260916.md](cue-ball-fused-20260916.md).

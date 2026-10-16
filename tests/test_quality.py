@@ -1250,3 +1250,52 @@ def test_the_replay_tier_refuses_a_capture_directory_that_is_not_one(tmp_path):
             require_integrity=False,
             require_bridge_pass=False,
         )
+
+
+def _searched_record(
+    *, contradicted: float = 0.0, leader_misfit: float = 1.10, rival_misfit: float = 2.40
+) -> dict[str, object]:
+    """The healthy record as the feature search (2026-09-28) would have written it.
+
+    Its ``search`` block says the feature search ranked the starts, and each
+    candidate carries the misfit its start was ranked by: by default the
+    winner's start was the search's leader.
+    """
+    record = json.loads(json.dumps(_healthy_record()))
+    record["search"] = {
+        "method": "local features and principal frames, settled, ranked by misfit",
+        "feature_search_ran": True,
+        "best_misfit": min(leader_misfit, rival_misfit),
+        "best_contradicted": contradicted,
+    }
+    record["candidates"][0]["search_misfit"] = leader_misfit
+    record["candidates"][1]["search_misfit"] = rival_misfit
+    return record
+
+
+def test_the_audit_reapplies_the_feature_search_gates_to_a_record_that_ran_it():
+    """Since 2026-09-28: the free-space gate, and the leader having to win the refinement.
+
+    Neither applies to a record the feature search did not rank - every record
+    before that date - which the healthy record above already shows.
+    """
+    audit = quality.audit_bridge_record(_searched_record(), name="searched", source="tests")
+    assert audit.refusals == ()
+
+    contradicted = quality.audit_bridge_record(
+        _searched_record(contradicted=0.05), name="contradicted", source="tests"
+    )
+    assert len(contradicted.refusals) == 1
+    assert "saw through" in contradicted.refusals[0]
+
+    # The rival's start was the search's leader, the winner's was not.
+    elsewhere = quality.audit_bridge_record(
+        _searched_record(leader_misfit=2.40, rival_misfit=1.10), name="elsewhere", source="tests"
+    )
+    assert len(elsewhere.refusals) == 1
+    assert "not the placement the search ranked first" in elsewhere.refusals[0]
+
+    unrefined = _searched_record()
+    unrefined["search"]["best_misfit"] = 0.50  # a leader no recorded candidate came from
+    audit = quality.audit_bridge_record(unrefined, name="unrefined", source="tests")
+    assert audit.refusals == ("the placement the search ranked first was not refined",)

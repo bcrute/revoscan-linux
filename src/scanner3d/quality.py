@@ -106,12 +106,14 @@ from scanner3d.geometry import Point, Rigid, distance, dot
 from scanner3d.multiview import AMBIGUITY_MARGIN
 from scanner3d.pipeline import NOISE_FLOOR
 from scanner3d.relocalize import (
+    MAX_CONTRADICTED,
     MIN_FRAME_OVERLAP,
     MIN_MATCHED_FRACTION,
     MIN_OVERLAP,
     MIN_USED_FRACTION,
     RESIDUAL_MULTIPLE,
     RUNNER_UP_MARGIN,
+    same_placement,
     thresholds,
 )
 from scanner3d.validation import fit_plane
@@ -1307,6 +1309,66 @@ def _record_overlaps(evidence: Mapping[str, object], what: str) -> tuple[float, 
     return tuple(overlaps)
 
 
+def _record_rigid(entry: Mapping[str, object], what: str) -> Rigid:
+    transform = _record_mapping(entry, "transform", what)
+    rotation = transform.get("rotation")
+    translation = transform.get("translation")
+    try:
+        if not isinstance(rotation, Sequence) or not isinstance(translation, Sequence):
+            raise TypeError("rotation and translation have to be lists")
+        rows = [[float(value) for value in row] for row in rotation]
+        shift = [float(value) for value in translation]
+        if len(rows) != 3 or any(len(row) != 3 for row in rows) or len(shift) != 3:
+            raise ValueError("a rigid transform is a 3 x 3 rotation and a 3-vector")
+        return Rigid.of(
+            (
+                (rows[0][0], rows[0][1], rows[0][2]),
+                (rows[1][0], rows[1][1], rows[1][2]),
+                (rows[2][0], rows[2][1], rows[2][2]),
+            ),
+            (shift[0], shift[1], shift[2]),
+        )
+    except (TypeError, ValueError, ScannerError) as exc:
+        raise BridgeRecordUnusable(f"{what}: a candidate's transform is unusable ({exc})") from exc
+
+
+def _feature_search_refusals(
+    evidence: Mapping[str, object],
+    candidates: Sequence[Mapping[str, object]],
+    winner: Mapping[str, object],
+    what: str,
+) -> list[str]:
+    """The two gates a record ranked by the feature search was also held to.
+
+    Since 2026-09-28 (see :mod:`scanner3d.relocalize`): the search's best
+    placement may put at most ``MAX_CONTRADICTED`` of the held frames where the
+    model's own cameras saw through, and the refinement's winner has to be the
+    placement the search ranked first. A record from before then carries no
+    ``search`` block, or one that says the feature search did not run, and
+    neither gate applies to it.
+    """
+    search = evidence.get("search")
+    if not isinstance(search, Mapping) or search.get("feature_search_ran") is not True:
+        return []
+    refusals: list[str] = []
+    contradicted = _record_float(search, "best_contradicted", what)
+    if contradicted > MAX_CONTRADICTED:
+        refusals.append(
+            f"the search's best placement put {contradicted:.1%} of the held frames where the "
+            f"model's cameras saw through, over the {MAX_CONTRADICTED:.0%} gate"
+        )
+    best = _record_float(search, "best_misfit", what)
+    ranked = [entry for entry in candidates if isinstance(entry.get("search_misfit"), int | float)]
+    leader = min(
+        ranked, key=lambda entry: _record_float(entry, "search_misfit", what), default=None
+    )
+    if leader is None or _record_float(leader, "search_misfit", what) > best + 1e-12:
+        refusals.append("the placement the search ranked first was not refined")
+    elif not same_placement(_record_rigid(winner, what), _record_rigid(leader, what)):
+        refusals.append("the refinement's best fit is not the placement the search ranked first")
+    return refusals
+
+
 @dataclass(frozen=True, slots=True)
 class BridgeAudit:
     """A recorded relocalization bridge, re-judged under CURRENT policy.
@@ -1504,6 +1566,7 @@ def audit_bridge_record(
             f"{len(thin)} of the {len(frame_overlaps)} recorded frames overlap the model by less "
             f"than {MIN_FRAME_OVERLAP} (worst {min(frame_overlaps):.2f})"
         )
+    refusals.extend(_feature_search_refusals(evidence, candidates, winner, what))
 
     return BridgeAudit(
         name=name,

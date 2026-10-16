@@ -118,7 +118,7 @@ from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
 from functools import lru_cache
-from typing import Final
+from typing import Any, Final
 
 from scanner3d.compute import PYTHON_BACKEND, ComputeBackend
 from scanner3d.compute import select_backend as _select_compute_backend
@@ -218,6 +218,24 @@ class IcpPlaneGeometryUnusable(IcpPlaneNotAllowed):
     free to drift in whichever direction the data does not constrain - a
     single flat panel is the textbook example, see the module docstring.
     """
+
+
+#: numpy, once imported: see :func:`_np`.
+_NUMPY: list[Any] = []
+
+
+def _np() -> Any:
+    """numpy, imported on first use, for helpers called thousands of times a search.
+
+    This module still imports without numpy. A function-level ``import`` of a
+    module already imported is cheap on its own, but the desktop window's
+    Qt bindings wrap the import machinery, and there it costs microseconds.
+    """
+    if not _NUMPY:
+        import numpy
+
+        _NUMPY.append(numpy)
+    return _NUMPY[0]
 
 
 # --- cloud validation -----------------------------------------------------------
@@ -731,12 +749,30 @@ def _solve_point_to_plane(
     if accelerated and rows:
         import numpy as np
 
-        values = np.asarray(rows, dtype=np.float64)
-        products = values[:, :, None] * values[:, None, :]
-        # Sequential accumulation, NOT BLAS or np.sum's pairwise reduction:
-        # preserve the reference's addition order and therefore its poses.
-        matrix = np.add.accumulate(products, axis=0)[-1].tolist()
-        rhs = np.add.accumulate(-values * np.asarray(residuals)[:, None], axis=0)[-1].tolist()
+        matrix, rhs = _accumulate_system(
+            np.asarray(rows, dtype=np.float64), np.asarray(residuals, dtype=np.float64)
+        )
+    return _step(matrix, rhs, current)
+
+
+def _accumulate_system(values: Any, residuals: Any) -> tuple[list[list[float]], list[float]]:
+    """The accelerated backends' normal equations from ``(K, 6)`` rows and ``(K,)`` residuals.
+
+    Sequential accumulation, NOT BLAS or np.sum's pairwise reduction: preserve
+    the reference's addition order and therefore its poses. Shared by
+    :func:`_solve_point_to_plane` and :func:`_iterate_arrays`, so the two can
+    never accumulate differently.
+    """
+    np = _np()
+
+    products = values[:, :, None] * values[:, None, :]
+    matrix = np.add.accumulate(products, axis=0)[-1].tolist()
+    rhs = np.add.accumulate(-values * residuals[:, None], axis=0)[-1].tolist()
+    return matrix, rhs
+
+
+def _step(matrix: list[list[float]], rhs: list[float], current: Rigid) -> Rigid:
+    """Solve the 6x6 system and compose the correction onto ``current``."""
     solution = _solve_6x6(matrix, rhs)
     e = (solution[0], solution[1], solution[2])
     t = (solution[3], solution[4], solution[5])
@@ -920,6 +956,151 @@ def _iterate(
     )
 
 
+def _row_sums(first: Any, second: Any, third: Any) -> list[float]:
+    """``math.fsum((first[i], second[i], third[i]))`` for every row ``i``.
+
+    :func:`scanner3d.geometry.dot`'s own sum, over the same three products it
+    sums: the one reduction here that is not plain IEEE arithmetic, done by the
+    same function on the same values, so it is the same number.
+    """
+    return list(map(math.fsum, zip(first.tolist(), second.tolist(), third.tolist(), strict=True)))
+
+
+def _apply_rows(transform: Rigid, source: Any) -> tuple[Any, Any, Any]:
+    """:meth:`~scanner3d.geometry.Rigid.apply` over ``(K, 3)`` rows, column by column.
+
+    The same expression as the tuple version, ``r00*x + r01*y + r02*z + t0``
+    evaluated left to right, one IEEE operation at a time: numpy's elementwise
+    multiply and add round exactly as Python's float operators do, and nothing
+    here is fused or reassociated.
+    """
+    r, t = transform.rotation, transform.translation
+    x, y, z = source[:, 0], source[:, 1], source[:, 2]
+    return (
+        r[0][0] * x + r[0][1] * y + r[0][2] * z + t[0],
+        r[1][0] * x + r[1][1] * y + r[1][2] * z + t[1],
+        r[2][0] * x + r[2][1] * y + r[2][2] * z + t[2],
+    )
+
+
+def _rows_and_residuals(source: Any, target: Any, normals: Any, current: Rigid) -> tuple[Any, Any]:
+    """:func:`_solve_point_to_plane`'s rows ``(p x n, n)`` and residuals ``n . (p - q)``."""
+    np = _np()
+
+    p0, p1, p2 = _apply_rows(current, source)
+    n0, n1, n2 = normals[:, 0], normals[:, 1], normals[:, 2]
+    values = np.empty((len(source), 6), dtype=np.float64)
+    # geometry.cross(p, n), component by component.
+    values[:, 0] = p1 * n2 - p2 * n1
+    values[:, 1] = p2 * n0 - p0 * n2
+    values[:, 2] = p0 * n1 - p1 * n0
+    values[:, 3:] = normals
+    residuals = _row_sums(
+        n0 * (p0 - target[:, 0]), n1 * (p1 - target[:, 1]), n2 * (p2 - target[:, 2])
+    )
+    return values, np.asarray(residuals, dtype=np.float64)
+
+
+def _rmse_rows(source: Any, target: Any, normals: Any, transform: Rigid) -> float:
+    """:func:`_point_to_plane_rmse` over rows: each residual squared by ``**``, then fsum."""
+    p0, p1, p2 = _apply_rows(transform, source)
+    residuals = _row_sums(
+        normals[:, 0] * (p0 - target[:, 0]),
+        normals[:, 1] * (p1 - target[:, 1]),
+        normals[:, 2] * (p2 - target[:, 2]),
+    )
+    if not residuals:
+        return math.inf
+    # ``pow(r, 2)`` is ``r ** 2``: the same float power, not a multiplication,
+    # because that is what the tuple version computes.
+    total = math.fsum(map(pow, residuals, itertools.repeat(2)))
+    return math.sqrt(total / len(residuals))
+
+
+def _iterate_arrays(prepared: PreparedPointToPlane, initial: Rigid) -> _FitPlane:
+    """:func:`_iterate` with :func:`_correspond_via_backend` on the scipy backend, over arrays.
+
+    Every number is the one the tuple version computes, by the same operation
+    on the same values - which is what lets :mod:`scanner3d.relocalize` use it
+    without a single decision moving:
+
+    - the source is moved by the numpy backend's own ``points @ R.T + t``, on
+      an array of the same shape and values, and queried against a KD-tree
+      built from the same points in the same order with the same bound;
+    - pairs are the hits in source order, sorted by distance with a STABLE
+      sort, as ``list.sort`` sorts them, and trimmed by :func:`kept_count`;
+    - each pair's row and residual are computed by :func:`_rows_and_residuals`
+      (the tuple arithmetic, column by column, and :func:`math.fsum` for each
+      dot product), accumulated by the same :func:`_accumulate_system` and
+      solved by the same :func:`_step`;
+    - the residual is :func:`_point_to_plane_rmse`'s: fsum of each residual
+      squared by the float power ``**``.
+
+    ``tests/test_icp_plane.py`` holds it to that, bit for bit, against
+    :func:`icp_point_to_plane`.
+    """
+    import numpy as np
+
+    from scanner3d.compute import _PARALLEL_QUERY_MIN_POINTS
+
+    source, points, normals, tree, miss = prepared.arrays()
+    count = len(source)
+    workers = 1 if count < _PARALLEL_QUERY_MIN_POINTS else -1
+    gate = prepared.gate
+    threshold = prepared.tolerance * prepared.extent
+    transform = initial
+    rmse = math.inf
+    previous: float | None = None
+    correspondences = trimmed = rejected = 0
+    trim_distance = gate
+    converged = False
+    iterations = 0
+    for iterations in range(1, prepared.max_iterations + 1):
+        rotation = np.asarray(transform.rotation, dtype=np.float64)
+        translation = np.asarray(transform.translation, dtype=np.float64)
+        moved = source @ rotation.T + translation
+        distances, indices = tree.query(moved, k=1, distance_upper_bound=gate, workers=workers)
+        found = np.flatnonzero((indices != miss) & np.isfinite(distances))
+        rejected = count - len(found)
+        if len(found) < 6:
+            raise IcpPlaneCorrespondencesInsufficient(
+                f"only {len(found)} of {len(found) + rejected} source points found a "
+                f"normal-bearing partner inside the correspondence gate at iteration "
+                f"{iterations}; six pairs are the floor a 6-DOF linearised solve needs even "
+                "before the singularity guard has a say"
+            )
+        distance = distances[found]
+        order = np.argsort(distance, kind="stable")
+        keep = min(len(found), kept_count(len(found), prepared.keep_fraction))
+        correspondences = keep
+        trimmed = len(found) - keep
+        trim_distance = float(distance[order[keep - 1]])
+        chosen = found[order[:keep]]
+        paired = indices[chosen]
+        matched_source = source[chosen]
+        matched_target = points[paired]
+        matched_normals = normals[paired]
+        values, residuals = _rows_and_residuals(
+            matched_source, matched_target, matched_normals, transform
+        )
+        transform = _step(*_accumulate_system(values, residuals), transform)
+        rmse = _rmse_rows(matched_source, matched_target, matched_normals, transform)
+        if previous is not None and abs(previous - rmse) <= threshold:
+            converged = True
+            break
+        previous = rmse
+    return _FitPlane(
+        transform=transform,
+        rmse=rmse,
+        iterations=iterations,
+        converged=converged,
+        correspondences=correspondences,
+        trimmed=trimmed,
+        rejected=rejected,
+        trim_distance=trim_distance,
+    )
+
+
 # --- the public result and entry point --------------------------------------------
 
 
@@ -1000,11 +1181,180 @@ class IcpPlaneResult:
         }
 
 
-def icp_point_to_plane(
+class PreparedPointToPlane:
+    """Everything :func:`icp_point_to_plane` settles before its first iteration.
+
+    The validation, the target's extent and correspondence gate, the
+    downsampling, the target normals and the correspondence search - built by
+    :func:`prepare_point_to_plane`, so a caller fitting ONE pair of clouds from
+    several starting transforms pays for them once. :meth:`fit` then runs, per
+    start, exactly the iterations :func:`icp_point_to_plane` runs.
+
+    Since 2026-09-29 :meth:`fit` also has an ARRAY path
+    (``arrays=True``, scipy backend only) that computes the same iterations
+    over numpy arrays instead of point tuples: the same arithmetic in the same
+    order, and every sum :func:`math.fsum` sums still summed by
+    :func:`math.fsum` over the same values, so it returns the identical result
+    - see :func:`_iterate_arrays` for why each step is the same number, not a
+    close one. :mod:`scanner3d.relocalize` uses it; :func:`icp_point_to_plane`,
+    and so live tracking, runs the original path exactly as before.
+    """
+
+    __slots__ = (
+        "_arrays",
+        "_correspond",
+        "_usable_normals",
+        "_usable_points",
+        "accelerated",
+        "backend_object",
+        "extent",
+        "gate",
+        "keep_fraction",
+        "max_iterations",
+        "normal_neighbours",
+        "resolved_backend",
+        "resolved_voxel",
+        "sampled_source",
+        "sampled_target",
+        "tolerance",
+        "usable_count",
+    )
+
+    def __init__(
+        self,
+        *,
+        sampled_source: tuple[Point, ...],
+        sampled_target: tuple[Point, ...],
+        extent: float,
+        gate: float,
+        resolved_voxel: float | None,
+        usable: Sequence[NormalEstimate],
+        resolved_backend: str,
+        backend_object: ComputeBackend | None,
+        max_iterations: int,
+        tolerance: float,
+        keep_fraction: float,
+        normal_neighbours: int,
+    ) -> None:
+        self.sampled_source = sampled_source
+        self.sampled_target = sampled_target
+        self.extent = extent
+        self.gate = gate
+        self.resolved_voxel = resolved_voxel
+        self.usable_count = len(usable)
+        self.resolved_backend = resolved_backend
+        self.backend_object = backend_object
+        self.max_iterations = max_iterations
+        self.tolerance = tolerance
+        self.keep_fraction = keep_fraction
+        self.normal_neighbours = normal_neighbours
+        self.accelerated = resolved_backend in ("numpy", "scipy")
+        self._arrays: tuple[Any, ...] | None = None
+        correspond: _Correspond
+        if backend_object is None:
+            index = _NearestIndex(
+                [(e.point, e.normal) for e in usable if e.normal is not None], gate=gate
+            )
+            self._usable_points: list[Point] = []
+            self._usable_normals: dict[Point, Point] = {}
+
+            def correspond(
+                src: Sequence[Point], tr: Rigid
+            ) -> tuple[list[tuple[float, Point, Point, Point]], int]:
+                return _correspond(src, tr, index)
+        else:
+            usable_points = [e.point for e in usable if e.normal is not None]
+            normal_by_point = {e.point: e.normal for e in usable if e.normal is not None}
+            self._usable_points = usable_points
+            self._usable_normals = normal_by_point
+            backend_live = backend_object
+
+            def correspond(
+                src: Sequence[Point], tr: Rigid
+            ) -> tuple[list[tuple[float, Point, Point, Point]], int]:
+                return _correspond_via_backend(
+                    src, tr, backend_live, usable_points, normal_by_point, gate=gate
+                )
+
+        self._correspond = correspond
+
+    @property
+    def arrays_available(self) -> bool:
+        """Whether :meth:`fit` can take its array path: the scipy backend, chosen by name."""
+        return self.resolved_backend == "scipy" and type(self.backend_object).__name__ == (
+            "_ScipyBackend"
+        )
+
+    def fit(self, initial: Rigid = IDENTITY_POSE, *, arrays: bool = False) -> IcpPlaneResult:
+        """The fit from ``initial``: exactly what :func:`icp_point_to_plane` returns.
+
+        ``arrays`` asks for the array path (see the class docstring); it is
+        taken only where :attr:`arrays_available`, and returns the identical
+        result either way.
+        """
+        if arrays and self.arrays_available:
+            fit = _iterate_arrays(self, initial)
+        else:
+            fit = _iterate(
+                self.sampled_source,
+                self._correspond,
+                initial=initial,
+                max_iterations=self.max_iterations,
+                threshold=self.tolerance * self.extent,
+                keep_fraction=self.keep_fraction,
+                gate=self.gate,
+                accelerated=self.accelerated,
+            )
+        return IcpPlaneResult(
+            transform=fit.transform,
+            rmse=fit.rmse,
+            iterations=fit.iterations,
+            converged=fit.converged,
+            correspondences=fit.correspondences,
+            trimmed=fit.trimmed,
+            rejected=fit.rejected,
+            source_points=len(self.sampled_source),
+            target_points=len(self.sampled_target),
+            target_points_with_normal=self.usable_count,
+            voxel_size=self.resolved_voxel,
+            max_correspondence_distance=self.gate,
+            keep_fraction=self.keep_fraction,
+            trim_distance=fit.trim_distance,
+            convergence_threshold=self.tolerance * self.extent,
+            normal_neighbours=self.normal_neighbours,
+            resolved_backend=self.resolved_backend,
+        )
+
+    def arrays(self) -> tuple[Any, ...]:
+        """The array path's inputs, built once: source, target points, normals, KD-tree.
+
+        The tree is built from the same list of points, in the same order, as
+        :meth:`scanner3d.compute._ScipyBackend.nearest_neighbors` builds its
+        own, so every query returns the same neighbour at the same distance,
+        ties included; each point's normal is looked up by value exactly as
+        :func:`_correspond_via_backend` looks it up.
+        """
+        if self._arrays is None:
+            import numpy as np
+            from scipy.spatial import cKDTree
+
+            points = list(self._usable_points)
+            self._arrays = (
+                np.asarray(self.sampled_source, dtype=np.float64),
+                np.asarray(points, dtype=np.float64).reshape(-1, 3),
+                np.asarray(
+                    [self._usable_normals[point] for point in points], dtype=np.float64
+                ).reshape(-1, 3),
+                cKDTree(points),
+                len(points),
+            )
+        return self._arrays
+
+
+def prepare_point_to_plane(
     source: Cloud,
     target: Cloud,
     *,
-    initial: Rigid = IDENTITY_POSE,
     max_iterations: int = DEFAULT_MAX_ITERATIONS,
     tolerance: float = DEFAULT_TOLERANCE,
     voxel_size: float | None = None,
@@ -1012,30 +1362,12 @@ def icp_point_to_plane(
     keep_fraction: float = DEFAULT_KEEP_FRACTION,
     normal_neighbours: int = DEFAULT_NORMAL_NEIGHBOURS,
     backend: str | ComputeBackend = PYTHON_BACKEND,
-) -> IcpPlaneResult:
-    """Point-to-plane ICP: the transform carrying ``source`` onto ``target``.
+) -> PreparedPointToPlane:
+    """Validate, sample and index two clouds for :meth:`PreparedPointToPlane.fit`.
 
-    Same argument order, same transform convention, and the same defaults
-    where the two methods share a concern as
-    :func:`scanner3d.registration.icp`, deliberately: a caller should be able
-    to swap one for the other. ``tolerance``, ``voxel_size`` and
-    ``max_correspondence_distance`` are fractions of the target cloud's own
-    extent when left to their defaults, exactly as in point-to-point.
-
-    Target normals are estimated ONCE, up front, over the (possibly
-    downsampled) target cloud - see :func:`estimate_normals` - and every
-    iteration matches against whichever target points carried a usable one.
-    Everything else - correspondence search, the distance gate, the trim -
-    is identical in mechanism to point-to-point; only the SOLVE step, per
-    iteration, differs. See the module docstring for what that step does not
-    do and when it refuses rather than guesses.
-
-    ``backend`` selects what runs the correspondence search and the normal
-    estimation's neighbour search - see :mod:`scanner3d.compute` and the
-    module docstring's "Selectable compute backend" section. The default,
-    ``"python"``, is the unmodified code path this function has always run;
-    :attr:`IcpPlaneResult.resolved_backend` names what actually ran, which
-    matters most for ``"auto"``.
+    Everything :func:`icp_point_to_plane` does before its first iteration, in
+    the same order and refusing with the same exceptions; see that function
+    for the arguments. It is that function's own first half.
     """
     source_points = _ensure_cloud(source, what="ICP source")
     target_points = _ensure_cloud(target, what="ICP target")
@@ -1105,55 +1437,72 @@ def icp_point_to_plane(
             f"only {len(usable)} of {len(sampled_target)} target points carry a usable "
             "surface normal - too few for a 6-DOF point-to-plane solve regardless of overlap"
         )
-
-    correspond: _Correspond
-    if compute_backend is None:
-        index = _NearestIndex(
-            [(e.point, e.normal) for e in usable if e.normal is not None], gate=gate
-        )
-
-        def correspond(
-            src: Sequence[Point], tr: Rigid
-        ) -> tuple[list[tuple[float, Point, Point, Point]], int]:
-            return _correspond(src, tr, index)
-    else:
-        usable_points = [e.point for e in usable if e.normal is not None]
-        normal_by_point = {e.point: e.normal for e in usable if e.normal is not None}
-        backend_object = compute_backend
-
-        def correspond(
-            src: Sequence[Point], tr: Rigid
-        ) -> tuple[list[tuple[float, Point, Point, Point]], int]:
-            return _correspond_via_backend(
-                src, tr, backend_object, usable_points, normal_by_point, gate=gate
-            )
-
-    fit = _iterate(
-        sampled_source,
-        correspond,
-        initial=initial,
-        max_iterations=max_iterations,
-        threshold=tolerance * extent,
-        keep_fraction=keep_fraction,
+    return PreparedPointToPlane(
+        sampled_source=tuple(sampled_source),
+        sampled_target=tuple(sampled_target),
+        extent=extent,
         gate=gate,
-        accelerated=resolved_backend_name in ("numpy", "scipy"),
-    )
-    return IcpPlaneResult(
-        transform=fit.transform,
-        rmse=fit.rmse,
-        iterations=fit.iterations,
-        converged=fit.converged,
-        correspondences=fit.correspondences,
-        trimmed=fit.trimmed,
-        rejected=fit.rejected,
-        source_points=len(sampled_source),
-        target_points=len(sampled_target),
-        target_points_with_normal=len(usable),
-        voxel_size=resolved_voxel,
-        max_correspondence_distance=gate,
-        keep_fraction=keep_fraction,
-        trim_distance=fit.trim_distance,
-        convergence_threshold=tolerance * extent,
-        normal_neighbours=normal_neighbours,
+        resolved_voxel=resolved_voxel,
+        usable=usable,
         resolved_backend=resolved_backend_name,
+        backend_object=compute_backend,
+        max_iterations=max_iterations,
+        tolerance=tolerance,
+        keep_fraction=keep_fraction,
+        normal_neighbours=normal_neighbours,
     )
+
+
+def icp_point_to_plane(
+    source: Cloud,
+    target: Cloud,
+    *,
+    initial: Rigid = IDENTITY_POSE,
+    max_iterations: int = DEFAULT_MAX_ITERATIONS,
+    tolerance: float = DEFAULT_TOLERANCE,
+    voxel_size: float | None = None,
+    max_correspondence_distance: float | None = None,
+    keep_fraction: float = DEFAULT_KEEP_FRACTION,
+    normal_neighbours: int = DEFAULT_NORMAL_NEIGHBOURS,
+    backend: str | ComputeBackend = PYTHON_BACKEND,
+) -> IcpPlaneResult:
+    """Point-to-plane ICP: the transform carrying ``source`` onto ``target``.
+
+    Same argument order, same transform convention, and the same defaults
+    where the two methods share a concern as
+    :func:`scanner3d.registration.icp`, deliberately: a caller should be able
+    to swap one for the other. ``tolerance``, ``voxel_size`` and
+    ``max_correspondence_distance`` are fractions of the target cloud's own
+    extent when left to their defaults, exactly as in point-to-point.
+
+    Target normals are estimated ONCE, up front, over the (possibly
+    downsampled) target cloud - see :func:`estimate_normals` - and every
+    iteration matches against whichever target points carried a usable one.
+    Everything else - correspondence search, the distance gate, the trim -
+    is identical in mechanism to point-to-point; only the SOLVE step, per
+    iteration, differs. See the module docstring for what that step does not
+    do and when it refuses rather than guesses.
+
+    ``backend`` selects what runs the correspondence search and the normal
+    estimation's neighbour search - see :mod:`scanner3d.compute` and the
+    module docstring's "Selectable compute backend" section. The default,
+    ``"python"``, is the unmodified code path this function has always run;
+    :attr:`IcpPlaneResult.resolved_backend` names what actually ran, which
+    matters most for ``"auto"``.
+
+    :func:`prepare_point_to_plane` then :meth:`PreparedPointToPlane.fit`, on
+    the original path: a caller fitting one pair of clouds from several
+    starts can call those two itself and prepare once.
+    """
+    prepared = prepare_point_to_plane(
+        source,
+        target,
+        max_iterations=max_iterations,
+        tolerance=tolerance,
+        voxel_size=voxel_size,
+        max_correspondence_distance=max_correspondence_distance,
+        keep_fraction=keep_fraction,
+        normal_neighbours=normal_neighbours,
+        backend=backend,
+    )
+    return prepared.fit(initial)

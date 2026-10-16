@@ -774,13 +774,16 @@ class TrackingEvidence:
         # every combination of those two counts.
         #
         # :func:`tracking_evidence` reaches "resolved" only by handing the
-        # whole capture to the capture reader, which refuses any loss a
-        # validated recovery segment does not close - so a resolved record has
-        # closed every loss it found. It reaches "unresolved" only by returning
-        # before that answer exists or without one at all, so
-        # an unresolved or unreadable record has closed none. A record between
-        # the two is claiming a completed recovery state its own verdict says
-        # was never reached.
+        # whole capture to the capture reader, which refuses any loss that is
+        # followed by something a validated recovery segment does not close -
+        # so a resolved record has closed every loss it found except, at most,
+        # the ONE the capture ended in (since 2026-09-24 a capture stopped
+        # while it was still looking for the object is handed over as far as
+        # its last aligned frame; see capture_sequence.EndedLoss). It reaches
+        # "unresolved" only by returning before that answer exists or without
+        # one at all, so an unresolved or unreadable record has closed none. A
+        # record between the two is claiming a recovery state its own verdict
+        # says was never reached.
         unresolved = _boolean(record, "unresolved", what)
         if unresolved and recovered:
             raise ReadinessRecordUnusable(
@@ -788,11 +791,12 @@ class TrackingEvidence:
                 "recovered episode(s); the capture reader is what validates a recovery, and a "
                 "record that never got an answer out of it has validated none"
             )
-        if not unresolved and recovered != found:
+        if not unresolved and found - recovered not in (0, 1):
             raise ReadinessRecordUnusable(
                 f"{what} states a resolved tracking state with {recovered} of {found} loss "
-                "record(s) recovered; the capture reader refuses any loss no validated "
-                "recovery segment closed, so a resolved capture has closed all of them"
+                "record(s) recovered; the capture reader refuses any loss that something follows "
+                "and no validated recovery segment closed, so a resolved capture has closed all "
+                "of them but, at most, the one it ended in"
             )
         return cls(
             records_found=found,
@@ -1770,6 +1774,21 @@ def tracking_evidence(frames_dir: Path) -> tuple[TrackingEvidence, tuple[Readine
         f"the capture reader validated; {len(sequence.excluded)} frame(s) are on disk as the "
         "evidence for those losses and are not part of the scan"
     )
+    if sequence.piece_losses:
+        # Since 2026-09-30 a loss starts a new piece rather than waiting for a
+        # recovery: the run it ended is handed over to its last aligned frame,
+        # and the piece after it is joined by evidence or left out.
+        detail += (
+            f"; {len(sequence.piece_losses)} loss(es) were followed by a new piece, which "
+            "Reconstruct joins by evidence or leaves out"
+        )
+    ended = sequence.ended_in_loss
+    if ended is not None:
+        detail += (
+            f"; the capture ended while tracking was lost ({ended.location}), so the scan ends "
+            f"at frame {ended.loss.last_aligned_frame_index}, the last frame that aligned, and "
+            "the frames written as it was lost are among those left out"
+        )
     return TrackingEvidence(found, recovered, unresolved=False, detail=_bounded(detail)), ()
 
 

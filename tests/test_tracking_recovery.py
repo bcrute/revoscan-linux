@@ -280,15 +280,99 @@ def test_striding_keeps_both_frames_of_a_recovered_seam(tmp_path: Path) -> None:
 # --- the loss is not closed by presence, order or plausibility -----------------
 
 
-def test_a_loss_with_nothing_after_it_still_refuses_exactly_as_before(
+def test_a_loss_the_capture_ended_in_is_handed_over_up_to_its_last_aligned_frame(
     tmp_path: Path,
 ) -> None:
-    """Task 020's containment, unchanged. This is the case that must not move."""
+    """Nothing follows the loss, so there is no seam to decide - only frames to drop.
+
+    Until 2026-09-24 this refused the whole capture. A live recovery now never
+    gives up by itself, so a capture that is stopped while it is still looking
+    is an ordinary ending, and the owner's rule for a frame nothing can place -
+    throw it out - applies: frames 0-4 are the scan, 5-7 stay on disk as the
+    evidence and out of it, and no pose is estimated for anything.
+    """
+    write_frames(tmp_path, range(5))
+    record = lose_tracking(tmp_path, last_aligned=4)
+
+    sequence = read_capture_sequence(tmp_path)
+
+    assert [frame.index for frame in sequence.frames] == [0, 1, 2, 3, 4]
+    assert [frame.index for frame in sequence.excluded] == [5, 6, 7]
+    assert all(frame.path.exists() for frame in sequence.excluded)
+    assert sequence.bridges == ()
+    assert sequence.recoveries == ()
+    ended = sequence.ended_in_loss
+    assert ended is not None
+    assert ended.run is None
+    assert ended.record == record
+    assert ended.excluded_indices == (5, 6, 7)
+    assert ended.location == TRACKING_LOSS_RECORD_NAME
+    stated = "\n".join(sequence.limitations)
+    assert "ENDED while tracking was lost" in stated
+    assert "ends at frame 4" in stated
+    assert "5, 6, 7" in stated
+
+
+def test_a_capture_that_ended_lost_is_refused_if_frames_follow_the_streak(
+    tmp_path: Path,
+) -> None:
+    """Nothing is written after a loss. A frame that was is one no record explains.
+
+    That is the 2026-08-28 capture's shape exactly - frames that look like a
+    continuation and are related to the scan by nothing - and the reader will
+    not decide which of them to keep.
+    """
     write_frames(tmp_path, range(5))
     lose_tracking(tmp_path, last_aligned=4)
+    write_frames(tmp_path, [8])
 
-    with pytest.raises(TrackingLossUnresolved, match="recorded a tracking loss"):
+    with pytest.raises(TrackingLossUnresolved, match="does not match its record"):
         read_capture_sequence(tmp_path)
+
+
+def test_a_capture_that_ended_lost_is_refused_if_a_frame_of_its_streak_is_missing(
+    tmp_path: Path,
+) -> None:
+    write_frames(tmp_path, range(5))
+    lose_tracking(tmp_path, last_aligned=4)
+    (tmp_path / FRAME_TEMPLATE.format(index=6)).unlink()
+
+    with pytest.raises(TrackingLossUnresolved, match=r"lists failed frames \[5, 6, 7\]"):
+        read_capture_sequence(tmp_path)
+
+
+def test_a_capture_that_ended_lost_is_refused_if_its_last_aligned_frame_is_missing(
+    tmp_path: Path,
+) -> None:
+    """The record names where the scan stopped; the run has to hold that frame."""
+    write_frames(tmp_path, range(5))
+    lose_tracking(tmp_path, last_aligned=4)
+    (tmp_path / FRAME_TEMPLATE.format(index=4)).unlink()
+
+    with pytest.raises(TrackingLossUnresolved, match="the last frame at or below it"):
+        read_capture_sequence(tmp_path)
+
+
+def test_a_capture_in_which_nothing_aligned_before_its_loss_is_still_refused(
+    tmp_path: Path,
+) -> None:
+    """There is no prefix to hand over, so the old refusal stands word for word."""
+    write_frames(tmp_path, [0, 1, 2])
+    publish_tracking_loss(tmp_path, last_aligned_frame_index=-1, failures=failures(0, 1, 2))
+
+    with pytest.raises(TrackingLossUnresolved, match="no frame to hand over"):
+        read_capture_sequence(tmp_path)
+
+
+def test_striding_a_capture_that_ended_lost_keeps_its_exclusions(tmp_path: Path) -> None:
+    write_frames(tmp_path, range(9))
+    lose_tracking(tmp_path, last_aligned=8)
+
+    sequence = read_capture_sequence(tmp_path).strided(3)
+
+    assert [frame.index for frame in sequence.frames] == [0, 3, 6]
+    assert [frame.index for frame in sequence.excluded] == [9, 10, 11]
+    assert sequence.ended_in_loss is not None
 
 
 def test_an_ordinary_pause_segment_does_not_close_a_loss(tmp_path: Path) -> None:
@@ -607,15 +691,49 @@ def test_two_losses_in_one_capture_are_recovered_independently(tmp_path: Path) -
     assert (tmp_path / TRACKING_LOSS_RECORD_NAME).exists()
 
 
-def test_a_second_loss_left_unresolved_refuses_the_whole_capture(tmp_path: Path) -> None:
-    """One recovered episode does not make the capture whole."""
+def test_a_second_loss_the_capture_ended_in_ends_the_sequence_there(tmp_path: Path) -> None:
+    """20260924-144314's shape: recovered once, then stopped while lost again.
+
+    The first loss is closed by its recovery, exactly as before. The second,
+    inside the segment that recovery published, is the last thing in the
+    capture, so the sequence ends at that segment's last aligned frame and the
+    streak after it is left out with the first one's.
+    """
     write_frames(tmp_path, range(5))
     lose_tracking(tmp_path, last_aligned=4)
     first = recover(tmp_path, tmp_path, start=8)
     write_frames(first, [11, 12])
     lose_tracking(first, last_aligned=12)
 
-    with pytest.raises(TrackingLossUnresolved, match=first.name):
+    sequence = read_capture_sequence(tmp_path)
+
+    assert [frame.index for frame in sequence.frames] == [0, 1, 2, 3, 4, 8, 9, 10, 11, 12]
+    assert [frame.index for frame in sequence.excluded] == [5, 6, 7, 13, 14, 15]
+    assert len(sequence.recoveries) == 1
+    assert [boundary.position for boundary in sequence.boundaries()] == [5]
+    ended = sequence.ended_in_loss
+    assert ended is not None
+    assert ended.run == first.name
+    assert ended.location == f"{first.name}/{TRACKING_LOSS_RECORD_NAME}"
+    stated = "\n".join(sequence.limitations)
+    assert "lost tracking 1 time(s)" in stated
+    assert "3 frame(s) - 5, 6, 7 -" in stated
+    assert "13, 14, 15" in stated
+
+
+def test_a_loss_the_capture_ended_in_may_not_begin_inside_a_published_batch(
+    tmp_path: Path,
+) -> None:
+    """Every frame of a published batch was accepted by the relocalization that
+    published it, so a record placing the loss inside one describes some other
+    run - and is refused whether or not anything follows it."""
+    write_frames(tmp_path, range(5))
+    lose_tracking(tmp_path, last_aligned=4)
+    segment = recover(tmp_path, tmp_path, start=8)
+    write_frames(segment, [11, 12])
+    publish_tracking_loss(segment, last_aligned_frame_index=9, failures=failures(10, 11, 12))
+
+    with pytest.raises(TrackingLossUnresolved, match="inside the batch"):
         read_capture_sequence(tmp_path)
 
 
@@ -847,10 +965,10 @@ def test_a_recovery_inside_a_segment_names_its_run_relative_location(
 # --- the entry points inherit the decision, rather than repeating the check -----
 
 
-def test_the_cli_reconstruct_refuses_a_capture_whose_loss_nothing_closes(
+def test_the_cli_reconstruct_refuses_a_capture_whose_loss_is_followed_by_what_does_not_close_it(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    """One recovered episode does not excuse an unrecovered one.
+    """A pause boundary after a loss closes nothing, and the CLI says so.
 
     ``scanner3d reconstruct`` carries no tracking-loss check of its own; it
     catches :class:`CaptureSequenceUnreadable` around the single reader. So this
@@ -866,6 +984,7 @@ def test_the_cli_reconstruct_refuses_a_capture_whose_loss_nothing_closes(
     first = recover(capture, capture, start=8)
     write_frames(first, [11])
     lose_tracking(first, last_aligned=11)
+    pause_segment(capture, predecessor=14)
 
     code = main(["reconstruct", str(capture), "--backend", "python"])
 
@@ -873,6 +992,34 @@ def test_the_cli_reconstruct_refuses_a_capture_whose_loss_nothing_closes(
     error = capsys.readouterr().err
     assert "tracking loss" in error
     assert first.name in error
+
+
+def test_the_cli_reconstruct_hands_over_a_capture_that_ended_in_a_loss(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Recovered once, then stopped while lost: readable, and it says what it left out.
+
+    The frames are 64 bytes of filler rather than depth data, so what the
+    command reaches is the depth reader complaining about their LENGTH - which
+    is the assertion: the capture was handed over, both streaks left out of it,
+    and the reader's own account printed before anything was registered.
+    """
+    from scanner3d.cli import main
+    from scanner3d.depth_metric import DepthFrameSizeMismatch
+
+    capture = tmp_path / "scan"
+    capture.mkdir()
+    write_frames(capture, range(5))
+    lose_tracking(capture, last_aligned=4)
+    first = recover(capture, capture, start=8)
+    write_frames(first, [11])
+    lose_tracking(first, last_aligned=11)
+
+    with pytest.raises(DepthFrameSizeMismatch):
+        main(["reconstruct", str(capture), "--backend", "python"])
+
+    error = capsys.readouterr().err
+    assert "cannot be read as a capture" not in error
 
 
 def test_the_cli_reconstruct_accepts_a_capture_whose_losses_are_all_closed(
@@ -899,6 +1046,98 @@ def test_the_cli_reconstruct_accepts_a_capture_whose_losses_are_all_closed(
     error = capsys.readouterr().err
     assert "tracking loss" not in error
     assert TRACKING_LOSS_RECORD_NAME not in error
+
+
+def test_the_cli_reconstruct_joins_a_scan_in_pieces_by_evidence_never_through_its_bridges(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Never through the turntable model, and never quietly about what it left out.
+
+    Nine frames, a loss, a recovery of three frames and three more, then a
+    second loss the capture ended in - 20260924-144314's shape - every frame the
+    same rendered sphere, which is exactly what a turntable's repeating image
+    looks like. The turntable model takes no bridges, so it would place the two
+    pieces about one axis as though nothing had moved: it must not be asked.
+    Since 2026-09-30 each piece is registered on its own and a recorded bridge
+    is re-checked as a live join (:mod:`scanner3d.pieces`), never registered
+    through on trust: a recovery of three frames cannot be confirmed by two
+    halves of three, so it is left out, and the report says so - and names the
+    frames on disk that are not in the scan.
+    """
+    from scanner3d import pipeline, turntable
+    from scanner3d.cli import DEPTH_SCALE_METRES, main
+    from scanner3d.pipeline import SweepReconstruction
+    from scanner3d.simulate import FACTORY_INTRINSICS, Sphere, render
+
+    raw = render(
+        [Sphere(centre=(0.0, 0.0, 120.0), radius=20.0)],
+        intrinsics=FACTORY_INTRINSICS,
+        depth_scale=DEPTH_SCALE_METRES,
+    ).raw
+    capture = tmp_path / "scan"
+    capture.mkdir()
+    for index in range(12):
+        (capture / FRAME_TEMPLATE.format(index=index)).write_bytes(raw)
+    publish_tracking_loss(capture, last_aligned_frame_index=8, failures=failures(9, 10, 11))
+    loss = read_tracking_loss(capture)
+    assert loss is not None
+    segment = publish_recovery_segment(
+        capture,
+        loss_dir=capture,
+        loss=loss,
+        frames=[(12 + offset, raw) for offset in range(3)],
+        transform=transform(3.0),
+        evidence=accepted_evidence(3),
+        limitations=["a recovery, joined by a recorded relocalization"],
+    ).directory
+    for index in range(15, 18):
+        (segment / FRAME_TEMPLATE.format(index=index)).write_bytes(raw)
+    publish_tracking_loss(segment, last_aligned_frame_index=14, failures=failures(15, 16, 17))
+
+    registered: list[dict[str, object]] = []
+
+    def register(clouds, **kwargs: object) -> SweepReconstruction:
+        registered.append({"frames": len(clouds), **kwargs})
+        return SweepReconstruction(
+            poses=tuple(
+                rotation_about_axis((0.0, 1.0, 0.0), 0.3 * index, through=(0.0, 0.0, 120.0))
+                for index in range(len(clouds))
+            ),
+            frames=len(clouds),
+            revisits_found=0,
+            chained_score=None,
+            optimised_score=None,
+            optimised=False,
+            converged=False,
+            limitations=("a synthetic registration, fitted to nothing",),
+            bridges=(segment.name,),
+        )
+
+    def refuse_turntable(*_args: object, **_kwargs: object) -> object:
+        raise AssertionError("a capture with recorded bridges was offered to the turntable model")
+
+    monkeypatch.setattr(pipeline, "reconstruct_sweep", register)
+    monkeypatch.setattr(turntable, "register_turntable", refuse_turntable)
+    out = tmp_path / "result.json"
+
+    main(["reconstruct", str(capture), "--backend", "python", "--json-out", str(out)])
+
+    # 0-8 on its own; 12-14 too few to confirm, so not registered at all. The
+    # two streaks are on disk and not handed over, and no bridge reaches the
+    # registration.
+    assert [call["frames"] for call in registered] == [9]
+    assert not registered[0].get("bridges")
+    captured = capsys.readouterr()
+    assert "one turntable axis cannot describe a reposition" in captured.err
+    assert "capture: This capture ENDED while tracking was lost" in captured.out
+    assert "piece 2 (segment-0001, 0 of 3 frames placed): LEFT OUT" in captured.out
+    payload = json.loads(out.read_text())
+    assert [Path(item).name for item in payload["command"]["excluded_frames"]] == [
+        FRAME_TEMPLATE.format(index=index) for index in (9, 10, 11, 15, 16, 17)
+    ]
+    assert any("ENDED" in item for item in payload["command"]["capture_limitations"])
+    (bridge,) = payload["command"]["relocalization_bridges"]
+    assert bridge["segment"] == segment.name
 
 
 def test_a_recovery_of_a_loss_that_cuts_into_a_published_batch_is_refused(

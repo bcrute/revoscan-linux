@@ -501,7 +501,7 @@ So the physical tier reports what the evidence supports and labels the rest
 reads, in a report, exactly like a landmark gate that passed.
 
 **A purpose-built physical target now supplies the missing nominal geometry.**
-[`reference/targets/reconstruction_v1/`](../reference/targets/reconstruction_v1/)
+[`reference/targets/reconstruction_v1/`](../../reference/targets/reconstruction_v1/)
 contains a printable 92 x 82 x 56 mm asymmetric solid, a byte-bound dense CAD
 surface, exact planar regions, landmarks, dimensions and a print/scan protocol.
 Its planes, ramp, deep pocket, smooth bump, four steps and three resolution-scale

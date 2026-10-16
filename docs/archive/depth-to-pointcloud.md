@@ -601,4 +601,4 @@ disagreement with this section as this document being out of date.
 - `src/scanner3d/cloud_export.py` — the seam, and why the convention note is carried as a limitation
 - `src/scanner3d/pointcloud.py` — the PLY encoder and its bounds
 - `README.md` — the measured `depth-intrinsics` and `depth-scale` runs, in full
-- [`docs/architecture.md`](architecture.md#domain-4--calibration--depth-scale-fact-disassembled) — Domain 4, where the depth scale and the open frame-convention question are recorded
+- [`docs/architecture.md`](architecture-usb-archaeology.md#domain-4--calibration--depth-scale-fact-disassembled) — Domain 4, where the depth scale and the open frame-convention question are recorded

@@ -132,6 +132,15 @@ CAPTURES_KEY: Final = "directory"
 REGISTRATION_TABLE: Final = "registration"
 DEPTH_BAND_KEY: Final = "depth_band"
 
+#: Where the desktop application's capture depth exposure is stated:
+#: ``depth_exposure_ms = 10`` under ``[captures]``, in whole milliseconds. Read
+#: by the desktop application ONLY: ``scanner3d sweep`` takes ``--exposure-ms``
+#: explicitly, so a sweep that names none still sends no control at all. Not
+#: stated, or 20 - the scanner's power-on value - means the window sends no
+#: control either. Which values are accepted is
+#: :mod:`scanner3d.depth_exposure`'s to say, not this module's.
+DEPTH_EXPOSURE_KEY: Final = "depth_exposure_ms"
+
 #: Stands in when nothing is configured. Deliberately a serial no device has:
 #: a call that reaches hardware with this value fails naming it, which points
 #: straight at the configuration that was never set. The alternative - an empty
@@ -435,6 +444,62 @@ def depth_band_source() -> str | None:
     return None
 
 
+def configured_depth_exposure_ms() -> int | None:
+    """``[captures] depth_exposure_ms``, if the file states one, in whole milliseconds.
+
+    None means "not stated": the desktop application then captures at the
+    scanner's power-on 20 ms and sends no control. A stated value the exposure
+    control would refuse is refused here as :class:`ConfigFileUnreadable`, for
+    the reason a malformed depth band is: ignoring it would hide the one
+    setting the key exists to make.
+    """
+    table = _load_config().get(CAPTURES_TABLE)
+    if not isinstance(table, dict) or DEPTH_EXPOSURE_KEY not in table:
+        return None
+    value = table[DEPTH_EXPOSURE_KEY]
+    problem = _depth_exposure_problem(value)
+    if problem is not None:
+        raise ConfigFileUnreadable(
+            f"{config_path()} states {DEPTH_EXPOSURE_KEY} = {value!r} under [{CAPTURES_TABLE}], "
+            f"which {problem}. Write it as whole milliseconds, for example "
+            f"{DEPTH_EXPOSURE_KEY} = 10, or remove it to capture at the power-on 20 ms."
+        )
+    return int(value)
+
+
+def _depth_exposure_problem(value: object) -> str | None:
+    """Why a stated depth exposure cannot be honoured, or None when it can.
+
+    Decided by :func:`scanner3d.depth_exposure.requested_exposure_us`, the one
+    gate every exposure passes, so the file can never hold a value the capture
+    would then refuse. Imported here rather than at the top: this module is
+    read by everything, and that one by very little.
+    """
+    from scanner3d.depth_exposure import (
+        FRAME_TIME_US,
+        TIMINGS_US,
+        DepthExposureNotAllowed,
+        requested_exposure_us,
+    )
+
+    try:
+        requested_exposure_us(value)  # type: ignore[arg-type]
+    except DepthExposureNotAllowed:
+        return (
+            f"is not one of the accepted depth exposures, whole milliseconds from "
+            f"{TIMINGS_US[0] // 1000} to {FRAME_TIME_US // 1000}"
+        )
+    return None
+
+
+def depth_exposure_source() -> str | None:
+    """Where the desktop depth exposure is stated, in words, or None when it is not."""
+    table = _load_config().get(CAPTURES_TABLE)
+    if isinstance(table, dict) and DEPTH_EXPOSURE_KEY in table:
+        return str(config_path())
+    return None
+
+
 @overload
 def captures_dir_for(name: str, fallback: Path) -> Path: ...
 
@@ -709,6 +774,29 @@ def set_depth_band(near: float, far: float) -> bool:
 def clear_depth_band() -> bool:
     """Remove the recorded depth band. True if the file stated one and now does not."""
     return _write_setting(REGISTRATION_TABLE, DEPTH_BAND_KEY, None)
+
+
+def set_depth_exposure_ms(milliseconds: float) -> bool:
+    """Record the desktop application's depth exposure. True if the file changed.
+
+    Refuses, before touching the file, a value the exposure control would
+    refuse - the same rule :func:`configured_depth_exposure_ms` reads by - so
+    the file never states an exposure every reader would then refuse. Written
+    as whole milliseconds; 20 is written as 20, the power-on value the window
+    sends no control for.
+    """
+    problem = _depth_exposure_problem(milliseconds)
+    if problem is not None:
+        raise ConfigWriteRefused(
+            f"a depth exposure of {milliseconds!r} ms {problem}; nothing was written"
+        )
+    value = int(milliseconds)
+    return _write_setting(CAPTURES_TABLE, DEPTH_EXPOSURE_KEY, value, literal=str(value))
+
+
+def clear_depth_exposure_ms() -> bool:
+    """Remove the recorded depth exposure. True if the file stated one and now does not."""
+    return _write_setting(CAPTURES_TABLE, DEPTH_EXPOSURE_KEY, None)
 
 
 def _toml_number_list(values: Sequence[float]) -> str:

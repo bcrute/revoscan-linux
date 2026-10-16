@@ -1173,6 +1173,7 @@ def test_the_real_capture_path_deprojects_and_fuses_through_one_record(
     def stub_sweep(clouds, **options):
         return SimpleNamespace(
             poses=tuple(Rigid.identity() for _ in clouds),
+            positions=tuple(range(len(clouds))),
             frames=len(clouds),
             revisits_found=0,
             optimised=False,

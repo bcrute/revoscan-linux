@@ -814,6 +814,31 @@ def test_a_validated_recovery_is_history_and_not_a_refusal(tmp_path: Path) -> No
     assert evidence.unresolved is False
 
 
+def test_a_capture_that_ended_in_its_loss_is_history_and_not_a_refusal(tmp_path: Path) -> None:
+    """Stopped while it was still looking: the frames before the loss are usable.
+
+    The capture reader hands such a folder over as far as its last aligned
+    frame, and this gate only asks it - so the tracking state is resolved, the
+    loss is counted and NOT counted as recovered, and the detail says where the
+    scan ends.
+    """
+    capture = tmp_path / "capture"
+    capture.mkdir()
+    write_frames(capture, range(6))
+    publish_tracking_loss(capture, last_aligned_frame_index=2, failures=failures_from(3))
+
+    evidence, failures = tracking_evidence(capture)
+
+    assert failures == ()
+    assert evidence.records_found == 1
+    assert evidence.recovered_episodes == 0
+    assert evidence.unresolved is False
+    assert "ended while tracking was lost" in evidence.detail
+    assert "ends at frame 2" in evidence.detail
+    # And the record this produces reads back.
+    assert TrackingEvidence.from_dict(evidence.as_dict(), what="tracking") == evidence
+
+
 def test_a_tampered_recovery_is_still_refused_by_the_authority(tmp_path: Path) -> None:
     """Weakening the binding is not something this module is able to do.
 
@@ -1846,16 +1871,17 @@ def test_a_policy_value_outside_its_domain_is_refused(name: str, value: object) 
 # special cases, and each has a positive control beside it.
 
 
-def test_a_resolved_tracking_state_that_recovered_nothing_it_found_is_refused() -> None:
-    """Codex's first reproduction. One loss found, none recovered, resolved anyway.
+def test_a_resolved_tracking_state_with_two_open_losses_is_refused() -> None:
+    """Codex's first reproduction, as the capture reader now draws the line.
 
-    The capture reader refuses any loss no validated recovery segment closed,
-    so "resolved" and "found a loss nothing closed" cannot both be true of one
-    capture. A record asserting them is asserting that the authority passed a
-    capture it refuses.
+    The reader refuses any loss that something follows and no validated
+    recovery closed, and since 2026-09-24 hands over a capture that simply
+    ENDED in its loss - so a resolved capture can hold at most ONE loss nothing
+    closed, the last one. Two open losses beside "resolved" is a record
+    asserting that the authority passed a capture it refuses.
     """
     record = full_record()
-    record["tracking"].update(records_found=1, recovered_episodes=0, unresolved=False)
+    record["tracking"].update(records_found=2, recovered_episodes=0, unresolved=False)
 
     with pytest.raises(ReadinessRecordUnusable, match="resolved tracking state"):
         ReconstructionReadiness.from_dict(record)
@@ -1883,6 +1909,8 @@ def test_an_unresolved_tracking_state_cannot_claim_a_validated_recovery() -> Non
     [
         (0, 0, False, ()),
         (2, 2, False, ()),
+        (1, 0, False, ()),
+        (2, 1, False, ()),
         (1, 0, True, (TRACKING_LOST,)),
         (0, 0, True, (TRACKING_LOSS_UNREADABLE,)),
     ],
@@ -1893,9 +1921,11 @@ def test_every_tracking_state_the_authority_can_leave_behind_reads_back(
     """The positive control, over each shape :func:`tracking_evidence` returns.
 
     A healthy capture, a capture whose losses were all validly recovered, a
-    capture the authority refused, and a capture that could not be listed or
-    read at all. All four must still read back, because a rule that refused
-    any of them would make an honest refusal unreadable.
+    capture that ended in its only loss, one that recovered once and ended in
+    its second (20260924-144314), a capture the authority refused, and a
+    capture that could not be listed or read at all. All of them must still
+    read back, because a rule that refused any of them would make an honest
+    record unreadable.
     """
     record = full_record()
     record["tracking"].update(

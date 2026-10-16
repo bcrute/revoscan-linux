@@ -1,0 +1,1260 @@
+"""A capture scanned in pieces, registered piece by piece and joined by evidence, offline.
+
+Why this exists
+---------------
+The owner's workflow for a part that cannot be seen whole: scan side A, Pause,
+turn the part, Resume and keep scanning, Stop, and let Reconstruct join the
+pieces. Since 2026-09-30 the capture never waits for a live search before it
+writes a frame: a Resume and a tracking loss each start a new PIECE at once
+(:mod:`scanner3d.capture_sequence`), tracked on its own, and a live search
+records a join beside it only if it happens to place it. A hand-held partial
+view places to about a degree and 2-4 mm, the live confirmation needs two
+searches within 1.95 mm, and loosening that tolerance lets wrong joins in
+(20260928-150210, replayed: 36 mm off, confirmed). So joining is done here,
+offline, with no clock to beat - and it is not done on faith.
+
+The method
+----------
+1. Every piece is registered on its own by
+   :func:`scanner3d.pipeline.reconstruct_sweep` - the live tracker's policy,
+   frames it cannot place left out, revisits, the joint refinement - in its own
+   coordinates. A piece with fewer than
+   :data:`~scanner3d.capture_sequence.MIN_PIECE_FRAMES` placed frames cannot be
+   confirmed (step 3) and is left out, with that reason.
+2. The largest piece is the ANCHOR. Every other piece is placed against the
+   assembly so far by the same placement search a live Resume uses
+   (:func:`scanner3d.relocalize.relocalize`: the feature search, the refinement
+   and EVERY gate, including the ambiguity margin and the free-space
+   contradiction), over windows of the piece's frames, with offline budgets:
+   more of the segment's points (:data:`OFFLINE_SEGMENT_POINTS`), a denser
+   reference (:data:`OFFLINE_REFERENCE_POINTS`) and more RANSAC samples
+   (:data:`OFFLINE_RANSAC_SAMPLES`). The accepted window with the most overlap
+   says where the piece goes; the WHOLE-PIECE placement is that placement
+   refined by the same point-to-plane fit over every point of every frame of
+   the piece that lands on the assembly, against every point of the assembly,
+   and held to the search's convergence, residual, matched, used and overlap
+   gates (:func:`_refine`); where the refinement does not converge or clear
+   them, the search's own placement - which cleared every gate over its
+   window - stands, and the record says which.
+3. SELF-CONFIRMATION replaces the live rule of two agreeing searches. The
+   piece's frames that land on the assembly under that placement are split in
+   two disjoint halves - alternate frames, so each half covers what the piece
+   showed the assembly - and each half is placed again, independently: searched
+   for from nothing, then refined over its own frames the same way. Both must
+   be accepted, and both must put the piece's own surface where the whole
+   piece does: every point of the piece, moved by the half's placement rather
+   than the whole's, within :data:`HALF_SURFACE_RMS_MM` RMS (since 2026-10-01;
+   until then the camera poses were held to the relocalization's 3 degrees
+   and 1.95 mm, which half a degree about the object spends). The RMS and the
+   largest move are reported either way. A placement that holds only for the
+   frames that found it, and moves when the search is handed different ones,
+   is what this catches.
+4. A join recorded live (``join.json``, or the bridge of a segment written
+   before pieces existed) is re-checked the same way: its placement stands in
+   for the search's in step 2, the refinement must leave it where it was
+   (within the relocalization's same-placement tolerance, 3 degrees and 1.95
+   mm at the camera), and step 3 decides. A live join that does not
+   confirm is not used; the piece is searched offline instead.
+5. Greedy: of the pieces that confirm, the one with the most frames on the
+   assembly joins first, and the rest are tried again against the grown
+   assembly. A piece that cannot be joined safely is LEFT OUT and reported
+   with its reason - "if we can't place it, then just throw it out" - and the
+   largest joined assembly is what is exported.
+6. The joint refinement (:mod:`scanner3d.joint_refinement`) runs once more over
+   every placed frame of every joined piece: neighbour pairs inside a piece,
+   revisit pairs across pieces, so the seams are tightened by the frames that
+   overlap across them, adopted only if withheld revisits agree.
+
+What this does not do
+---------------------
+It does not estimate a pose for anything the evidence does not place, relax a
+gate, or merge two assemblies of several pieces each (a single piece joins an
+assembly, one at a time). A piece left out stays on disk exactly as captured.
+"""
+
+from __future__ import annotations
+
+import math
+import time
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass, field
+from typing import TYPE_CHECKING, Final, cast
+
+from scanner3d.capture_sequence import MIN_PIECE_FRAMES, CaptureSequence, PieceJoin
+from scanner3d.errors import ScannerError
+from scanner3d.geometry import Point, Rigid
+from scanner3d.pipeline import (
+    NOISE_FLOOR,
+    DroppedFrame,
+    PipelineNotAllowed,
+    SweepReconstruction,
+    reconstruct_sweep,
+)
+from scanner3d.relocalize import (
+    MAX_TENTATIVE_FRAMES,
+    MIN_FRAME_OVERLAP,
+    MIN_MATCHED_FRACTION,
+    MIN_OVERLAP,
+    MIN_TENTATIVE_FRAMES,
+    MIN_USED_FRACTION,
+    OVERLAP_TOLERANCE_MULTIPLE,
+    RESIDUAL_MULTIPLE,
+    Relocalization,
+    bounded_reference,
+    evidence_summary,
+    placement_agreement,
+    relocalize,
+)
+
+if TYPE_CHECKING:
+    import numpy as np
+    from numpy.typing import NDArray
+
+    from scanner3d.feature_search import FeatureCloud
+    from scanner3d.joint_refinement import JointRefinement
+
+SCHEMA_VERSION: Final = 1
+#: The segment points an offline search aligns: three times the live budget.
+OFFLINE_SEGMENT_POINTS: Final = 4500
+#: The reference an offline search aligns against: three times the live one.
+OFFLINE_REFERENCE_POINTS: Final = 12_000
+#: RANSAC samples an offline search draws: twice the live search's.
+OFFLINE_RANSAC_SAMPLES: Final = 400_000
+#: Iterations the offline refinement may take to converge: four times the live
+#: cap. It still has to converge; it is given longer to, with no clock to beat.
+OFFLINE_REFINE_ITERATIONS: Final = 200
+#: Frames one search is made over, and how far the next window starts along.
+#: Eight, overlapping by half: measured on the synthetic quarter turn across a
+#: corner (tests/partial_overlap_scene.py, 68% overlap, in the anchor's own
+#: frame), windows of eight were accepted within 0.23 degrees and 1.3 mm of the
+#: truth where every window of twelve - the live search's most - and of five
+#: was refused, twelve as ambiguous (1.05-1.10x) and five for too little
+#: overlap. A window is never more than the live search's twelve.
+WINDOW_FRAMES: Final = min(8, MAX_TENTATIVE_FRAMES)
+WINDOW_STEP: Final = 4
+#: Frames one half of a piece has to hold to be placed at all.
+MIN_HALF_FRAMES: Final = MIN_TENTATIVE_FRAMES
+#: How far the piece's own surface may move, RMS over its points, between where
+#: a half puts it and where the whole piece does (the owner's decision,
+#: 2026-10-01). Judged on the part and not at the camera: about 22 cm away,
+#: the relocalization's same-placement tolerance (1.95 mm at the camera) is
+#: spent by half a degree about the object, and a hand-held partial view
+#: places to about a degree. A join has to be RIGHT here; the joint refinement
+#: across the pieces makes it precise. Every wrong placement measured so far
+#: was far off - 8.7 degrees and 36 mm, 15 degrees and 64 mm, half turns.
+HALF_SURFACE_RMS_MM: Final = 2.0
+#: Why a frame of a left-out piece has no pose, in the dropped-frame record.
+PIECE_LEFT_OUT_TYPE: Final = "piece_not_joined"
+
+ANCHOR: Final = "anchor"
+JOINED_LIVE: Final = "joined live"
+JOINED_OFFLINE: Final = "joined offline"
+LEFT_OUT: Final = "left out"
+
+Progress = Callable[[str], None] | None
+#: How one piece is registered on its own: its clouds in, a registration out.
+#: :func:`scanner3d.pipeline.reconstruct_sweep` unless a caller - a test that
+#: has to be quick, say - hands in another.
+Register = Callable[[Sequence[Sequence[Point]], Callable[[str], None]], SweepReconstruction]
+
+
+@dataclass(frozen=True, slots=True)
+class HalfCheck:
+    """One half of a piece, placed on its own and compared with the whole-piece placement.
+
+    Compared on the piece's own surface (since 2026-10-01): how far every point
+    of the piece moves between where this half puts it and where the whole
+    piece does - RMS, which decides, and the largest. ``rotation_degrees`` is
+    the angle between the two placements, reported and not judged.
+    """
+
+    positions: tuple[int, ...]
+    accepted: bool
+    reason: str
+    surface_rms: float | None
+    surface_max: float | None
+    rotation_degrees: float | None
+    agree: bool
+
+    def as_dict(self) -> dict[str, object]:
+        return {
+            "frames": len(self.positions),
+            "first_position": self.positions[0] if self.positions else None,
+            "last_position": self.positions[-1] if self.positions else None,
+            "accepted": self.accepted,
+            "reason": self.reason,
+            "surface_rms": self.surface_rms,
+            "surface_max": self.surface_max,
+            "rotation_degrees": self.rotation_degrees,
+            "agrees_with_the_whole_piece": self.agree,
+        }
+
+    def words(self) -> str:
+        if not self.accepted:
+            return f"not placed ({self.reason})"
+        return (
+            f"{'agrees' if self.agree else 'DISAGREES'}: the piece's surface "
+            f"{self.surface_rms:.2f} mm RMS ({self.surface_max:.2f} mm at most) and "
+            f"{self.rotation_degrees:.2f} deg from the whole"
+        )
+
+
+@dataclass(frozen=True, slots=True)
+class PieceOutcome:
+    """What became of one piece: the anchor, joined live, joined offline, or left out."""
+
+    number: int
+    segment: str | None
+    started_by: str
+    frames: int
+    placed: int
+    status: str
+    reason: str
+    live: str | None = None
+    overlap: float | None = None
+    frames_on_assembly: int | None = None
+    halves: tuple[HalfCheck, ...] = ()
+    placement: Mapping[str, object] | None = None
+    live_comparison: Mapping[str, object] | None = None
+    #: The whole-piece placement's refinement over every frame of the piece
+    #: that lands on the assembly: its fit, and how far it moved the placement.
+    refinement: Mapping[str, object] | None = None
+
+    @property
+    def joined(self) -> bool:
+        return self.status in (ANCHOR, JOINED_LIVE, JOINED_OFFLINE)
+
+    @property
+    def name(self) -> str:
+        return "the capture root" if self.segment is None else self.segment
+
+    def statement(self) -> str:
+        head = f"piece {self.number} ({self.name}, {self.placed} of {self.frames} frames placed)"
+        if self.status == ANCHOR:
+            return f"{head}: the anchor every other piece is joined to"
+        halves = "; ".join(
+            f"{which} half {half.words()}"
+            for which, half in zip(("first", "second"), self.halves, strict=False)
+        )
+        detail = f" - {halves}" if halves else ""
+        live = f" {self.live}." if self.live else ""
+        if self.status == LEFT_OUT:
+            return f"{head}: LEFT OUT - {self.reason}{detail}.{live}"
+        overlap = (
+            f", {self.frames_on_assembly} frames on the assembly at {self.overlap:.2f} overlap"
+            if self.overlap is not None
+            else ""
+        )
+        return f"{head}: {self.status}{overlap}{detail}.{live}"
+
+    def as_dict(self) -> dict[str, object]:
+        return {
+            "piece": self.number,
+            "directory": self.segment,
+            "started_by": self.started_by,
+            "frames": self.frames,
+            "placed": self.placed,
+            "status": self.status,
+            "reason": self.reason,
+            "live_join": self.live,
+            "overlap": self.overlap,
+            "frames_on_assembly": self.frames_on_assembly,
+            "halves": [half.as_dict() for half in self.halves],
+            "placement": None if self.placement is None else dict(self.placement),
+            "live_comparison": None if self.live_comparison is None else dict(self.live_comparison),
+            "refinement": None if self.refinement is None else dict(self.refinement),
+            "statement": self.statement(),
+        }
+
+
+@dataclass(frozen=True, slots=True)
+class PieceInput:
+    """One piece as registration needs it: which clouds are its frames, and its recorded join."""
+
+    number: int
+    segment: str | None
+    started_by: str
+    positions: tuple[int, ...]
+    join: PieceJoin | None = None
+
+
+def pieces_of(sequence: CaptureSequence) -> tuple[PieceInput, ...]:
+    """Each piece of a read-back capture, as positions in ``sequence.frames``."""
+    at = {frame.index: position for position, frame in enumerate(sequence.frames)}
+    return tuple(
+        PieceInput(
+            number=piece.number,
+            segment=piece.segment,
+            started_by=piece.started_by,
+            positions=tuple(at[frame.index] for frame in piece.frames if frame.index in at),
+            join=piece.join,
+        )
+        for piece in sequence.as_pieces()
+    )
+
+
+@dataclass(slots=True)
+class _Registered:
+    """One piece registered on its own: its placed frames and their poses in its own coordinates."""
+
+    piece: PieceInput
+    positions: list[int]
+    poses: list[Rigid]
+    result: SweepReconstruction
+
+    def pose_at(self, position: int) -> Rigid | None:
+        try:
+            return self.poses[self.positions.index(position)]
+        except ValueError:
+            return None
+
+
+def _every_point(clouds: Sequence[Sequence[Point]], poses: Sequence[Rigid]) -> tuple[Point, ...]:
+    """Every point of ``clouds``, each carried by its pose: no sample, so no sampling choice."""
+    points: list[Point] = []
+    for cloud, pose in zip(clouds, poses, strict=True):
+        points.extend(pose.apply_all(cloud))
+    return tuple(points)
+
+
+@dataclass(slots=True)
+class _Assembly:
+    """Placed frames in the anchor's coordinates, and what it takes to search against them."""
+
+    poses: dict[int, Rigid] = field(default_factory=dict)
+    members: list[int] = field(default_factory=list)
+    version: int = 0
+    _reference: tuple[Point, ...] | None = None
+    _every: tuple[Point, ...] | None = None
+    _model: object = None
+    _grid: object = None
+
+    def add(self, number: int, positions: Sequence[int], poses: Sequence[Rigid]) -> None:
+        for position, pose in zip(positions, poses, strict=True):
+            self.poses[position] = pose
+        self.members.append(number)
+        self.version += 1
+        self._reference = self._every = self._model = self._grid = None
+
+    def every_point(self, clouds: Sequence[Sequence[Point]]) -> tuple[Point, ...]:
+        """Every point of every placed frame, in assembly coordinates: what a refinement fits."""
+        if self._every is None:
+            order = sorted(self.poses)
+            self._every = _every_point([clouds[p] for p in order], [self.poses[p] for p in order])
+        return self._every
+
+    def reference(self, clouds: Sequence[Sequence[Point]]) -> tuple[Point, ...]:
+        if self._reference is None:
+            order = sorted(self.poses)
+            self._reference = bounded_reference(
+                [clouds[p] for p in order],
+                [self.poses[p] for p in order],
+                limit=OFFLINE_REFERENCE_POINTS,
+            )
+        return self._reference
+
+    def model(self, clouds: Sequence[Sequence[Point]], backend: str) -> FeatureCloud | None:
+        if self._model is None:
+            from scanner3d.feature_search import unavailable_reason, view_cloud
+
+            order = sorted(self.poses)
+            self._model = (
+                view_cloud(
+                    [clouds[p] for p in order],
+                    [self.poses[p] for p in order],
+                    with_free_space=True,
+                )
+                if unavailable_reason(backend) is None
+                else False
+            )
+        return None if self._model is False else self._model  # type: ignore[return-value]
+
+    def overlap(
+        self, clouds: Sequence[Sequence[Point]], cloud: Sequence[Point], pose: Rigid
+    ) -> float:
+        tolerance = OVERLAP_TOLERANCE_MULTIPLE * NOISE_FLOOR
+        if self._grid is None:
+            try:
+                from scanner3d.multiview import OverlapGrid
+
+                self._grid = OverlapGrid(self.reference(clouds), tolerance=tolerance)
+            except ImportError:  # pragma: no cover - numpy is a dependency
+                self._grid = False
+        if self._grid:
+            return float(self._grid.fraction(cloud, pose))  # type: ignore[attr-defined]
+        from scanner3d.multiview import overlap_fraction
+
+        return overlap_fraction(cloud, self.reference(clouds), pose, tolerance=tolerance)
+
+
+@dataclass(frozen=True, slots=True)
+class _Placement:
+    """A piece's placement in the assembly: piece coordinates into the assembly's."""
+
+    transform: Rigid
+    result: Relocalization | None
+    positions: tuple[int, ...]
+
+
+def _windows(frames: Sequence[int]) -> list[list[int]]:
+    """Runs of :data:`WINDOW_FRAMES` every :data:`WINDOW_STEP`, and one ending at the last."""
+    if len(frames) <= WINDOW_FRAMES:
+        return [list(frames)]
+    windows = [
+        list(frames[start : start + WINDOW_FRAMES])
+        for start in range(0, len(frames) - WINDOW_FRAMES + 1, WINDOW_STEP)
+    ]
+    tail = list(frames[-WINDOW_FRAMES:])
+    if windows[-1] != tail:
+        windows.append(tail)
+    return windows
+
+
+def _search(
+    registered: _Registered,
+    frames: Sequence[int],
+    assembly: _Assembly,
+    clouds: Sequence[Sequence[Point]],
+    *,
+    backend: str,
+) -> tuple[_Placement | None, Relocalization | None]:
+    """The best accepted placement of these frames of a piece, and the best refusal otherwise.
+
+    Each window is searched from nothing: its frames' own poses, re-anchored on
+    its first, against the assembly. Best is most overlap, then least residual.
+    """
+    reference = assembly.reference(clouds)
+    model = assembly.model(clouds, backend)
+    best: tuple[float, float, _Placement] | None = None
+    closest: Relocalization | None = None
+    for window in _windows(frames):
+        poses = [registered.pose_at(position) for position in window]
+        if any(pose is None for pose in poses):  # pragma: no cover - placed frames only
+            continue
+        base = poses[0].inverse()  # type: ignore[union-attr]
+        result = relocalize(
+            [clouds[position] for position in window],
+            [base.compose(pose) for pose in poses],  # type: ignore[arg-type]
+            reference,
+            backend=backend,
+            model=model,
+            segment_points=OFFLINE_SEGMENT_POINTS,
+            ransac_samples=OFFLINE_RANSAC_SAMPLES,
+            refine_iterations=OFFLINE_REFINE_ITERATIONS,
+        )
+        if not result.accepted or result.bridge is None or result.best is None:
+            if closest is None or (
+                result.best is not None
+                and (closest.best is None or result.best.overlap > closest.best.overlap)
+            ):
+                closest = result
+            continue
+        placement = _Placement(result.bridge.compose(base), result, tuple(window))
+        key = (result.best.overlap, -result.best.rmse)
+        if best is None or key > best[:2]:
+            best = (key[0], key[1], placement)
+    if best is None:
+        return None, closest
+    return best[2], None
+
+
+@dataclass(frozen=True, slots=True)
+class _Refined:
+    """A placement refined over many of a piece's frames at once, or why it could not be."""
+
+    transform: Rigid | None
+    record: Mapping[str, object]
+    refusal: str
+
+
+def _refine(
+    registered: _Registered,
+    frames: Sequence[int],
+    initial: Rigid,
+    assembly: _Assembly,
+    clouds: Sequence[Sequence[Point]],
+    *,
+    backend: str,
+) -> _Refined:
+    """``initial`` refined over every one of ``frames`` at once, under the search's own gates.
+
+    A window places a piece from eight of its frames, and eight frames of a
+    hand-held partial view place it to about half a degree - 2 to 6 mm at the
+    camera between neighbouring windows of one piece (20260928-150210's second
+    Resume and 20260930-160546's pieces, 2026-09-30). So the placement a piece
+    is joined at, and the placement of each half it is confirmed by, is the
+    point-to-plane fit the search refines with, started where the search put
+    the frames and run over ALL of them, their own registered poses holding
+    them together, against EVERY point of the assembly. Every point, because a
+    sample is a choice: fitted to samples of 4,500 and 12,000 points, as the
+    search's own refinement is, the same frames of those pieces moved by
+    0.3-1.0 degrees with the sample, and a half and its whole disagreed by up
+    to 4.4 mm for that reason alone. The fit has to converge, and clear the
+    residual, matched, used and overlap gates a search's winner clears. A
+    refinement only finds the nearest fit: where the frames go is the search's
+    decision, and each half is searched for from nothing.
+    """
+    source = _every_point(
+        [clouds[position] for position in frames],
+        [registered.pose_at(position) for position in frames],  # type: ignore[misc]
+    )
+    reference = assembly.every_point(clouds)
+    record: dict[str, object] = {
+        "frames": len(frames),
+        "points": len(source),
+        "assembly_points": len(reference),
+    }
+    try:
+        from scanner3d.icp_plane import icp_point_to_plane
+
+        fit = icp_point_to_plane(
+            source,
+            reference,
+            initial=initial,
+            backend=backend,
+            max_iterations=OFFLINE_REFINE_ITERATIONS,
+        )
+    except (ScannerError, ValueError, ZeroDivisionError, OverflowError) as exc:
+        return _Refined(
+            None,
+            record,
+            f"refined over its {len(frames)} frames, the fit failed ({type(exc).__name__}: {exc})",
+        )
+    overlap = assembly.overlap(clouds, source, fit.transform)
+    moved = placement_agreement(
+        {p: initial.compose(registered.pose_at(p)) for p in frames},  # type: ignore[arg-type]
+        {p: fit.transform.compose(registered.pose_at(p)) for p in frames},  # type: ignore[arg-type]
+    )
+    record.update(
+        rmse=fit.rmse,
+        converged=fit.converged,
+        iterations=fit.iterations,
+        matched_fraction=fit.matched_fraction,
+        used_fraction=fit.used_fraction,
+        overlap=overlap,
+        moved_rotation_degrees=moved.worst_degrees,
+        moved_translation=moved.worst_distance,
+        moved_within_same_placement=moved.agree,
+    )
+    refusals: list[str] = []
+    if not fit.converged:
+        refusals.append(f"it used all {fit.iterations} iterations and was still moving")
+    if fit.rmse > RESIDUAL_MULTIPLE * NOISE_FLOOR:
+        refusals.append(
+            f"residual {fit.rmse:.3f} is over the {RESIDUAL_MULTIPLE * NOISE_FLOOR:.3f} gate"
+        )
+    if fit.matched_fraction < MIN_MATCHED_FRACTION:
+        refusals.append(
+            f"only {fit.matched_fraction:.2f} found a partner, under {MIN_MATCHED_FRACTION}"
+        )
+    if fit.used_fraction < MIN_USED_FRACTION:
+        refusals.append(
+            f"only {fit.used_fraction:.2f} survived the trim, under {MIN_USED_FRACTION}"
+        )
+    if overlap < MIN_OVERLAP:
+        refusals.append(f"it overlaps the assembly by {overlap:.2f}, under {MIN_OVERLAP}")
+    if refusals:
+        return _Refined(
+            None, record, f"refined over its {len(frames)} frames, " + "; ".join(refusals)
+        )
+    return _Refined(fit.transform, record, "")
+
+
+@dataclass(frozen=True, slots=True)
+class _Confirmation:
+    """What self-confirmation found: the whole-piece placement, and the two halves against it."""
+
+    confirmed: bool
+    reason: str
+    halves: tuple[HalfCheck, ...]
+    landing: int
+    overlap: float
+    #: The placement to join the piece at: the whole-piece placement, if confirmed.
+    placement: Rigid | None
+    refinement: Mapping[str, object] | None
+    #: The whole-piece placement whether or not it was confirmed, if there was one.
+    whole: Rigid | None = None
+
+
+def _landing(
+    registered: _Registered,
+    placement: Rigid,
+    assembly: _Assembly,
+    clouds: Sequence[Sequence[Point]],
+) -> tuple[list[int], float]:
+    """The piece's frames that land on the assembly under ``placement``, and their mean overlap."""
+    overlaps = {
+        position: assembly.overlap(clouds, clouds[position], placement.compose(pose))
+        for position, pose in zip(registered.positions, registered.poses, strict=True)
+    }
+    landing = [
+        position for position in registered.positions if overlaps[position] >= MIN_FRAME_OVERLAP
+    ]
+    mean = sum(overlaps[p] for p in landing) / len(landing) if landing else 0.0
+    return landing, mean
+
+
+def _surface(registered: _Registered, clouds: Sequence[Sequence[Point]]) -> NDArray[np.float64]:
+    """Every point of the piece's placed frames, in the piece's own coordinates."""
+    import numpy as np
+
+    parts = []
+    for position, pose in zip(registered.positions, registered.poses, strict=True):
+        cloud = np.asarray(clouds[position], dtype=np.float64).reshape(-1, 3)
+        if len(cloud):
+            parts.append(
+                cloud @ np.asarray(pose.rotation, dtype=np.float64).T
+                + np.asarray(pose.translation, dtype=np.float64)
+            )
+    return np.concatenate(parts) if parts else np.zeros((0, 3))
+
+
+def _surface_motion(
+    points: NDArray[np.float64], first: Rigid, second: Rigid
+) -> tuple[float, float]:
+    """How far ``points`` move between two placements of them: RMS and largest, in mm."""
+    import numpy as np
+
+    if not len(points):
+        return 0.0, 0.0
+    rotation = np.asarray(second.rotation, dtype=np.float64) - np.asarray(
+        first.rotation, dtype=np.float64
+    )
+    shift = np.asarray(second.translation, dtype=np.float64) - np.asarray(
+        first.translation, dtype=np.float64
+    )
+    distances = np.linalg.norm(points @ rotation.T + shift, axis=1)
+    return float(np.sqrt(np.mean(distances * distances))), float(distances.max())
+
+
+def _confirm(
+    registered: _Registered,
+    initial: Rigid,
+    assembly: _Assembly,
+    clouds: Sequence[Sequence[Point]],
+    *,
+    backend: str,
+    searched: bool = True,
+) -> _Confirmation:
+    """Place the whole piece from ``initial``, then two disjoint halves of it from nothing.
+
+    The whole-piece placement is ``initial`` refined over every frame of the
+    piece that lands on the assembly (:func:`_refine`). Each half is searched
+    for independently and refined over its own frames the same way, and both
+    must put the piece's own surface within :data:`HALF_SURFACE_RMS_MM` RMS of
+    where the whole piece puts it (:func:`_surface_motion`).
+
+    A refinement is used only where it converges and clears its gates. Where
+    it does not, a placement the search accepted stands as the search left it
+    - it cleared every gate over its own window - and the record says so;
+    ``searched=False`` marks ``initial`` as a recorded live join, which the
+    search never accepted here, and then nothing stands in for it.
+    """
+    first, _ = _landing(registered, initial, assembly, clouds)
+    needed = 2 * MIN_HALF_FRAMES
+    if len(first) < needed:
+        return _Confirmation(
+            False,
+            f"only {len(first)} of its frames land on the assembly under this placement, and "
+            f"confirming it takes two disjoint halves of at least {MIN_HALF_FRAMES}",
+            (),
+            len(first),
+            0.0,
+            None,
+            None,
+        )
+    whole = _refine(registered, first, initial, assembly, clouds, backend=backend)
+    record = {**whole.record, "used": whole.transform is not None, "refusal": whole.refusal or None}
+    if whole.transform is not None:
+        placement = whole.transform
+    elif searched:
+        placement = initial
+    else:
+        return _Confirmation(
+            False,
+            f"the whole piece could not be placed from it: {whole.refusal}",
+            (),
+            len(first),
+            0.0,
+            None,
+            record,
+        )
+    landing, mean = _landing(registered, placement, assembly, clouds)
+    if len(landing) < needed:
+        return _Confirmation(
+            False,
+            f"only {len(landing)} of its frames land on the assembly under the whole-piece "
+            f"placement, and confirming it takes two disjoint halves of at least "
+            f"{MIN_HALF_FRAMES}",
+            (),
+            len(landing),
+            mean,
+            None,
+            record,
+            placement,
+        )
+    # Alternate frames: each half covers everything the piece showed the
+    # assembly, from frames the other half does not hold. A split into the
+    # earlier and the later frames was measured first and refused a piece
+    # the search placed within 0.23 degrees of the truth (the synthetic
+    # quarter turn across a corner): its later frames, placed alone, were
+    # ambiguous - which is the view, not the placement, failing a test.
+    halves: list[HalfCheck] = []
+    surface: NDArray[np.float64] | None = None
+    for half in (landing[0::2], landing[1::2]):
+        found, refused = _search(registered, half, assembly, clouds, backend=backend)
+        if found is None:
+            halves.append(
+                HalfCheck(
+                    tuple(half),
+                    False,
+                    evidence_summary(refused) if refused is not None else "nothing to place",
+                    None,
+                    None,
+                    None,
+                    False,
+                )
+            )
+            continue
+        alone = _refine(registered, half, found.transform, assembly, clouds, backend=backend)
+        words = evidence_summary(found.result) if found.result is not None else ""
+        if alone.transform is None:
+            words += f"; its refinement was not used ({alone.refusal}), the search's placement was"
+        if surface is None:
+            surface = _surface(registered, clouds)
+        rms, largest = _surface_motion(surface, placement, alone.transform or found.transform)
+        turned = placement.inverse().compose(alone.transform or found.transform)
+        halves.append(
+            HalfCheck(
+                tuple(half),
+                True,
+                words,
+                rms,
+                largest,
+                math.degrees(turned.rotation_angle),
+                rms <= HALF_SURFACE_RMS_MM,
+            )
+        )
+    confirmed = all(half.accepted and half.agree for half in halves)
+    reason = (
+        ""
+        if confirmed
+        else "its two halves, placed independently, did not both put the piece's own surface "
+        f"where the whole piece did (within {HALF_SURFACE_RMS_MM:g} mm RMS over its points)"
+    )
+    return _Confirmation(
+        confirmed,
+        reason,
+        tuple(halves),
+        len(landing),
+        mean,
+        placement if confirmed else None,
+        record,
+        placement,
+    )
+
+
+def _live_placement(
+    registered: _Registered, join: PieceJoin, assembly: _Assembly, positions_of: Mapping[int, int]
+) -> Rigid | None:
+    """What a recorded live join says the piece's placement is, if the assembly can express it."""
+    reference = positions_of.get(join.reference_index)
+    anchor = positions_of.get(join.anchor_index)
+    if reference is None or anchor is None or reference not in assembly.poses:
+        return None
+    anchor_pose = registered.pose_at(anchor)
+    if anchor_pose is None:
+        return None
+    return assembly.poses[reference].compose(join.transform).compose(anchor_pose.inverse())
+
+
+def _compare(registered: _Registered, first: Rigid, second: Rigid) -> dict[str, object]:
+    agreement = placement_agreement(
+        {
+            p: first.compose(pose)
+            for p, pose in zip(registered.positions, registered.poses, strict=True)
+        },
+        {
+            p: second.compose(pose)
+            for p, pose in zip(registered.positions, registered.poses, strict=True)
+        },
+    )
+    return agreement.as_dict()
+
+
+def _join(
+    registered: _Registered,
+    assembly: _Assembly,
+    clouds: Sequence[Sequence[Point]],
+    positions_of: Mapping[int, int],
+    *,
+    backend: str,
+    use_live_joins: bool,
+    report: Callable[[str], None],
+) -> tuple[PieceOutcome, Rigid | None]:
+    """Join one registered piece to the assembly by evidence, or say why it cannot be."""
+    piece = registered.piece
+    base = {
+        "number": piece.number,
+        "segment": piece.segment,
+        "started_by": piece.started_by,
+        "frames": len(piece.positions),
+        "placed": len(registered.positions),
+    }
+    live = (
+        _live_placement(registered, piece.join, assembly, positions_of)
+        if piece.join is not None
+        else None
+    )
+    live_note: str | None = None
+    if piece.join is not None and live is None:
+        live_note = (
+            f"its {piece.join.kind} ({piece.join.source}) relates it to frame "
+            f"{piece.join.reference_index}, which is not placed in the assembly yet"
+        )
+    if live is not None and piece.join is not None and use_live_joins:
+        checked = _confirm(registered, live, assembly, clouds, backend=backend, searched=False)
+        moved = checked.refinement or {}
+        held = bool(moved.get("moved_within_same_placement"))
+        if checked.confirmed and checked.placement is not None and held:
+            return (
+                PieceOutcome(
+                    **base,  # type: ignore[arg-type]
+                    status=JOINED_LIVE,
+                    reason="",
+                    live=f"its {piece.join.kind} was confirmed offline",
+                    overlap=checked.overlap,
+                    frames_on_assembly=checked.landing,
+                    halves=checked.halves,
+                    placement={
+                        "transform": checked.placement.as_dict(),
+                        "source": piece.join.source,
+                        "recorded": live.as_dict(),
+                    },
+                    refinement=checked.refinement,
+                ),
+                checked.placement,
+            )
+        why = (
+            checked.reason
+            if not checked.confirmed
+            else (
+                f"refined over its {moved.get('frames')} frames on the assembly, the evidence "
+                f"moves it {float(cast(float, moved.get('moved_rotation_degrees', 0.0))):.2f} deg "
+                f"and {float(cast(float, moved.get('moved_translation', 0.0))):.2f} mm, outside "
+                "the same-placement tolerance - the frame it was recorded against may be placed "
+                "differently here than it was live"
+            )
+        )
+        live_note = f"its {piece.join.kind} was NOT confirmed offline: {why}"
+        report(f"  piece {piece.number}: {live_note}; searching for it offline")
+    found, refused = _search(registered, registered.positions, assembly, clouds, backend=backend)
+    if found is None:
+        why = evidence_summary(refused) if refused is not None else "nothing to place"
+        return (
+            PieceOutcome(
+                **base,  # type: ignore[arg-type]
+                status=LEFT_OUT,
+                reason=f"no window of it could be placed against the assembly ({why})",
+                live=live_note,
+                placement=None if refused is None else refused.as_dict(),
+            ),
+            None,
+        )
+    checked = _confirm(registered, found.transform, assembly, clouds, backend=backend)
+    final = checked.whole if checked.whole is not None else found.transform
+    comparison = _compare(registered, final, live) if live is not None else None
+    if comparison is not None and not use_live_joins and piece.join is not None:
+        same = "the same placement" if comparison["agree"] else "NOT the same placement"
+        live_note = (
+            f"its {piece.join.kind} was set aside for this run; offline placement vs live: "
+            f"{comparison['worst_rotation_degrees']:.2f} deg, "
+            f"{comparison['worst_translation']:.2f} mm at worst over its frames ({same})"
+        )
+    record = {
+        "transform": final.as_dict(),
+        "window_positions": list(found.positions),
+        "window_transform": found.transform.as_dict(),
+        "relocalization": found.result.as_dict() if found.result is not None else None,
+    }
+    if not checked.confirmed or checked.placement is None:
+        return (
+            PieceOutcome(
+                **base,  # type: ignore[arg-type]
+                status=LEFT_OUT,
+                reason=checked.reason,
+                live=live_note,
+                overlap=checked.overlap,
+                frames_on_assembly=checked.landing,
+                halves=checked.halves,
+                placement=record,
+                live_comparison=comparison,
+                refinement=checked.refinement,
+            ),
+            None,
+        )
+    return (
+        PieceOutcome(
+            **base,  # type: ignore[arg-type]
+            status=JOINED_OFFLINE,
+            reason="",
+            live=live_note,
+            overlap=checked.overlap,
+            frames_on_assembly=checked.landing,
+            halves=checked.halves,
+            placement=record,
+            live_comparison=comparison,
+            refinement=checked.refinement,
+        ),
+        checked.placement,
+    )
+
+
+def _register(
+    piece: PieceInput,
+    clouds: Sequence[Sequence[Point]],
+    *,
+    backend: str,
+    workers: int,
+    point_to_plane: bool,
+    robust: bool,
+    joint_refinement: bool,
+    report: Callable[[str], None],
+    register: Register | None = None,
+) -> _Registered | PieceOutcome:
+    base = {
+        "number": piece.number,
+        "segment": piece.segment,
+        "started_by": piece.started_by,
+        "frames": len(piece.positions),
+    }
+    if len(piece.positions) < MIN_PIECE_FRAMES:
+        return PieceOutcome(
+            **base,  # type: ignore[arg-type]
+            placed=0,
+            status=LEFT_OUT,
+            reason=(
+                f"it holds {len(piece.positions)} frame(s), under the {MIN_PIECE_FRAMES} a piece "
+                "is joined from - two disjoint halves of at least three"
+            ),
+        )
+    report(f"registering piece {piece.number} ({len(piece.positions)} frames) on its own")
+    own = [clouds[position] for position in piece.positions]
+
+    def progress(line: str) -> None:
+        report(f"  piece {piece.number}: {line.strip()}")
+
+    try:
+        result = (
+            register(own, progress)
+            if register is not None
+            else reconstruct_sweep(
+                own,
+                backend=backend,
+                workers=workers,
+                point_to_plane=point_to_plane,
+                robust=robust,
+                joint_refinement=joint_refinement,
+                on_progress=progress,
+            )
+        )
+    except PipelineNotAllowed as exc:
+        return PieceOutcome(
+            **base,  # type: ignore[arg-type]
+            placed=0,
+            status=LEFT_OUT,
+            reason=f"it could not be registered on its own: {exc}",
+        )
+    positions = [piece.positions[index] for index in result.positions]
+    if len(positions) < MIN_PIECE_FRAMES:
+        return PieceOutcome(
+            **base,  # type: ignore[arg-type]
+            placed=len(positions),
+            status=LEFT_OUT,
+            reason=(
+                f"only {len(positions)} of its frames could be placed, under the "
+                f"{MIN_PIECE_FRAMES} a piece is joined from"
+            ),
+        )
+    return _Registered(piece, positions, list(result.poses), result)
+
+
+def _grow(
+    seed: _Registered,
+    candidates: Sequence[_Registered],
+    clouds: Sequence[Sequence[Point]],
+    positions_of: Mapping[int, int],
+    *,
+    backend: str,
+    use_live_joins: bool,
+    report: Callable[[str], None],
+) -> tuple[_Assembly, dict[int, PieceOutcome]]:
+    """Join pieces to the assembly grown from ``seed``, best first, until none will."""
+    assembly = _Assembly()
+    assembly.add(seed.piece.number, seed.positions, seed.poses)
+    outcomes: dict[int, PieceOutcome] = {
+        seed.piece.number: PieceOutcome(
+            number=seed.piece.number,
+            segment=seed.piece.segment,
+            started_by=seed.piece.started_by,
+            frames=len(seed.piece.positions),
+            placed=len(seed.positions),
+            status=ANCHOR,
+            reason="",
+        )
+    }
+    remaining = {registered.piece.number: registered for registered in candidates}
+    confirmed: dict[int, tuple[PieceOutcome, Rigid]] = {}
+    tried_at: dict[int, int] = {}
+    while remaining:
+        for number, registered in remaining.items():
+            if number in confirmed or tried_at.get(number) == assembly.version:
+                continue
+            report(
+                f"joining piece {number} ({len(registered.positions)} placed frames) to the "
+                f"assembly of piece(s) {', '.join(str(m) for m in assembly.members)}"
+            )
+            outcome, placement = _join(
+                registered,
+                assembly,
+                clouds,
+                positions_of,
+                backend=backend,
+                use_live_joins=use_live_joins,
+                report=report,
+            )
+            tried_at[number] = assembly.version
+            if placement is not None:
+                confirmed[number] = (outcome, placement)
+            else:
+                outcomes[number] = outcome
+            report(f"  {outcome.statement()}")
+        if not confirmed:
+            break
+        number = max(
+            confirmed,
+            key=lambda n: (confirmed[n][0].frames_on_assembly or 0, confirmed[n][0].overlap or 0.0),
+        )
+        outcome, placement = confirmed.pop(number)
+        registered = remaining.pop(number)
+        assembly.add(number, registered.positions, [placement.compose(p) for p in registered.poses])
+        outcomes[number] = outcome
+    return assembly, outcomes
+
+
+def assemble(
+    pieces: Sequence[PieceInput],
+    clouds: Sequence[Sequence[Point]],
+    frame_indices: Sequence[int],
+    *,
+    backend: str = "python",
+    workers: int = 1,
+    point_to_plane: bool = True,
+    robust: bool = True,
+    joint_refinement: bool = True,
+    use_live_joins: bool = True,
+    on_progress: Progress = None,
+    register: Register | None = None,
+) -> SweepReconstruction:
+    """Register each piece on its own, join them by evidence, and refine the whole together.
+
+    ``clouds`` are every frame of the capture in sequence order and
+    ``frame_indices`` their global indices, which is what recorded joins name.
+    ``use_live_joins=False`` sets every recorded join aside, so that what the
+    evidence alone does can be compared with what was recorded live.
+
+    Returns a :class:`~scanner3d.pipeline.SweepReconstruction` of the largest
+    joined assembly: its poses for the placed frames of the joined pieces, in
+    sequence order, every other frame among the dropped ones with the reason
+    its piece was left out, and :attr:`~scanner3d.pipeline.SweepReconstruction.pieces`
+    saying what became of each piece. Raises
+    :class:`~scanner3d.pipeline.PipelineNotAllowed` when not one piece could be
+    registered.
+    """
+
+    def report(message: str) -> None:
+        if callable(on_progress):
+            on_progress(message)
+
+    began = time.monotonic()
+    if len(frame_indices) != len(clouds):
+        raise PipelineNotAllowed(f"{len(clouds)} clouds and {len(frame_indices)} frame indices")
+    positions_of = {index: position for position, index in enumerate(frame_indices)}
+    report(f"this capture was scanned in {len(pieces)} pieces; registering each on its own")
+    registered: list[_Registered] = []
+    outcomes: dict[int, PieceOutcome] = {}
+    for piece in pieces:
+        found = _register(
+            piece,
+            clouds,
+            backend=backend,
+            workers=workers,
+            point_to_plane=point_to_plane,
+            robust=robust,
+            joint_refinement=joint_refinement,
+            report=report,
+            register=register,
+        )
+        if isinstance(found, PieceOutcome):
+            outcomes[piece.number] = found
+            report(f"  {found.statement()}")
+        else:
+            registered.append(found)
+    if not registered:
+        raise PipelineNotAllowed(
+            "not one piece of this capture could be registered on its own: "
+            + "; ".join(outcome.statement() for outcome in outcomes.values())
+        )
+    registered.sort(key=lambda r: (-len(r.positions), r.piece.number))
+    assembly, joined = _grow(
+        registered[0],
+        registered[1:],
+        clouds,
+        positions_of,
+        backend=backend,
+        use_live_joins=use_live_joins,
+        report=report,
+    )
+    left = [r for r in registered[1:] if joined[r.piece.number].status == LEFT_OUT]
+    # The largest joined assembly is the one exported. The pieces left out of
+    # this one could only make a larger one between them if they hold more
+    # frames than it does, so they are only tried against each other then.
+    if len(left) >= 2 and sum(len(r.positions) for r in left) > len(assembly.poses):
+        report("the pieces left out hold more frames than the assembly; joining them to each other")
+        other, among = _grow(
+            left[0],
+            left[1:],
+            clouds,
+            positions_of,
+            backend=backend,
+            use_live_joins=use_live_joins,
+            report=report,
+        )
+        if len(other.poses) > len(assembly.poses):
+            for number in assembly.members:
+                joined[number] = _left_out(
+                    joined[number],
+                    f"its assembly of {len(assembly.poses)} frames is smaller than the "
+                    f"{len(other.poses)} joined from piece(s) "
+                    f"{', '.join(str(m) for m in other.members)}",
+                )
+            assembly = other
+            joined.update(among)
+        else:
+            for number in other.members:
+                if number in among and among[number].joined and number in joined:
+                    joined[number] = _left_out(
+                        joined[number],
+                        f"{joined[number].reason}; it joins piece(s) "
+                        f"{', '.join(str(m) for m in other.members if m != number)} but that "
+                        "assembly is smaller than the one exported",
+                    )
+    outcomes.update(joined)
+    order = sorted(assembly.poses)
+    piece_of = {position: r.piece.number for r in registered for position in r.positions}
+    poses = [assembly.poses[position] for position in order]
+    from scanner3d.joint_refinement import refine_poses, skipped
+
+    refinement: JointRefinement
+    if joint_refinement and len(assembly.members) > 1:
+        report(f"joint refinement across the {len(assembly.members)} joined pieces")
+        final, refinement = refine_poses(
+            [clouds[position] for position in order],
+            poses,
+            backend=backend,
+            on_progress=report,
+            pieces=[piece_of[position] for position in order],
+        )
+    elif len(assembly.members) == 1:
+        # One piece: its own registration's refinement is the refinement.
+        anchor = next(r for r in registered if r.piece.number == assembly.members[0])
+        final = tuple(poses)
+        refinement = anchor.result.joint_refinement or skipped("it was not requested", len(order))
+    else:
+        final, refinement = tuple(poses), skipped("it was not requested", len(order))
+    ordered = [outcomes[piece.number] for piece in pieces if piece.number in outcomes]
+    dropped: list[DroppedFrame] = []
+    placed_set = set(order)
+    for r in registered:
+        for item in r.result.dropped:
+            position = r.piece.positions[item.frame]
+            dropped.append(DroppedFrame(position, item.failure_type, item.message, item.decision))
+    for piece in pieces:
+        outcome = outcomes[piece.number]
+        for position in piece.positions:
+            if position in placed_set or any(item.frame == position for item in dropped):
+                continue
+            dropped.append(
+                DroppedFrame(
+                    position,
+                    PIECE_LEFT_OUT_TYPE,
+                    f"piece {piece.number} is not in the exported assembly: {outcome.reason}",
+                )
+            )
+    dropped.sort(key=lambda item: item.frame)
+    limitations = [
+        f"This capture was scanned in {len(pieces)} pieces. Each was registered on its own and "
+        f"joined to the others by evidence: {len(assembly.members)} of them are in this "
+        "reconstruction, joined by placing each against the assembly with the relocalization's "
+        "search and every one of its gates, and confirmed by placing two disjoint halves of it "
+        "independently. What became of each piece, and the evidence, is under pieces.",
+        refinement.statement(),
+    ]
+    report(f"pieces joined in {time.monotonic() - began:.1f} s")
+    return SweepReconstruction(
+        poses=tuple(final),
+        frames=len(clouds),
+        revisits_found=sum(
+            r.result.revisits_found for r in registered if r.piece.number in assembly.members
+        ),
+        chained_score=None,
+        optimised_score=None,
+        optimised=False,
+        converged=False,
+        limitations=tuple(limitations),
+        tracking={
+            "pieces": {str(r.piece.number): dict(r.result.tracking or {}) for r in registered}
+        },
+        placed=tuple(order),
+        dropped=tuple(dropped),
+        joint_refinement=refinement,
+        pieces=tuple(outcome.as_dict() for outcome in ordered),
+    )
+
+
+def _left_out(outcome: PieceOutcome, reason: str) -> PieceOutcome:
+    return PieceOutcome(
+        number=outcome.number,
+        segment=outcome.segment,
+        started_by=outcome.started_by,
+        frames=outcome.frames,
+        placed=outcome.placed,
+        status=LEFT_OUT,
+        reason=reason,
+        live=outcome.live,
+        overlap=outcome.overlap,
+        frames_on_assembly=outcome.frames_on_assembly,
+        halves=outcome.halves,
+        placement=outcome.placement,
+        live_comparison=outcome.live_comparison,
+        refinement=outcome.refinement,
+    )
+
+
+def assemble_capture(
+    sequence: CaptureSequence,
+    clouds: Sequence[Sequence[Point]],
+    **kwargs: object,
+) -> SweepReconstruction:
+    """:func:`assemble` for a capture read back by the capture reader."""
+    return assemble(
+        pieces_of(sequence),
+        clouds,
+        [frame.index for frame in sequence.frames],
+        **kwargs,  # type: ignore[arg-type]
+    )
+
+
+def piece_lines(result: SweepReconstruction) -> list[str]:
+    """One line per piece, for a report: joined live, joined offline, or left out, and why."""
+    return [str(piece.get("statement", "")) for piece in result.pieces]

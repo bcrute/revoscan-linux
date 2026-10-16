@@ -25,7 +25,7 @@ for continuing. Hold off on a new print while checking the existing staircase.
 
 The owner then supplied **16.08 and 25.98 mm**, explicitly from the object's
 bottom to the tops of the two highest staircase treads. These are recorded
-verbatim in the [supplemental physical-print record](../reference/targets/reconstruction_v1/prints/physical-print-20260831-steps-20260910.json).
+verbatim in the [supplemental physical-print record](../../reference/targets/reconstruction_v1/prints/physical-print-20260831-steps-20260910.json).
 They map to nominal total heights 16 and 26 mm (`step_10mm_top` and
 `step_20mm_top`); the CAD surface names encode heights above the nominal base.
 The 16.08 mm reading is **not** the height of the separate pocket plateau above

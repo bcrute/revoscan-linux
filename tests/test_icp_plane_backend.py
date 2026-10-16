@@ -45,7 +45,12 @@ from scanner3d.compute import (
     _ScipyBackend,
 )
 from scanner3d.geometry import Point, Rigid, rotation_about_axis
-from scanner3d.icp_plane import estimate_normals, icp_point_to_plane
+from scanner3d.icp_plane import (
+    IcpPlaneCorrespondencesInsufficient,
+    estimate_normals,
+    icp_point_to_plane,
+    prepare_point_to_plane,
+)
 
 NUMPY_AVAILABLE, _NUMPY_REASON = _probe_numpy()
 SCIPY_AVAILABLE, _SCIPY_REASON = _probe_scipy()
@@ -146,6 +151,92 @@ def test_icp_point_to_plane_backend_matches_default_to_convergence(
     trans_err = math.dist(reference.transform.translation, accelerated.transform.translation)
     assert rot_err < 1e-4, f"{backend_name} converged rotation disagrees: {rot_err}"
     assert trans_err < 1e-4, f"{backend_name} converged translation disagrees: {trans_err}"
+
+
+# --- the array path: the same fit, number for number (2026-09-29) ----------------
+
+
+def _fields(result: object) -> tuple[object, ...]:
+    """Every field of an :class:`~scanner3d.icp_plane.IcpPlaneResult`, compared exactly."""
+    return tuple(
+        getattr(result, name)
+        for name in (
+            "transform",
+            "rmse",
+            "iterations",
+            "converged",
+            "correspondences",
+            "trimmed",
+            "rejected",
+            "source_points",
+            "target_points",
+            "target_points_with_normal",
+            "voxel_size",
+            "max_correspondence_distance",
+            "keep_fraction",
+            "trim_distance",
+            "convergence_threshold",
+            "normal_neighbours",
+            "resolved_backend",
+        )
+    )
+
+
+@needs_scipy
+@pytest.mark.parametrize("n", [300, 2600])
+def test_the_array_path_returns_exactly_what_icp_point_to_plane_returns(n: int) -> None:
+    """Prepared once and fitted from many starts over arrays: the identical results.
+
+    Not close - identical, bit for bit, including the iteration count, the
+    trim distance and the residual: :mod:`scanner3d.relocalize` takes this
+    path for its refinements, and a decision sitting on a gate must not move.
+    2600 points is past the downsampling threshold, so the voxel grid is
+    exercised too.
+    """
+    source, target = _scene(n, seed=40 + n)
+    prepared = prepare_point_to_plane(source, target, backend="scipy")
+    assert prepared.arrays_available
+    starts = [Rigid.identity()] + [
+        rotation_about_axis(axis, angle, through=(0.5, -1.0, 2.0))
+        for axis, angle in (
+            ((0.2, 0.4, 0.88), 0.18),
+            ((1.0, 0.0, 0.0), 0.05),
+            ((0.0, 1.0, 0.3), -0.3),
+            ((0.6, -0.2, 0.1), 0.6),
+        )
+    ]
+    for start in starts:
+        expected = icp_point_to_plane(source, target, initial=start, backend="scipy")
+        assert _fields(prepared.fit(start, arrays=True)) == _fields(expected)
+        assert _fields(prepared.fit(start)) == _fields(expected)
+
+
+@needs_scipy
+def test_the_array_path_refuses_exactly_where_icp_point_to_plane_refuses() -> None:
+    """A start that leaves too little overlap raises the same error, with the same words."""
+    source, target = _scene(300, seed=9)
+    far = Rigid.of(((1.0, 0.0, 0.0), (0.0, 1.0, 0.0), (0.0, 0.0, 1.0)), (500.0, 0.0, 0.0))
+    with pytest.raises(IcpPlaneCorrespondencesInsufficient) as expected:
+        icp_point_to_plane(source, target, initial=far, backend="scipy")
+    prepared = prepare_point_to_plane(source, target, backend="scipy")
+    with pytest.raises(IcpPlaneCorrespondencesInsufficient) as observed:
+        prepared.fit(far, arrays=True)
+    assert str(observed.value) == str(expected.value)
+
+
+@pytest.mark.parametrize("backend_name", [PYTHON_BACKEND, *ACCELERATED_PARAMS])
+def test_prepare_then_fit_is_icp_point_to_plane_on_every_backend(backend_name: str) -> None:
+    """The split into preparation and fit is a split: every backend, the same result.
+
+    On a backend without the array path, asking for it takes the original one.
+    """
+    source, target = _scene(250, seed=77)
+    start = rotation_about_axis((0.1, 0.9, 0.2), 0.1)
+    expected = icp_point_to_plane(source, target, initial=start, backend=backend_name)
+    prepared = prepare_point_to_plane(source, target, backend=backend_name)
+    assert _fields(prepared.fit(start)) == _fields(expected)
+    assert _fields(prepared.fit(start, arrays=True)) == _fields(expected)
+    assert prepared.arrays_available == (backend_name == SCIPY_BACKEND)
 
 
 @pytest.mark.parametrize("backend_name", ACCELERATED_PARAMS)

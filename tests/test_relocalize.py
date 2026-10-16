@@ -99,6 +99,7 @@ from scanner3d.multiview import AMBIGUITY_MARGIN, CoarseAlignment, coarse_align
 from scanner3d.pipeline import NOISE_FLOOR
 from scanner3d.registration import cloud_extent, voxel_downsample
 from scanner3d.relocalize import (
+    CUT_RULE,
     LOCAL_MIN_MATCHED_FRACTION,
     LOCAL_MIN_USED_FRACTION,
     LOCAL_RESIDUAL_MULTIPLE,
@@ -110,17 +111,24 @@ from scanner3d.relocalize import (
     MIN_USED_FRACTION,
     RESIDUAL_MULTIPLE,
     RUNNER_UP_MARGIN,
+    SAME_POSE_DEGREES,
+    SAME_POSE_DISTANCE_MULTIPLE,
     LocalFit,
     Relocalization,
     RelocalizationNotAllowed,
     as_record,
     bounded_reference,
     evidence_summary,
+    frames_disagree,
     judge_local_edge,
+    link_strain,
     local_chain_gates,
+    placement_agreement,
     relocalize,
+    same_placement,
     segment_union,
     thresholds,
+    weakest_link,
 )
 from scanner3d.simulate import Box, points_of, render
 
@@ -1087,6 +1095,85 @@ def test_a_local_link_names_every_gate_it_failed_not_just_the_first():
     assert len(edge.refusals) == 4
 
 
+# -- where a held chain whose frames disagree is cut (2026-09-28) -------------
+
+
+def _refused_with(overlaps: tuple[float, ...], *, accepted: bool = False) -> Relocalization:
+    return Relocalization(
+        accepted=accepted,
+        bridge=Rigid.identity() if accepted else None,
+        refusals=() if accepted else ("some held frames miss the model",),
+        candidates=(),
+        frame_overlaps=overlaps,
+        runner_up_margin=2.0,
+        coarse_unambiguous=True,
+        segment_points=600,
+        reference_points=2000,
+        frames=len(overlaps),
+        limitations=(),
+    )
+
+
+def test_a_link_at_its_gate_has_a_strain_of_one_and_the_largest_ratio_wins():
+    gate = LOCAL_RESIDUAL_MULTIPLE * NOISE_FLOOR
+
+    assert link_strain(judge_local_edge(_local(rmse=gate), frame=1)) == pytest.approx(1.0)
+    assert link_strain(
+        judge_local_edge(_local(matched_fraction=LOCAL_MIN_MATCHED_FRACTION), frame=1)
+    ) == pytest.approx(1.0)
+    assert link_strain(
+        judge_local_edge(_local(used_fraction=LOCAL_MIN_USED_FRACTION), frame=1)
+    ) == pytest.approx(1.0)
+    # 150210's links: the ordinary ones sat at 0.55-0.56, set by the matched
+    # fraction; the false link into delivery 145 at 2.57 against the 2.60 gate.
+    ordinary = judge_local_edge(_local(rmse=0.4, matched_fraction=0.99, used_fraction=0.9), frame=1)
+    false_link = judge_local_edge(_local(rmse=2.57), frame=1)
+    assert link_strain(ordinary) == pytest.approx(LOCAL_MIN_MATCHED_FRACTION / 0.99)
+    assert link_strain(false_link) == pytest.approx(2.57 / gate)
+    assert link_strain(false_link) > link_strain(ordinary)
+
+
+@pytest.mark.parametrize(
+    "overrides", [{"rmse": float("nan")}, {"matched_fraction": 0.0}, {"used_fraction": 0.0}]
+)
+def test_a_link_measured_as_nothing_is_infinitely_strained(overrides):
+    assert link_strain(judge_local_edge(_local(**overrides), frame=1)) == math.inf
+
+
+def test_the_cut_is_at_the_most_strained_link_and_ties_go_to_the_newest():
+    ordinary = judge_local_edge(_local(), frame=1)
+    strained = judge_local_edge(_local(rmse=2.5), frame=1)
+
+    assert weakest_link([None, ordinary, strained, ordinary]) == 2
+    assert weakest_link([None, strained, ordinary, ordinary]) == 1
+    # Equal strain: keep the newer frames, which is where the scanner is.
+    assert weakest_link([None, strained, ordinary, strained, ordinary]) == 3
+    assert weakest_link([None, ordinary, ordinary]) == 2
+    # The anchor has no link; a chain of anchors has nothing to cut.
+    assert weakest_link([None]) is None
+    assert weakest_link([]) is None
+
+
+def test_held_frames_disagree_only_when_some_land_and_some_do_not():
+    below = MIN_FRAME_OVERLAP - 0.01
+    above = MIN_FRAME_OVERLAP + 0.01
+
+    assert frames_disagree(_refused_with((below, below, above))) is True
+    assert frames_disagree(_refused_with((above, below, below, below))) is True
+    # None land: the placement is wrong, not the chain.
+    assert frames_disagree(_refused_with((below, below, below))) is False
+    # All land: refused for something else (ambiguity, residual, contradiction).
+    assert frames_disagree(_refused_with((above, above, above))) is False
+    assert frames_disagree(_refused_with(())) is False
+    # An acceptance is never a disagreement, whatever it carries.
+    assert frames_disagree(_refused_with((below, above, above), accepted=True)) is False
+
+
+def test_the_cut_rule_says_what_it_does_in_the_words_the_record_carries():
+    assert "most strained" in CUT_RULE
+    assert "withdrawn" in CUT_RULE
+
+
 def test_local_chain_gates_are_named_and_round_trip_through_json():
     gates = local_chain_gates()
 
@@ -1121,3 +1208,66 @@ def test_a_non_finite_local_edge_still_serialises_its_measurements_as_null():
 
 def test_relocalization_not_allowed_carries_a_doctor_status():
     assert RelocalizationNotAllowed.status == DoctorStatus.UNSUPPORTED_MODE
+
+
+# --- two decisions about the same frames -----------------------------------------
+
+
+def _placed(angle: float) -> Rigid:
+    return rotation_about_axis((0.2, 0.9, 0.4), angle, through=(0.0, 0.0, 120.0))
+
+
+def _nudged(pose: Rigid, *, degrees: float = 0.0, shift: float = 0.0) -> Rigid:
+    """``pose`` moved by a known RELATIVE rotation and translation."""
+    turn = rotation_about_axis((0.6, 0.0, 0.8), math.radians(degrees))
+    return pose.compose(Rigid.of(turn.rotation, (shift, 0.0, 0.0)))
+
+
+def test_placements_within_the_same_pose_tolerance_agree():
+    tolerance = SAME_POSE_DISTANCE_MULTIPLE * NOISE_FLOOR
+    first = {1: _placed(0.3), 2: _placed(0.31), 3: _placed(0.32)}
+    second = {
+        2: _nudged(first[2], degrees=SAME_POSE_DEGREES / 2),
+        3: _nudged(first[3], shift=tolerance / 2),
+        4: _placed(0.33),
+    }
+
+    agreement = placement_agreement(first, second)
+
+    assert agreement.agree is True
+    assert agreement.compared == 2
+    assert agreement.worst_degrees == pytest.approx(SAME_POSE_DEGREES / 2, rel=1e-6)
+    assert agreement.worst_distance == pytest.approx(tolerance / 2, rel=1e-6)
+    assert json.loads(json.dumps(agreement.as_dict(), allow_nan=False))["agree"] is True
+
+
+def test_one_frame_placed_elsewhere_is_enough_to_disagree():
+    """The 20260924-144314 case: accepted twice, 8 degrees and 22 mm apart."""
+    first = {1: _placed(0.3), 2: _placed(0.31)}
+    second = {1: _placed(0.3), 2: _nudged(first[2], degrees=8.4, shift=21.8)}
+
+    agreement = placement_agreement(first, second)
+
+    assert agreement.agree is False
+    assert agreement.worst_degrees == pytest.approx(8.4, rel=1e-6)
+    assert not same_placement(first[2], second[2])
+    assert same_placement(first[1], second[1])
+
+
+def test_a_translation_past_the_tolerance_alone_disagrees():
+    tolerance = SAME_POSE_DISTANCE_MULTIPLE * NOISE_FLOOR
+    first = {1: _placed(0.3)}
+    second = {1: _nudged(first[1], shift=tolerance * 1.5)}
+
+    assert placement_agreement(first, second).agree is False
+
+
+def test_decisions_that_share_no_frame_cannot_agree():
+    agreement = placement_agreement({1: _placed(0.3)}, {2: _placed(0.3)})
+
+    assert agreement.agree is False
+    assert agreement.compared == 0
+    # And the record still serialises: "not measurable" is null, not Infinity.
+    record = json.loads(json.dumps(agreement.as_dict(), allow_nan=False))
+    assert record["worst_rotation_degrees"] is None
+    assert record["worst_translation"] is None

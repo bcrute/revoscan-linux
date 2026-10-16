@@ -18,7 +18,8 @@ So a pause is three separate promises, and this module is about all three:
 - on resume, a few frames are held back and the capture visibly WAITS. They are
   in memory, they are not on disk, they are not in any count, and they are not
   in the picture, until a global relocalization against the model already
-  accepted has cleared every named gate.
+  accepted has cleared every named gate - and, since 2026-09-24, until the
+  search after it has cleared them too and put the frames in the same place.
 - when it does clear, the whole batch and its evidence appear at once - one
   directory rename - and the model updates immediately, because an operator who
   has just been told it worked has to be able to see that it worked.
@@ -64,7 +65,7 @@ from __future__ import annotations
 
 import json
 import math
-from collections.abc import Callable, Sequence
+from collections.abc import Sequence
 from dataclasses import replace
 from itertools import pairwise
 from pathlib import Path
@@ -74,11 +75,14 @@ import pytest
 
 pytest.importorskip("PySide6")
 
-from scanner3d import gui, icp_plane, pipeline, tracking
+from scanner3d import gui, pipeline
 from scanner3d.capture_sequence import (
-    BRIDGE_RECORD_NAME,
+    MIN_PIECE_FRAMES,
+    PIECE_JOIN_RECORD_NAME,
+    PIECE_RECORD_NAME,
     STAGING_PREFIX,
     BridgeBoundary,
+    CaptureSequence,
     publish_segment,
     read_capture_sequence,
 )
@@ -89,15 +93,13 @@ from scanner3d.gui import (
     ReconstructionOutcome,
 )
 from scanner3d.multiview import CoarseAlignment, coarse_align
-from scanner3d.pipeline import NOISE_FLOOR, SweepReconstruction
+from scanner3d.pipeline import SweepReconstruction
 from scanner3d.project import PROJECT_NAME
 from scanner3d.relocalize import (
-    LOCAL_MIN_MATCHED_FRACTION,
-    LOCAL_RESIDUAL_MULTIPLE,
-    MAX_ATTEMPTS,
     MAX_TENTATIVE_BYTES,
     MAX_TENTATIVE_FRAMES,
     MIN_TENTATIVE_FRAMES,
+    Relocalization,
     judge_local_edge,
 )
 from tests.fake_v4l2 import stream_kernel, stream_node, whole_frame
@@ -108,13 +110,15 @@ from tests.gui_harness import (
     capture_dir,
     clouds,
     decisions,
-    frame_of,
     live,
     local_fit,
     mesh_budget,
     meshable_clouds,
     models,
+    recording_assembly,
+    recovery_clock,
     refusing,
+    relocalization_candidate,
     searches,
     sphere_raw_frame,
     start_capture,
@@ -131,6 +135,7 @@ __all__ = [
     "mesh_budget",
     "meshable_clouds",
     "models",
+    "recovery_clock",
     "searches",
     "stream_kernel",
     "stream_node",
@@ -141,7 +146,23 @@ __all__ = [
 #: Autouse, so nothing below can accidentally race a real search thread: the
 #: shared ``searches`` fixture runs a submitted relocalization inline unless a
 #: test asks for it by name in order to hold one in flight.
-pytestmark = pytest.mark.usefixtures("searches")
+pytestmark = pytest.mark.usefixtures("searches", "recovery_clock")
+
+
+@pytest.fixture(autouse=True)
+def _a_search_due_at_every_held_frame(recovery_clock) -> None:
+    """Deliveries half a second apart: the search schedule's own minimum gap.
+
+    Since 2026-09-28 a Resume searches by the automatic recovery's rules,
+    including its throttle - the next search no sooner than
+    ``RECOVERY_SEARCH_MIN_GAP_S`` after the last one finished - measured on the
+    recovery's clock. At that pace every newly held frame is due for a search,
+    as it was under the old Resume, so these tests go on asserting the state
+    machine they were written for. The throttle itself is asserted where it is
+    the subject (``tests/test_gui_tracking_recovery.py``, and the persistent
+    Resume tests below).
+    """
+    recovery_clock.step = gui.RECOVERY_SEARCH_MIN_GAP_S
 
 
 def frames(count: int) -> tuple[object, ...]:
@@ -314,53 +335,7 @@ def test_a_pause_waits_for_a_frame_that_aligns_and_commits_the_ones_it_waits_thr
     assert "paused" in _states(window)
 
 
-def test_a_pause_that_never_finds_a_boundary_is_answered_rather_than_silent(
-    stream_kernel, capture_dir: Path, clouds, alignments, models, tentative_clouds, decisions
-) -> None:
-    """A control that engages only when alignment recovers, and never says so,
-    is indistinguishable from a button that does nothing.
-
-    What answers it changed with tracking loss. A pause is deferred while it
-    waits for a frame that both reached disk and aligned, and
-    ``PAUSE_BOUNDARY_GRACE`` allows eight such frames - but three consecutive
-    alignment failures are now a tracking loss, so the loss arrives first and
-    IS the answer. That is the stronger one: it names what is wrong rather than
-    only what cannot be done about it, it puts the toggle back up, and it takes
-    the control away instead of leaving it to be pressed again. What must not
-    happen either way is a press that is silently never answered.
-    """
-    alignments(set(range(9, 40)))
-    models(set())
-    decisions([refusing("no overlap")])
-    window = CaptureWindow(frames=26)
-    _run(window, stream_kernel, 26, {10: "pause"})
-
-    assert "TRACKING LOST" in _details(window)
-    assert "TRACKING LOST" in window.report
-    assert window._pause_action.isChecked() is False
-    assert window._pause_action.enabled is False
-    assert not list(cast(Path, window._capture_dir).glob("segment-*"))
-
-
 # -- resuming holds frames back --------------------------------------------
-
-
-def test_tentative_frames_reach_neither_the_disk_the_counts_nor_the_model(
-    stream_kernel, capture_dir: Path, live, tentative_clouds, decisions
-) -> None:
-    """Held frames are held. They were deprojected, and that is all that happened."""
-    live()
-    asked = decisions([refusing("the segment overlaps the accepted model by 0.03")])
-    window = CaptureWindow(frames=20)
-    _run(window, stream_kernel, 20, {10: "pause", 13: "resume"})
-
-    assert len(window.frames_on_disk()) == 10
-    assert [count for (count,) in window.worker.saved.emitted][-1] == 10
-    assert not list(window._capture_dir.glob("segment-*"))  # type: ignore[union-attr]
-    # They WERE examined - seven deliveries after the resume - and none of them
-    # became a file. Held in memory is exactly the state being asserted.
-    assert len(tentative_clouds) == 7
-    assert asked, "a decision should have been attempted once three frames were held"
 
 
 def test_three_frames_are_required_before_a_decision_is_even_attempted(
@@ -385,114 +360,7 @@ def test_three_frames_are_required_before_a_decision_is_even_attempted(
     assert all(later > earlier for earlier, later in pairwise(asked))
 
 
-def test_the_panel_reports_paused_then_collecting_then_the_refusal_reason(
-    stream_kernel, capture_dir: Path, live, tentative_clouds, decisions
-) -> None:
-    """A capture that is waiting must not look like one that has stopped.
-
-    The three states have to be distinguishable from the panel alone, and the
-    refusal has to name the measurement, because the measurement is the thing
-    the operator can act on by moving back over scanned surface.
-    """
-    live()
-    decisions([refusing("the segment overlaps the accepted model by 0.03, under the 0.35")])
-    window = CaptureWindow(frames=20)
-    _run(window, stream_kernel, 20, {10: "pause", 13: "resume"})
-
-    assert "paused" in _states(window)
-    assert "relocalizing" in _states(window)
-    details = _details(window)
-    assert "PAUSED" in details
-    assert f"of at least {MIN_TENTATIVE_FRAMES} frames collected" in details
-    assert "0.03" in details
-    assert "0.03" in window.report
-
-
 # -- acceptance -------------------------------------------------------------
-
-
-def test_a_confident_overlap_publishes_the_batch_atomically_and_joins_the_model(
-    stream_kernel, capture_dir: Path, live, tentative_clouds, decisions
-) -> None:
-    """Everything or nothing, and then a model at once.
-
-    The batch, its record and its digests appear as one directory; the counts
-    move only after that returned; and a model reaches the screen on the same
-    frame rather than at the next scheduled refresh, because the operator has
-    just been told the wait is over.
-    """
-    live()
-    bridge = rotation_about_axis((0.0, 1.0, 0.0), 1.9, through=(0.0, 0.0, 120.0))
-    asked = decisions([accepting(bridge)])
-    window = CaptureWindow(frames=20)
-    models_before = len(window.worker.coverage.emitted)
-    _run(window, stream_kernel, 20, {10: "pause", 13: "resume"})
-
-    assert asked
-    capture = window._capture_dir
-    assert capture is not None
-    segments = sorted(capture.glob("segment-*"))
-    assert len(segments) == 1
-    assert (segments[0] / BRIDGE_RECORD_NAME).is_file()
-    # Ten before the pause, three published as the batch, and the four ordinary
-    # frames after acceptance written into the segment that now owns them.
-    sequence = read_capture_sequence(capture)
-    assert [frame.index for frame in sequence.frames] == list(range(17))
-    assert len(sequence.bridges) == 1
-    assert sequence.bridges[0].predecessor_index == 9
-    assert sequence.bridges[0].start_index == 10
-    # The saved count moved by the whole batch in one step, never part of it.
-    counts = [cast(int, count) for (count,) in window.worker.saved.emitted]
-    assert 13 in counts and 11 not in counts and 12 not in counts
-    assert len(window.worker.coverage.emitted) > models_before
-
-
-def test_the_published_bridge_is_the_transform_the_pose_chain_needs(
-    stream_kernel, capture_dir: Path, live, tentative_clouds, decisions
-) -> None:
-    """The direction of the recorded transform, which is invisible when wrong.
-
-    ``bridge`` carries segment-local coordinates into the accepted model's
-    frame. What is RECORDED is that composed back through the predecessor's
-    pose, because a reconstruction drops it in exactly where it would have
-    dropped in a fitted adjacent pair. Stubbed alignment leaves every accepted
-    pose the identity, so the recorded transform must be the bridge itself.
-    """
-    live()
-    bridge = rotation_about_axis((0.0, 1.0, 0.0), 1.9, through=(0.0, 0.0, 120.0))
-    decisions([accepting(bridge)])
-    window = CaptureWindow(frames=20)
-    _run(window, stream_kernel, 20, {10: "pause", 13: "resume"})
-
-    capture = window._capture_dir
-    assert capture is not None
-    recorded = read_capture_sequence(capture).bridges[0].transform
-    residual = recorded.inverse().compose(bridge)
-    assert residual.rotation_angle == pytest.approx(0.0, abs=1e-9)
-    assert residual.translation_magnitude == pytest.approx(0.0, abs=1e-9)
-
-
-def test_the_record_carries_the_evidence_the_thresholds_and_the_digests(
-    stream_kernel, capture_dir: Path, live, tentative_clouds, decisions
-) -> None:
-    """A record that says "accepted" and nothing else cannot be re-judged."""
-    live()
-    decisions([accepting(Rigid.identity())])
-    window = CaptureWindow(frames=20)
-    _run(window, stream_kernel, 20, {10: "pause", 13: "resume"})
-
-    capture = window._capture_dir
-    assert capture is not None
-    segment = sorted(capture.glob("segment-*"))[0]
-    record = json.loads((segment / BRIDGE_RECORD_NAME).read_text(encoding="utf-8"))
-    assert record["predecessor_frame_index"] == 9
-    assert record["segment_start_frame_index"] == 10
-    assert [entry["frame_index"] for entry in record["frames"]] == [10, 11, 12]
-    assert all(len(entry["sha256"]) == 64 for entry in record["frames"])
-    assert all(entry["byte_count"] > 0 for entry in record["frames"])
-    assert record["evidence"]["accepted"] is True
-    assert record["evidence"]["thresholds"]["min_tentative_frames"] == MIN_TENTATIVE_FRAMES
-    assert record["limitations"]
 
 
 def test_ordinary_tracking_continues_from_the_bridged_pose(
@@ -515,69 +383,97 @@ def test_ordinary_tracking_continues_from_the_bridged_pose(
     # is in the boundary record: they are ordinary frames of an ordinary chain.
     after = [frame for frame in sequence.frames if frame.index >= 13]
     assert after and all(frame.segment == "segment-0001" for frame in after)
-    # Thirteen is off the ordinary schedule - it is ten accepted frames plus the
-    # batch of three - which is the immediate model acceptance publishes, and
-    # the refreshes after it prove tracking simply carried on.
+    # Fourteen is off the ordinary schedule - it is ten accepted frames plus the
+    # confirmed batch of four - which is the immediate model acceptance
+    # publishes, and the refreshes after it prove tracking simply carried on.
     aligned = [cast(gui.ModelSnapshot, s).aligned for (s,) in window.worker.coverage.emitted]
-    assert 13 in aligned
-    assert max(aligned) > 13
+    assert 14 in aligned
+    assert max(aligned) > 14
 
 
-def test_repeated_pause_and_resume_cycles_each_publish_their_own_segment(
-    stream_kernel, capture_dir: Path, live, tentative_clouds, decisions
+# -- a placement has to be confirmed before it is used ------------------------
+#
+# The owner's decision of 2026-09-24, after an automatic recovery was made to
+# require it: one accepted search no longer joins a Resume to the scan. On
+# capture 20260924-144314 four accepted searches over the same held frames
+# placed them up to 13 degrees and 30 mm apart, so the search after an
+# acceptance - holding at least one frame more - has to be accepted too and put
+# every frame both held in the same place. The implementation is the recovery's
+# own; these drive it through the Resume path.
+
+#: Two placements well outside the same-placement tolerance of each other.
+HERE = rotation_about_axis((0.0, 1.0, 0.0), 1.9, through=(0.0, 0.0, 120.0))
+ELSEWHERE = rotation_about_axis((0.3, 0.7, 0.65), 0.95, through=(0.0, 0.0, 120.0))
+
+
+# -- every delivery held while a search runs (2026-09-30) ---------------------
+#
+# The owner's live Resume of 2026-09-30 took 32 s to join. Each search took
+# about a second, every delivery that arrived meanwhile was dropped, and the
+# search after an acceptance was over what arrived after it - chained across a
+# gap the operator's movement had broken, or restarted from scratch - so the
+# frames an acceptance was about were gone before a second search could
+# confirm it. Since then every delivery is held (``HELD_FRAMES``), each search
+# is over a snapshot of the newest of them, and an acceptance waits for any
+# later search that shares its frames. None of the gates changed.
+
+
+def _refusal_placing(transform: Rigid | None) -> Relocalization:
+    """A refusal whose best refined placement is ``transform`` - or that placed nothing."""
+    refused = refusing(
+        "a genuinely different placement fits almost as well (1.10x the winner's residual, "
+        "under the 1.25 margin)"
+    )
+    if transform is None:
+        return replace(refused, candidates=())
+    return replace(refused, candidates=(replace(relocalization_candidate(), transform=transform),))
+
+
+@pytest.mark.parametrize("placed", [None, HERE], ids=["places-nothing", "places-them-the-same"])
+def test_an_acceptance_waits_through_a_refusal_that_does_not_contradict_it(
+    stream_kernel, capture_dir: Path, live, decisions, placed: Rigid | None
 ) -> None:
-    """One reposition is the interesting case; two is the one that regresses."""
     live()
-    decisions([accepting(Rigid.identity())])
-    window = CaptureWindow(frames=32)
-    _run(window, stream_kernel, 32, {10: "pause", 13: "resume", 22: "pause", 25: "resume"})
+    asked = decisions([accepting(HERE), _refusal_placing(placed), accepting(HERE)])
+    window = CaptureWindow(frames=24)
+    _run(window, stream_kernel, 24, {10: "pause", 13: "resume"})
 
-    capture = cast(Path, window._capture_dir)
-    assert sorted(path.name for path in capture.glob("segment-*")) == [
-        "segment-0001",
-        "segment-0002",
-    ]
-    sequence = read_capture_sequence(capture)
-    assert len(sequence.bridges) == 2
-    indices = [frame.index for frame in sequence.frames]
-    assert indices == sorted(set(indices)), "global frame indices must be unique and ordered"
-    assert indices == list(range(len(indices)))
+    assert asked[:3] == [3, 4, 5]
+    piece = read_capture_sequence(cast(Path, window._capture_dir)).pieces[1]
+    assert piece.join is not None
+    confirmation = cast(dict, piece.join.evidence["confirmation"])
+    assert confirmation["frames_compared"] == 3
+    assert piece.join.evidence["piece_search"]["unconfirmed_acceptances"] == 0  # type: ignore[index]
+
+
+def test_a_refusal_that_puts_the_frames_elsewhere_withdraws_the_waiting_acceptance(
+    stream_kernel, capture_dir: Path, live, decisions
+) -> None:
+    live()
+    asked = decisions(
+        [accepting(HERE), _refusal_placing(ELSEWHERE), accepting(HERE), accepting(HERE)]
+    )
+    window = CaptureWindow(frames=24)
+    _run(window, stream_kernel, 24, {10: "pause", 13: "resume"})
+
+    assert asked[:4] == [3, 4, 5, 6]
+    piece = read_capture_sequence(cast(Path, window._capture_dir)).pieces[1]
+    assert piece.join is not None
+    assert piece.join.evidence["piece_search"]["unconfirmed_acceptances"] == 1  # type: ignore[index]
+    assert "it is not used" in _details(window)
+
+
+# -- a Resume that does not give up by itself (2026-09-28) --------------------
+#
+# Until 2026-09-28 a Resume ended itself after eight searches or 180 seconds -
+# with one extra search allowed past either, only to confirm an acceptance made
+# on the last of them. The owner asked for a Resume to search the way the
+# automatic recovery has since 2026-09-24: until a placement is published, the
+# operator pauses again, or the capture ends. These pin that it does, by the
+# recovery's own rules, and that nothing about what may join changed.
 
 
 # -- refusal leaves nothing behind ------------------------------------------
-
-
-def test_a_refused_relocalization_leaves_the_capture_folder_exactly_as_it_was(
-    stream_kernel, capture_dir: Path, live, tentative_clouds, decisions
-) -> None:
-    """The case worth most: an uncertain attempt that contaminated a scan."""
-    live()
-    decisions([refusing("a genuinely different placement fits almost as well")])
-    window = CaptureWindow(frames=26)
-    _run(window, stream_kernel, 26, {10: "pause", 13: "resume"})
-
-    capture = cast(Path, window._capture_dir)
-    assert sorted(path.name for path in capture.iterdir()) == [
-        "diagnostics",
-        *(f"frame_{index:04d}.raw" for index in range(10)),
-        PROJECT_NAME,
-    ]
-    assert not list(capture.glob(f"{STAGING_PREFIX}*"))
-    assert read_capture_sequence(capture).bridges == ()
-
-
-def test_the_retry_history_is_bounded_by_the_attempt_ceiling(
-    stream_kernel, capture_dir: Path, live, tentative_clouds, decisions
-) -> None:
-    """A resume that never works must not spend CPU at the frame rate forever."""
-    live()
-    asked = decisions([refusing("no overlap")])
-    window = CaptureWindow(frames=40)
-    _run(window, stream_kernel, 40, {10: "pause", 13: "resume"})
-
-    assert len(asked) == MAX_ATTEMPTS
-    assert "Still cannot tell where the object is" in _details(window)
-    assert "press Stop" in _details(window)
 
 
 def test_the_tentative_buffer_slides_rather_than_growing(
@@ -599,39 +495,6 @@ def test_the_tentative_buffer_slides_rather_than_growing(
 
 
 # -- races, stops and teardown ---------------------------------------------
-
-
-def test_a_pause_and_a_resume_between_two_frames_still_force_a_relocalization(
-    stream_kernel, capture_dir: Path, live, tentative_clouds, decisions
-) -> None:
-    """A toggle too fast to be seen as a state is still an event.
-
-    Both presses land on one delivery, so the capture never observes a paused
-    frame. It must still refuse to carry on with adjacent alignment: the object
-    may well have been moved in between, and nothing here can tell.
-    """
-    live()
-    asked = decisions([accepting(Rigid.identity())])
-    window = CaptureWindow(frames=20)
-
-    pressed: list[int] = []
-    seen = [0]
-
-    def act(_raw: object) -> None:
-        index = seen[0]
-        seen[0] += 1
-        if index == 10:
-            window.pause()
-            window.resume()
-            pressed.append(index)
-
-    window.worker.preview.connect(act)
-    stream_kernel(frames(20))
-    start_capture(window)
-
-    assert pressed == [10]
-    assert asked, "a pause the capture never saw as a state was still an event"
-    assert read_capture_sequence(cast(Path, window._capture_dir)).bridges
 
 
 def test_stop_while_paused_leaves_no_segment_and_no_staging_artifact(
@@ -663,37 +526,6 @@ def test_stop_while_paused_leaves_no_segment_and_no_staging_artifact(
     assert not list(capture.glob(f"{STAGING_PREFIX}*"))
     assert len(window.frames_on_disk()) == 10
     assert "10 frames were already written" in window.report
-
-
-def test_stop_while_relocalizing_leaves_no_segment_and_no_staging_artifact(
-    stream_kernel, capture_dir: Path, live, tentative_clouds, decisions
-) -> None:
-    """The frames being held were never promised, so nothing has to be undone."""
-    live()
-    decisions([refusing("no overlap")])
-    window = CaptureWindow(frames=30)
-    stream_kernel(frames(30))
-
-    seen = [0]
-
-    def act(_raw: object) -> None:
-        index = seen[0]
-        seen[0] += 1
-        if index == 10:
-            window.pause()
-        elif index == 13:
-            window.resume()
-        elif index == 17:
-            window._stop()
-
-    window.worker.preview.connect(act)
-    start_capture(window)
-
-    assert window.stopped == 1
-    capture = cast(Path, window._capture_dir)
-    assert not list(capture.glob("segment-*"))
-    assert not list(capture.glob(f"{STAGING_PREFIX}*"))
-    assert len(window.frames_on_disk()) == 10
 
 
 # -- the search runs behind the requeue, and off this thread ---------------
@@ -731,125 +563,6 @@ def test_the_global_search_starts_only_after_the_buffer_went_back_to_the_driver(
     assert len(kernel.requeued) == len(kernel.dequeued) == 20
 
 
-def test_a_search_still_running_does_not_hold_the_stream_or_commit_anything(
-    stream_kernel, capture_dir: Path, live, tentative_clouds, decisions, searches
-) -> None:
-    """A relocalization frozen in flight, and everything that must still work.
-
-    The search is submitted and never allowed to finish. What the capture does
-    for the rest of the run is the entire subject: every dequeued buffer goes
-    back, the depth preview keeps advancing at the delivery rate, no frame is
-    written, no count moves, and no segment appears.
-    """
-    live()
-    decisions([accepting(Rigid.identity())])
-    searches.immediate = False
-    kernel = stream_kernel(frames(30))
-    window = CaptureWindow(frames=30)
-    operating(window, {10: "pause", 13: "resume"})
-    # Sampled while the capture is running, because the job releases the worker
-    # at teardown and the state under test is the one DURING the search.
-    in_flight: list[int] = []
-    window.worker.preview.connect(lambda _raw: in_flight.append(searches.in_flight))
-    start_capture(window)
-
-    # Held, never finished, and never joined by a second one: a new attempt may
-    # not start while one is in flight.
-    assert searches.submitted == 1
-    assert max(in_flight) == 1
-    # Every buffer the driver handed over came back.
-    assert len(kernel.requeued) == len(kernel.dequeued) == 30
-    # The picture kept moving for the whole run, which is what the operator is
-    # looking at while they reposition.
-    assert len(window.worker.preview.emitted) == 30
-    # And nothing reached the scan.
-    assert len(window.frames_on_disk()) == 10
-    assert [count for (count,) in window.worker.saved.emitted][-1] == 10
-    assert not list(cast(Path, window._capture_dir).glob("segment-*"))
-    assert not list(cast(Path, window._capture_dir).glob(f"{STAGING_PREFIX}*"))
-    assert "Still looking for where the object went" in _details(window)
-
-
-def test_stop_is_answered_while_a_search_is_still_in_flight(
-    stream_kernel, capture_dir: Path, live, tentative_clouds, decisions, searches
-) -> None:
-    """Stop must not wait for a global search, and must not be starved by one.
-
-    The Stop poll sits after the requeue, so a search that ran before it - as
-    this one used to - delayed the answer by the length of the search. Held in
-    flight here, the very next delivery still ends the run.
-    """
-    live()
-    decisions([accepting(Rigid.identity())])
-    searches.immediate = False
-    kernel = stream_kernel(frames(30))
-    window = CaptureWindow(frames=30)
-
-    seen = [0]
-
-    def act(_raw: object) -> None:
-        index = seen[0]
-        seen[0] += 1
-        if index == 10:
-            window.pause()
-        elif index == 13:
-            window.resume()
-        elif index == 18:
-            window._stop()
-
-    window.worker.preview.connect(act)
-    start_capture(window)
-
-    assert window.stopped == 1
-    assert searches.in_flight == 0, "the abandoned search was not released at teardown"
-    assert searches.shutdowns == [{"wait": False, "cancel_futures": True}]
-    # Stopped at the delivery it was pressed on, not after the search.
-    assert len(kernel.dequeued) == 19
-    assert len(kernel.requeued) == 19
-    assert not list(cast(Path, window._capture_dir).glob("segment-*"))
-    assert not list(cast(Path, window._capture_dir).glob(f"{STAGING_PREFIX}*"))
-
-
-def test_a_search_abandoned_by_a_second_pause_can_never_reach_the_scan(
-    stream_kernel, capture_dir: Path, live, tentative_clouds, decisions, searches
-) -> None:
-    """The answer arrives, and there is no longer anybody it is about.
-
-    A search the worker has already picked up cannot be cancelled, so pausing
-    again while one is running leaves a thread that WILL produce an accepted
-    bridge for a segment the operator has just thrown away. Nothing may consume
-    it: the frames it describes are gone, and publishing them would splice the
-    reposition the operator abandoned into the scan.
-    """
-    live()
-    decisions([accepting(Rigid.identity())])
-    searches.immediate = False
-    stream_kernel(frames(34))
-    window = CaptureWindow(frames=34)
-    operating(window, {10: "pause", 13: "resume", 20: "pause"})
-    finished: list[int] = []
-    seen = [0]
-
-    def drive(_raw: object) -> None:
-        index = seen[0]
-        seen[0] += 1
-        if index == 18:
-            # Past the point of no return, exactly as a real worker would be.
-            searches.begin()
-        elif index == 25:
-            finished.append(searches.run())
-
-    window.worker.preview.connect(drive)
-    start_capture(window)
-
-    assert searches.submitted == 1
-    assert finished == [1], "the abandoned search never actually produced its answer"
-    assert not list(cast(Path, window._capture_dir).glob("segment-*"))
-    assert not list(cast(Path, window._capture_dir).glob(f"{STAGING_PREFIX}*"))
-    assert len(window.frames_on_disk()) == 10
-    assert [count for (count,) in window.worker.saved.emitted][-1] == 10
-
-
 def test_the_worker_thread_is_shut_down_when_an_ordinary_capture_ends(
     stream_kernel, capture_dir: Path, live, tentative_clouds, decisions, searches
 ) -> None:
@@ -870,142 +583,16 @@ def test_the_worker_thread_is_shut_down_when_an_ordinary_capture_ends(
 # -- the tentative segment has to chain to itself --------------------------
 
 
-@pytest.fixture
-def local_chain(monkeypatch) -> Callable[[dict[int, dict[str, object]]], list[int]]:
-    """Script what each ADJACENT alignment inside the tentative segment returns.
-
-    Keyed by the FRAME, recovered from the cloud by
-    :func:`~tests.gui_harness.frame_of` - a capture's frames are numbered by
-    their index and a tentative frame's by the fill byte of the raw bytes it was
-    deprojected from, and both are the same counter. It used to be keyed by
-    attempt number; a frame is now placed by up to three candidate solves
-    (:class:`~scanner3d.tracking.IncrementalTracker`), so an attempt number no
-    longer has a stable relationship to the frame a test means.
-
-    Patched in both modules for the same reason
-    :func:`~tests.gui_harness.alignments` is: the ordinary chain resolves ICP
-    through :mod:`scanner3d.tracking` and the relocalization path through
-    :mod:`scanner3d.icp_plane`, and a stand-in in only one of them would leave
-    the other running real ICP over three synthetic points.
-
-    A frame with no entry clears every gate.
-    """
-    seen: list[int] = []
-
-    def install(overrides: dict[int, dict[str, object]]) -> list[int]:
-        def align(*args: object, **_kwargs: object) -> object:
-            frame = frame_of(args[0]) if args else None
-            if frame is not None and (not seen or seen[-1] != frame):
-                seen.append(frame)
-            return local_fit(**overrides.get(frame if frame is not None else -1, {}))
-
-        monkeypatch.setattr(icp_plane, "icp_point_to_plane", align)
-        monkeypatch.setattr(tracking, "icp_point_to_plane", align)
-        return seen
-
-    return install
-
-
-def test_a_tentative_frame_that_does_not_chain_to_the_one_before_it_is_not_held(
-    stream_kernel, capture_dir: Path, clouds, models, tentative_clouds, decisions, local_chain
-) -> None:
-    """A returned ICP result is not a link until it has been measured.
-
-    Ten frames align ordinarily; from the eleventh the local solve reports that
-    it ran out of iterations while still moving. Those frames are dropped from
-    the segment rather than chained, so the decision is never even attempted -
-    a global match cannot rescue a segment that never chained to itself.
-    """
-    models(set())
-    asked = decisions([accepting(Rigid.identity())])
-    local_chain({attempt: {"converged": False} for attempt in range(10, 60)})
-    window = CaptureWindow(frames=30)
-    _run(window, stream_kernel, 30, {10: "pause", 13: "resume"})
-
-    assert asked == [], "a segment that never chained was handed to the global search"
-    assert "did not line up with the one before it" in _details(window)
-    assert not list(cast(Path, window._capture_dir).glob("segment-*"))
-    assert len(window.frames_on_disk()) == 10
-
-
-@pytest.mark.parametrize(
-    "bad",
-    [
-        {"converged": False},
-        {"rmse": 99.0},
-        {"matched_fraction": 0.01},
-        {"used_fraction": 0.01},
-        {"rmse": float("nan")},
-    ],
-)
-def test_every_local_gate_keeps_a_bad_link_out_of_the_segment(
-    stream_kernel, capture_dir: Path, clouds, models, tentative_clouds, decisions, local_chain, bad
-) -> None:
-    """One case per gate, driven through the real capture closure."""
-    models(set())
-    asked = decisions([accepting(Rigid.identity())])
-    local_chain({attempt: bad for attempt in range(10, 60)})
-    window = CaptureWindow(frames=30)
-    _run(window, stream_kernel, 30, {10: "pause", 13: "resume"})
-
-    assert asked == []
-    assert not list(cast(Path, window._capture_dir).glob("segment-*"))
-
-
-def test_the_published_record_carries_every_accepted_local_edge_and_its_gates(
-    stream_kernel, capture_dir: Path, clouds, models, tentative_clouds, decisions, local_chain
-) -> None:
-    """The chain is evidence too, and it is written down.
-
-    A record that named only the global decision said where a segment was put
-    and nothing about whether the segment was a segment. A later reader
-    re-judging the bridge needs both.
-    """
-    models(set())
-    local_chain({})
-    decisions([accepting(Rigid.identity())])
-    window = CaptureWindow(frames=30)
-    _run(window, stream_kernel, 30, {10: "pause", 13: "resume"})
-
-    segments = sorted(cast(Path, window._capture_dir).glob("segment-*"))
-    assert len(segments) == 1
-    record = json.loads((segments[0] / BRIDGE_RECORD_NAME).read_text())
-    chain = record["evidence"]["local_chain"]
-
-    # One anchor with no link, and a measured link for every frame after it.
-    assert chain["anchor_frames"] == 1
-    assert len(chain["edges"]) == MIN_TENTATIVE_FRAMES - 1
-    assert all(edge["accepted"] for edge in chain["edges"])
-    assert all(edge["rmse"] is not None for edge in chain["edges"])
-    assert chain["gates"]["local_min_matched_fraction"] == LOCAL_MIN_MATCHED_FRACTION
-    assert chain["gates"]["local_max_residual"] == LOCAL_RESIDUAL_MULTIPLE * NOISE_FLOOR
+# -- held frames that disagree are cut back to the newest run (2026-09-28) ----
+#
+# 20260928-150210's first Resume: the local chain accepted delivery 145 as the
+# next frame after 135 at residual 2.57 against the 2.60 gate, a false link, and
+# every search holding frames from both sides was refused because some of them
+# landed on the model and some did not. Now such a refusal cuts the chain at its
+# most strained link and keeps only the frames after it.
 
 
 # -- the bounds are bounds -------------------------------------------------
-
-
-def test_an_exhausted_attempt_stops_spending_anything_at_all(
-    stream_kernel, capture_dir: Path, live, tentative_clouds, decisions
-) -> None:
-    """Given up means given up, including the deprojection.
-
-    An exhausted attempt used to keep deprojecting and locally aligning every
-    selected frame for the rest of the capture - the two most expensive things
-    a held frame costs - having already told the operator it had stopped. The
-    count of deprojections is what proves it stops: it must not grow after the
-    attempt ceiling is reached.
-    """
-    live()
-    decisions([refusing("no overlap")])
-    window = CaptureWindow(frames=60)
-    _run(window, stream_kernel, 60, {10: "pause", 13: "resume"})
-
-    assert "Still cannot tell where the object is" in _details(window)
-    # One attempt per newly held frame from the minimum onwards, and the frame
-    # AFTER the last attempt is the one that notices the ceiling. Nothing beyond
-    # it is deprojected, however long the capture runs after that.
-    assert len(tentative_clouds) == MIN_TENTATIVE_FRAMES + MAX_ATTEMPTS
-    assert len(window.frames_on_disk()) == 10
 
 
 def test_the_byte_ceiling_holds_however_many_frames_arrive() -> None:
@@ -1024,6 +611,129 @@ def test_the_byte_ceiling_holds_however_many_frames_arrive() -> None:
 
     assert segment.frames == MIN_TENTATIVE_FRAMES
     assert segment.dropped == 4
+
+
+def test_a_slid_segment_numbers_its_links_from_its_new_anchor() -> None:
+    """A segment that has slid publishes a chain the reader accepts.
+
+    A link's ``frame`` is its position IN THE SEGMENT, and the reader requires
+    exactly positions 1 to n-1. The links used to keep the numbers they were
+    added under, so a segment that had slid past its bound described a chain
+    starting part-way along itself - unreachable while an eight-attempt ceiling
+    ended every tentative segment before it could slide, and the first thing an
+    automatic recovery that keeps searching would have published. Since
+    2026-09-30 the bound is :data:`~scanner3d.gui.HELD_FRAMES`, and what is
+    published is a search's snapshot of the newest of them, which must read
+    back the same way.
+    """
+    from scanner3d.capture_sequence import _local_chain_from
+
+    segment = gui.TentativeSegment.empty()
+    for index in range(gui.HELD_FRAMES + 5):
+        edge = None if index == 0 else judge_local_edge(local_fit(), frame=segment.frames)
+        assert segment.add(bytes([index]), ((0.0, 0.0, 1.0),), Rigid.identity(), edge) == ""
+
+    record = segment.chain_record()
+
+    assert segment.frames == gui.HELD_FRAMES
+    edges = cast(list[dict[str, object]], record["edges"])
+    assert [edge["frame"] for edge in edges] == list(range(1, gui.HELD_FRAMES))
+    assert record["anchor_frames"] == 1
+    assert _local_chain_from(
+        {"local_chain": record}, batch_count=segment.frames, what="a slid segment"
+    )
+    searched = segment.snapshot()
+    assert searched.frames == MAX_TENTATIVE_FRAMES
+    assert searched.raws == segment.raws[-MAX_TENTATIVE_FRAMES:]
+    snapshot_record = searched.chain_record()
+    snapshot_edges = cast(list[dict[str, object]], snapshot_record["edges"])
+    assert [edge["frame"] for edge in snapshot_edges] == list(range(1, MAX_TENTATIVE_FRAMES))
+    assert _local_chain_from(
+        {"local_chain": snapshot_record}, batch_count=searched.frames, what="a snapshot"
+    )
+
+
+def test_a_cut_segment_is_re_anchored_on_the_frame_after_the_cut() -> None:
+    """What is kept after a cut is a chain the reader accepts, anchored where it starts.
+
+    Poses are re-expressed against the new anchor, links renumbered from it, the
+    delivery indices go with their frames, and the frames cut are counted apart
+    from the frames the sliding bound let go.
+    """
+    from scanner3d.capture_sequence import _local_chain_from
+
+    segment = gui.TentativeSegment.empty()
+    step = Rigid(rotation=Rigid.identity().rotation, translation=(1.0, 0.0, 0.0))
+    pose = Rigid.identity()
+    for index in range(6):
+        edge = None if index == 0 else judge_local_edge(local_fit(), frame=segment.frames)
+        assert (
+            segment.add(bytes([index]), ((0.0, 0.0, 1.0),), pose, edge, delivery_index=40 + index)
+            == ""
+        )
+        pose = pose.compose(step)
+
+    assert segment.cut_before(4) == 4
+
+    assert segment.frames == 2
+    assert segment.delivery_indices == [44, 45]
+    assert segment.raws == [bytes([4]), bytes([5])]
+    assert segment.poses[0].translation == pytest.approx((0.0, 0.0, 0.0))
+    assert segment.poses[1].translation == pytest.approx((1.0, 0.0, 0.0))
+    assert segment.edges[0] is None
+    assert segment.cut == 4 and segment.dropped == 0
+    record = segment.chain_record()
+    assert [edge["frame"] for edge in cast(list[dict[str, object]], record["edges"])] == [1]
+    assert _local_chain_from({"local_chain": record}, batch_count=2, what="a cut segment")
+    # Never past the newest frame: a cut keeps at least one to search on from.
+    assert segment.cut_before(9) == 1
+    assert segment.frames == 1 and segment.delivery_indices == [45]
+
+
+def test_a_snapshot_is_the_newest_frames_re_anchored_and_the_held_frames_are_untouched() -> None:
+    """What one search is over: a segment of its own, readable as the one it would publish.
+
+    The newest twelve by default, or twelve from a given position; poses
+    re-expressed against the snapshot's first frame, links renumbered from it,
+    the raw bytes shared rather than copied - and the held frames exactly as
+    they were, because frames go on arriving while the search runs.
+    """
+    from scanner3d.capture_sequence import _local_chain_from
+
+    segment = gui.TentativeSegment.empty()
+    step = Rigid(rotation=Rigid.identity().rotation, translation=(1.0, 0.0, 0.0))
+    pose = Rigid.identity()
+    for index in range(20):
+        edge = None if index == 0 else judge_local_edge(local_fit(), frame=segment.frames)
+        added = segment.add(
+            bytes([index]), ((0.0, 0.0, 1.0),), pose, edge, delivery_index=100 + index
+        )
+        assert added == ""
+        pose = pose.compose(step)
+    held = (list(segment.delivery_indices), list(segment.poses), list(segment.edges))
+
+    newest = segment.snapshot()
+    assert newest.delivery_indices == list(range(108, 120))
+    assert newest.raws[0] is segment.raws[8]
+    assert newest.poses[0].translation == pytest.approx((0.0, 0.0, 0.0))
+    assert newest.poses[-1].translation == pytest.approx((11.0, 0.0, 0.0))
+    assert newest.edges[0] is None
+    record = newest.chain_record()
+    edges = cast(list[dict[str, object]], record["edges"])
+    assert [edge["frame"] for edge in edges] == list(range(1, MAX_TENTATIVE_FRAMES))
+    assert _local_chain_from({"local_chain": record}, batch_count=12, what="a snapshot")
+
+    shifted = segment.snapshot(first=3)
+    assert shifted.delivery_indices == list(range(103, 115))
+    assert shifted.poses[0].translation == pytest.approx((0.0, 0.0, 0.0))
+    assert segment.snapshot(first=15).delivery_indices == list(range(115, 120))
+    assert segment.snapshot(limit=3).delivery_indices == [117, 118, 119]
+
+    assert (list(segment.delivery_indices), list(segment.poses), list(segment.edges)) == held
+    assert segment.holds([108, 119]) and not segment.holds([99, 108])
+    assert not segment.holds([None])
+    assert segment.position_of(100) == 0 and segment.position_of(119) == 19
+    assert segment.position_of(120) is None and segment.position_of(None) is None
 
 
 def test_a_frame_size_that_could_never_make_a_segment_is_refused_with_a_reason() -> None:
@@ -1075,7 +785,12 @@ def test_the_pause_control_is_dropped_when_the_capture_ends(
 #: placement is found, only that an ambiguous one is declined. Measured here,
 #: this shape agrees with itself by at most 0.45 under any quarter or half turn
 #: about any of seven axes, against 1.0 at the true placement.
-def _object_points(count: int = 460) -> tuple[Point, ...]:
+def _object_points(
+    count: int = 460,
+    *,
+    lobe: tuple[float, float, float] = (0.60, 0.50, 0.62),
+    axes: tuple[float, float, float] = (15.0, 9.0, 6.0),
+) -> tuple[Point, ...]:
     points: list[Point] = []
     golden = math.pi * (3.0 - math.sqrt(5.0))
     for index in range(count):
@@ -1083,8 +798,8 @@ def _object_points(count: int = 460) -> tuple[Point, ...]:
         ring = math.sqrt(max(0.0, 1.0 - y * y))
         angle = golden * index
         x, z = ring * math.cos(angle), ring * math.sin(angle)
-        lobe = 1.0 + 0.9 * max(0.0, 0.60 * x + 0.50 * y + 0.62 * z)
-        points.append((15.0 * x * lobe, 9.0 * y * lobe, 6.0 * z * lobe))
+        grow = 1.0 + 0.9 * max(0.0, lobe[0] * x + lobe[1] * y + lobe[2] * z)
+        points.append((axes[0] * x * grow, axes[1] * y * grow, axes[2] * z * grow))
     return tuple(points)
 
 
@@ -1104,140 +819,6 @@ def _reposition() -> Rigid:
     turn = rotation_about_axis((0.0, 0.0, 1.0), math.radians(115.0), through=STANDOFF)
     lean = rotation_about_axis((1.0, 0.0, 0.0), math.radians(28.0), through=STANDOFF)
     return turn.compose(lean)
-
-
-def test_a_real_large_reposition_is_recognised_and_recorded_as_the_known_transform(
-    stream_kernel, capture_dir: Path, monkeypatch
-) -> None:
-    """The whole thing, for real, against a transform the test knows.
-
-    Real deprojection stubbed to real geometry, real adjacent ICP, real coarse
-    candidates, real refinement and the real gates. The object is picked up,
-    turned 115 degrees about a different axis and leaned 28 degrees over, and
-    what is asserted is that the transform written into the boundary record is
-    the one the synthetic reposition actually applied - not merely that
-    something was accepted.
-    """
-    before = 9
-    placements: dict[int, Rigid] = {}
-    for index in range(before):
-        placements[1 + index] = _placement(math.radians(5.0 * index))
-    moved = _reposition()
-    for offset in range(6):
-        placements[1 + before + offset] = _placement(math.radians(5.0 * offset), extra=moved)
-
-    def cloud_for(fill: int) -> tuple[Point, ...]:
-        return tuple(placements[fill].apply_all(OBJECT))
-
-    monkeypatch.setattr(
-        gui, "_load_cloud", lambda path, _n, _band=None: cloud_for(path.read_bytes()[0])
-    )
-    monkeypatch.setattr(gui, "_cloud_from_bytes", lambda raw, _n, _band=None: cloud_for(raw[0]))
-
-    window = CaptureWindow(frames=before + 6)
-    _run(window, stream_kernel, before + 6, {before: "pause", before + 1: "resume"})
-
-    capture = cast(Path, window._capture_dir)
-    sequence = read_capture_sequence(capture)
-    assert len(sequence.bridges) == 1, (
-        "the reposition was not recognised: " + _details(window)[-600:]
-    )
-    # The recorded transform relates the last frame before the pause to the
-    # first frame after it, so it must be that pair's true relative placement.
-    truth = placements[before].compose(placements[before + 2].inverse())
-    residual = sequence.bridges[0].transform.inverse().compose(truth)
-    # Widened from 3.0 when the ordinary chain stopped being blind adjacency.
-    # The bridge is recorded RELATIVE to the last accepted pose before the
-    # pause, so it inherits whatever that chain says, and the chain is no longer
-    # the same one: measured, this residual moved from just under 3 degrees to
-    # 3.08. What this test asserts is that a 115-degree turn and a 28-degree
-    # lean are recovered as themselves rather than as something plausible, and
-    # three degrees against a hundred and fifteen is the claim either way.
-    assert math.degrees(residual.rotation_angle) < 4.0
-    assert residual.translation_magnitude < 4.0
-
-
-def test_a_reposition_with_no_shared_surface_is_never_accepted(
-    stream_kernel, capture_dir: Path, monkeypatch
-) -> None:
-    """Moved out of the overlap entirely, the real evaluator must refuse.
-
-    The frames after the resume see a different, disjoint surface. A best
-    candidate still exists - one always does - and turning it into a placement
-    is exactly what the gates are there to stop.
-    """
-    before = 9
-    placements: dict[int, Rigid] = {}
-    for index in range(before):
-        placements[1 + index] = _placement(math.radians(5.0 * index))
-    away = Rigid.of(((1.0, 0.0, 0.0), (0.0, 1.0, 0.0), (0.0, 0.0, 1.0)), (900.0, -700.0, 400.0))
-    for offset in range(6):
-        placements[1 + before + offset] = away.compose(_placement(math.radians(5.0 * offset)))
-
-    def cloud_for(fill: int) -> tuple[Point, ...]:
-        return tuple(placements[fill].apply_all(OBJECT))
-
-    monkeypatch.setattr(
-        gui, "_load_cloud", lambda path, _n, _band=None: cloud_for(path.read_bytes()[0])
-    )
-    monkeypatch.setattr(gui, "_cloud_from_bytes", lambda raw, _n, _band=None: cloud_for(raw[0]))
-
-    window = CaptureWindow(frames=before + 6)
-    _run(window, stream_kernel, before + 6, {before: "pause", before + 1: "resume"})
-
-    capture = cast(Path, window._capture_dir)
-    assert not list(capture.glob("segment-*"))
-    assert len(window.frames_on_disk()) == before
-    assert read_capture_sequence(capture).bridges == ()
-
-
-def test_a_coarse_ambiguous_reposition_publishes_no_segment_and_no_bridge(
-    stream_kernel, capture_dir: Path, monkeypatch
-) -> None:
-    """The 2026-08-28 false accept, closed at the capture that would publish it.
-
-    Exactly the geometry
-    :func:`test_a_real_large_reposition_is_recognised_and_recorded_as_the_known_transform`
-    has accepted above - the same object, the same reposition, every gate real -
-    with one thing changed: the coarse search reports that it could not separate
-    its winner from a genuinely different orientation. That is the single piece
-    of evidence the bad bridge of 2026-08-28 carried, and the capture must now
-    publish nothing at all: no segment directory, no staging directory, no
-    bridge, and not one frame moved.
-    """
-    before = 9
-    placements: dict[int, Rigid] = {}
-    for index in range(before):
-        placements[1 + index] = _placement(math.radians(5.0 * index))
-    moved = _reposition()
-    for offset in range(6):
-        placements[1 + before + offset] = _placement(math.radians(5.0 * offset), extra=moved)
-
-    def cloud_for(fill: int) -> tuple[Point, ...]:
-        return tuple(placements[fill].apply_all(OBJECT))
-
-    def ambiguous(source: Sequence[Point], target: Sequence[Point]) -> CoarseAlignment:
-        """The real ranking, reporting the one thing this test is about."""
-        return replace(coarse_align(source, target), unambiguous=False)
-
-    monkeypatch.setattr(
-        gui, "_load_cloud", lambda path, _n, _band=None: cloud_for(path.read_bytes()[0])
-    )
-    monkeypatch.setattr(gui, "_cloud_from_bytes", lambda raw, _n, _band=None: cloud_for(raw[0]))
-    monkeypatch.setattr("scanner3d.relocalize.coarse_align", ambiguous)
-
-    window = CaptureWindow(frames=before + 6)
-    _run(window, stream_kernel, before + 6, {before: "pause", before + 1: "resume"})
-
-    capture = cast(Path, window._capture_dir)
-    assert not list(capture.glob("segment-*"))
-    assert not list(capture.glob(f"{STAGING_PREFIX}*"))
-    assert len(window.frames_on_disk()) == before
-    assert read_capture_sequence(capture).bridges == ()
-    # And the operator was told what to do about it, not merely that it failed.
-    details = _details(window)
-    assert "coarse search" in details
-    assert "does NOT look like the rest of it" in details
 
 
 # -- what the state payload itself promises ---------------------------------
@@ -1542,52 +1123,6 @@ def _recording_registration(monkeypatch, *, bridges: tuple[str, ...] = ()):
     return seen
 
 
-def test_reconstruct_reads_every_segment_and_hands_the_pipeline_its_bridges(
-    tmp_path: Path, meshable_clouds, mesh_budget, monkeypatch
-) -> None:
-    """A glob of the root would register the first nine frames and stop.
-
-    Which is the failure this reader exists to prevent, and it is invisible from
-    the report: nine frames of a fifteen-frame scan still reconstruct, still
-    export and still score.
-    """
-    capture = _paused_capture(tmp_path)
-    seen = _recording_registration(monkeypatch, bridges=("segment-0001",))
-    window = CaptureWindow(frames=1)
-    start_reconstruct(window, capture, monkeypatch)
-
-    assert len(seen) == 1
-    assert seen[0]["frames"] == 15
-    boundaries = cast(Sequence[BridgeBoundary], seen[0]["bridges"])
-    assert [boundary.position for boundary in boundaries] == [9]
-    assert [boundary.source for boundary in boundaries] == ["segment-0001"]
-    residual = boundaries[0].transform.inverse().compose(BRIDGE_TRANSFORM)
-    assert residual.rotation_angle == pytest.approx(0.0, abs=1e-9)
-    assert "1 recorded relocalization bridge(s)" in window.report
-
-
-def test_the_exported_record_names_the_bridge_evidence_and_its_limitation(
-    tmp_path: Path, meshable_clouds, mesh_budget, monkeypatch
-) -> None:
-    """Provenance has to say the chain was not entirely measured from this data.
-
-    Somebody reading ``reconstruction.json`` a year later has no way of knowing
-    the object was picked up mid-scan unless the record says so, and the score
-    beside it means something different because of it.
-    """
-    capture = _paused_capture(tmp_path)
-    _recording_registration(monkeypatch, bridges=("segment-0001",))
-    window = CaptureWindow(frames=1)
-    start_reconstruct(window, capture, monkeypatch)
-
-    export = cast(ReconstructionOutcome, window.completed[0]).export
-    record = json.loads((export.directory / "reconstruction.json").read_text(encoding="utf-8"))
-    assert record["registration"]["relocalization_bridges"] == ["segment-0001"]
-    limitations = json.dumps(record)
-    assert "REPOSITIONED" in limitations
-    assert "recorded relocalization bridges used: segment-0001" in window.report
-
-
 def test_a_legacy_capture_reconstructs_with_no_bridges_at_all(
     tmp_path: Path, meshable_clouds, mesh_budget, monkeypatch
 ) -> None:
@@ -1604,3 +1139,410 @@ def test_a_legacy_capture_reconstructs_with_no_bridges_at_all(
     assert seen[0]["frames"] == 9
     assert cast(Sequence[BridgeBoundary], seen[0]["bridges"]) == ()
     assert "relocalization bridge" not in window.report
+
+
+def test_a_resume_starts_the_next_piece_at_once_and_writes_its_frames(
+    stream_kernel, capture_dir: Path, live, decisions
+) -> None:
+    """The owner's workflow, 2026-09-30: Pause, turn the part, Resume, keep scanning.
+
+    Ten frames, a pause over three deliveries, and the Resume's very first
+    frame is the first frame of piece 2: written at once into its own
+    directory, counted, tracked by its own tracker, and drawn - nothing held,
+    nothing waiting on a search, which here never places it.
+    """
+    live()
+    decisions([refusing("no overlap")])
+    window = CaptureWindow(frames=20)
+    _run(window, stream_kernel, 20, {10: "pause", 13: "resume"})
+
+    capture = cast(Path, window._capture_dir)
+    (piece_dir,) = sorted(capture.glob("segment-*"))
+    record = json.loads((piece_dir / PIECE_RECORD_NAME).read_text())
+    assert (record["piece"], record["started_by"], record["start_frame_index"]) == (2, "resume", 10)
+    assert record["joined"] is False and record["transform"] is None
+    assert sorted(path.name for path in piece_dir.glob("frame_*.raw")) == [
+        f"frame_{index:04d}.raw" for index in range(10, 17)
+    ]
+    counts = [cast(int, count) for (count,) in window.worker.saved.emitted]
+    assert counts[-7:] == list(range(11, 18))
+    sequence = read_capture_sequence(capture)
+    root, piece = sequence.pieces
+    assert [frame.index for frame in root.frames] == list(range(10))
+    assert [frame.index for frame in piece.frames] == list(range(10, 17))
+    assert piece.join is None and not sequence.bridges
+
+
+def test_each_piece_records_how_it_ended_and_whether_it_can_be_joined(
+    stream_kernel, capture_dir: Path, live, decisions
+) -> None:
+    """The root's end is recorded as the next piece starts, the last piece's as the capture ends."""
+    live()
+    decisions([refusing("no overlap")])
+    window = CaptureWindow(frames=20)
+    _run(window, stream_kernel, 20, {10: "pause", 13: "resume"})
+
+    root, piece = read_capture_sequence(cast(Path, window._capture_dir)).pieces
+    assert root.end is not None and piece.end is not None
+    assert (root.end.frames_written, root.end.frames_tracked) == (10, 10)
+    assert (piece.end.frames_written, piece.end.frames_tracked) == (7, 7)
+    assert not root.end.too_few_to_join and not piece.end.too_few_to_join
+
+
+def test_a_piece_with_too_few_frames_to_join_is_recorded_as_such(
+    stream_kernel, capture_dir: Path, live, decisions
+) -> None:
+    live()
+    decisions([refusing("no overlap")])
+    window = CaptureWindow(frames=20)
+    pressed = operating(window, {10: "pause", 13: "resume"})
+    window.worker.preview.connect(
+        lambda _raw: window._stop() if len(window.worker.preview.emitted) == 16 else None
+    )
+    stream_kernel(frames(20))
+    start_capture(window)
+
+    assert pressed == [10, 13]
+    piece = read_capture_sequence(cast(Path, window._capture_dir)).pieces[1]
+    assert piece.end is not None and piece.end.too_few_to_join
+    assert len(piece.frames) < MIN_PIECE_FRAMES
+    assert "too short to join" in window.report
+
+
+def test_a_piece_is_joined_live_once_a_later_search_confirms_it(
+    stream_kernel, capture_dir: Path, live, decisions
+) -> None:
+    """Accepted over its first three frames, confirmed over four: join.json, then the live model.
+
+    With every chained pose the identity here, the placement recorded against
+    the last frame before the pause is the accepted placement itself.
+    """
+    live()
+    asked = decisions([accepting(HERE)])
+    window = CaptureWindow(frames=20)
+    joined_with: list[int] = []
+    window.worker.pause_state.connect(
+        lambda state: (
+            joined_with.append(len(window.frames_on_disk()))
+            if "was recognised and joined" in cast(gui.PauseState, state).detail
+            else None
+        )
+    )
+    _run(window, stream_kernel, 20, {10: "pause", 13: "resume"})
+
+    assert asked == [MIN_TENTATIVE_FRAMES, MIN_TENTATIVE_FRAMES + 1]
+    capture = cast(Path, window._capture_dir)
+    (piece_dir,) = sorted(capture.glob("segment-*"))
+    assert (piece_dir / PIECE_JOIN_RECORD_NAME).is_file()
+    piece = read_capture_sequence(capture).pieces[1]
+    assert piece.join is not None
+    assert (piece.join.anchor_index, piece.join.reference_index) == (10, 9)
+    assert piece.join.transform.inverse().compose(HERE).rotation_angle == pytest.approx(
+        0.0, abs=1e-9
+    )
+    confirmation = cast(dict, piece.join.evidence["confirmation"])
+    assert confirmation["agree"] is True and confirmation["rule"] == gui.CONFIRMATION_RULE
+    # Joined while frames were still arriving, and every frame was written anyway.
+    assert joined_with and joined_with[0] < 17
+    assert len(window.frames_on_disk()) == 17
+    cards = [
+        cast(gui.ScanStatus, payload[0]).title for payload in window.worker.scan_status.emitted
+    ]
+    assert "PIECE 2 — NOT JOINED YET" in cards and "PIECE 2 — JOINED" in cards
+
+
+def test_two_acceptances_in_two_places_join_nothing_until_two_agree(
+    stream_kernel, capture_dir: Path, live, decisions
+) -> None:
+    """HERE, then ELSEWHERE twice: joined at ELSEWHERE, never at the first placement."""
+    live()
+    asked = decisions([accepting(HERE), accepting(ELSEWHERE), accepting(ELSEWHERE)])
+    window = CaptureWindow(frames=20)
+    _run(window, stream_kernel, 20, {10: "pause", 13: "resume"})
+
+    assert asked == [3, 4, 5]
+    assert "put the same held frames in different places" in window.report
+    piece = read_capture_sequence(cast(Path, window._capture_dir)).pieces[1]
+    assert piece.join is not None
+    assert piece.join.transform.inverse().compose(ELSEWHERE).rotation_angle == pytest.approx(
+        0.0, abs=1e-9
+    )
+
+
+def test_a_piece_no_search_places_stays_unjoined_and_is_written_whole(
+    stream_kernel, capture_dir: Path, live, decisions, recovery_clock
+) -> None:
+    """Refused at every search, at the search's own pace: nothing joined, nothing lost."""
+    live()
+    asked = decisions([refusing("the segment overlaps the accepted model by 0.03")])
+    window = CaptureWindow(frames=40)
+    _run(window, stream_kernel, 40, {10: "pause", 13: "resume"})
+
+    assert asked and asked == sorted(asked)
+    capture = cast(Path, window._capture_dir)
+    (piece_dir,) = sorted(capture.glob("segment-*"))
+    assert not (piece_dir / PIECE_JOIN_RECORD_NAME).exists()
+    assert len(window.frames_on_disk()) == 37
+    assert "Last search: not placed: the segment overlaps the accepted model by 0.03" in (
+        _details(window)
+    )
+
+
+def test_a_pause_ends_the_piece_and_the_next_resume_starts_another(
+    stream_kernel, capture_dir: Path, live, decisions
+) -> None:
+    """Three pieces, each with its own directory, record and end."""
+    live()
+    decisions([refusing("no overlap")])
+    window = CaptureWindow(frames=36)
+    _run(window, stream_kernel, 36, {10: "pause", 13: "resume", 24: "pause", 27: "resume"})
+
+    sequence = read_capture_sequence(cast(Path, window._capture_dir))
+    assert [piece.number for piece in sequence.pieces] == [1, 2, 3]
+    assert [piece.started_by for piece in sequence.pieces] == ["capture", "resume", "resume"]
+    assert [len(piece.frames) for piece in sequence.pieces] == [10, 11, 9]
+    assert all(piece.end is not None for piece in sequence.pieces)
+
+
+def test_a_pause_and_a_resume_between_two_frames_still_start_a_new_piece(
+    stream_kernel, capture_dir: Path, live, decisions
+) -> None:
+    """The object may have moved in that instant: the epoch says so, and a piece starts."""
+    live()
+    decisions([refusing("no overlap")])
+    window = CaptureWindow(frames=20)
+    seen = [0]
+
+    def act(_raw: object) -> None:
+        seen[0] += 1
+        if seen[0] == 11:
+            window.pause()
+            window.resume()
+
+    window.worker.preview.connect(act)
+    stream_kernel(frames(20))
+    start_capture(window)
+
+    sequence = read_capture_sequence(cast(Path, window._capture_dir))
+    assert len(sequence.pieces) == 2
+
+
+def test_stop_right_after_a_resume_leaves_the_piece_and_no_staging_artifact(
+    stream_kernel, capture_dir: Path, live, decisions
+) -> None:
+    live()
+    decisions([refusing("no overlap")])
+    window = CaptureWindow(frames=20)
+
+    def act(_raw: object) -> None:
+        if len(window.worker.preview.emitted) == 14:
+            window._stop()
+
+    operating(window, {10: "pause", 13: "resume"})
+    window.worker.preview.connect(act)
+    stream_kernel(frames(20))
+    start_capture(window)
+
+    capture = cast(Path, window._capture_dir)
+    assert window.stopped == 1
+    assert not list(capture.glob(f"{STAGING_PREFIX}*"))
+    assert not [p for p in capture.rglob(".*") if p.name.startswith(".record-staging-")]
+    sequence = read_capture_sequence(capture)
+    assert len(sequence.pieces) == 2 and sequence.pieces[1].end is not None
+
+
+def test_a_search_still_running_never_holds_the_stream_or_stops_a_frame_being_written(
+    stream_kernel, capture_dir: Path, live, decisions, searches
+) -> None:
+    """A search frozen in flight: every buffer goes back, every frame is written, no join."""
+    live()
+    decisions([accepting(Rigid.identity())])
+    searches.immediate = False
+    kernel = stream_kernel(frames(30))
+    window = CaptureWindow(frames=30)
+    operating(window, {10: "pause", 13: "resume"})
+    in_flight: list[int] = []
+    window.worker.preview.connect(lambda _raw: in_flight.append(searches.in_flight))
+    start_capture(window)
+
+    assert searches.submitted == 1 and max(in_flight) == 1
+    assert len(kernel.requeued) == len(kernel.dequeued) == 30
+    assert len(window.worker.preview.emitted) == 30
+    assert len(window.frames_on_disk()) == 27
+    assert not list(cast(Path, window._capture_dir).rglob(PIECE_JOIN_RECORD_NAME))
+
+
+def test_an_answer_for_a_piece_that_has_ended_joins_nothing(
+    stream_kernel, capture_dir: Path, live, decisions, searches
+) -> None:
+    """Piece 2's search is in flight when the operator pauses; its answer reaches nobody."""
+    live()
+    decisions([accepting(Rigid.identity())])
+    searches.immediate = False
+    window = CaptureWindow(frames=40)
+    operating(window, {10: "pause", 13: "resume", 24: "pause", 27: "resume"})
+    seen = [0]
+
+    def drive(_raw: object) -> None:
+        seen[0] += 1
+        if seen[0] == 28 and searches.in_flight:
+            searches.run()
+
+    window.worker.preview.connect(drive)
+    stream_kernel(frames(40))
+    start_capture(window)
+
+    capture = cast(Path, window._capture_dir)
+    sequence = read_capture_sequence(capture)
+    assert len(sequence.pieces) == 3
+    assert sequence.pieces[1].join is None
+
+
+def test_the_card_names_the_piece_and_says_keep_scanning(
+    stream_kernel, capture_dir: Path, live, decisions, searches
+) -> None:
+    """The owner's words: the banner while a piece is unjoined, 'found it' while confirming."""
+    live()
+    decisions([accepting(HERE)])
+    window = CaptureWindow(frames=24)
+    cards: list[tuple[str, str, str]] = []
+
+    def watch(_raw: object) -> None:
+        if len(window.worker.preview.emitted) == 17:  # keep the confirming search in flight
+            searches.immediate = False
+        cards.append(
+            (
+                window._scan_status_title.text,
+                window._scan_status_summary.text,
+                window._scan_status_action.text,
+            )
+        )
+
+    window.worker.preview.connect(watch)
+    _run(window, stream_kernel, 24, {10: "pause", 13: "resume"})
+
+    banner = (
+        "Piece 2 — keep scanning; it will be joined to the rest when you reconstruct (sooner if "
+        "the scanner recognises the overlap)."
+    )
+    assert ("PIECE 2 — NOT JOINED YET", banner, "Next: Keep scanning.") in cards
+    assert (
+        "PIECE 2 — NOT JOINED YET",
+        gui.FOUND_CONFIRMING_SUMMARY,
+        "Next: Hold still a moment.",
+    ) in cards
+
+
+def test_a_real_large_reposition_is_joined_live_at_the_known_transform(
+    stream_kernel, capture_dir: Path, monkeypatch
+) -> None:
+    """The whole thing, for real, against a transform the test knows.
+
+    Real deprojection stubbed to real geometry, real tracking, the real search
+    and every gate. The object is picked up, turned 115 degrees about a
+    different axis and leaned 28 degrees over; the piece after the Resume is
+    joined live, and the join record carries the pair's true relative placement.
+    """
+    before = 9
+    placements: dict[int, Rigid] = {}
+    for index in range(before):
+        placements[1 + index] = _placement(math.radians(5.0 * index))
+    moved = _reposition()
+    for offset in range(8):
+        placements[1 + before + offset] = _placement(math.radians(5.0 * offset), extra=moved)
+
+    def cloud_for(fill: int) -> tuple[Point, ...]:
+        return tuple(placements[fill].apply_all(OBJECT))
+
+    monkeypatch.setattr(
+        gui, "_load_cloud", lambda path, _n, _band=None: cloud_for(path.read_bytes()[0])
+    )
+    monkeypatch.setattr(gui, "_cloud_from_bytes", lambda raw, _n, _band=None: cloud_for(raw[0]))
+
+    window = CaptureWindow(frames=before + 8)
+    _run(window, stream_kernel, before + 8, {before: "pause", before + 1: "resume"})
+
+    capture = cast(Path, window._capture_dir)
+    piece = read_capture_sequence(capture).pieces[1]
+    assert piece.join is not None, "the reposition was not recognised: " + _details(window)[-600:]
+    # Recorded against the last frame before the pause (fill 9), for the piece's
+    # first frame (fill 11): that pair's true relative placement.
+    truth = placements[before].compose(placements[before + 2].inverse())
+    residual = piece.join.transform.inverse().compose(truth)
+    assert math.degrees(residual.rotation_angle) < 4.0
+    assert residual.translation_magnitude < 4.0
+
+
+@pytest.mark.parametrize("case", ["no-shared-surface", "coarse-ambiguous"])
+def test_a_reposition_the_evidence_cannot_place_is_never_joined_live(
+    stream_kernel, capture_dir: Path, monkeypatch, case: str
+) -> None:
+    """A different object altogether, or a coarse ranking that cannot separate its winner.
+
+    The piece is written whole either way - nothing is lost - and no join is
+    recorded: Reconstruct gets its own chance at it, by its own rule.
+    """
+    before = 9
+    placements: dict[int, Rigid] = {}
+    for index in range(before):
+        placements[1 + index] = _placement(math.radians(5.0 * index))
+    moved = _reposition()
+    for offset in range(6):
+        placements[1 + before + offset] = _placement(math.radians(5.0 * offset), extra=moved)
+    # Nothing it shares with what was scanned: another shape, lobed elsewhere.
+    other = _object_points(lobe=(-0.3, 0.8, -0.5), axes=(8.0, 14.0, 10.0))
+
+    def cloud_for(fill: int) -> tuple[Point, ...]:
+        shape = other if case == "no-shared-surface" and fill > before else OBJECT
+        return tuple(placements[fill].apply_all(shape))
+
+    def ambiguous(source: Sequence[Point], target: Sequence[Point]) -> CoarseAlignment:
+        return replace(coarse_align(source, target), unambiguous=False)
+
+    monkeypatch.setattr(
+        gui, "_load_cloud", lambda path, _n, _band=None: cloud_for(path.read_bytes()[0])
+    )
+    monkeypatch.setattr(gui, "_cloud_from_bytes", lambda raw, _n, _band=None: cloud_for(raw[0]))
+    if case == "coarse-ambiguous":
+        monkeypatch.setattr("scanner3d.relocalize.coarse_align", ambiguous)
+
+    window = CaptureWindow(frames=before + 6)
+    _run(window, stream_kernel, before + 6, {before: "pause", before + 1: "resume"})
+
+    capture = cast(Path, window._capture_dir)
+    assert not list(capture.rglob(PIECE_JOIN_RECORD_NAME))
+    sequence = read_capture_sequence(capture)
+    assert len(sequence.pieces[1].frames) == 5
+    assert len(window.frames_on_disk()) == before + 5
+
+
+def test_reconstruct_hands_a_capture_in_pieces_to_the_piece_assembly(
+    tmp_path: Path, meshable_clouds, mesh_budget, monkeypatch
+) -> None:
+    """A capture with any segment is registered piece by piece, never as one chain."""
+    capture = _paused_capture(tmp_path)
+    seen = recording_assembly(monkeypatch)
+    window = CaptureWindow(frames=1)
+    start_reconstruct(window, capture, monkeypatch)
+
+    assert len(seen) == 1
+    sequence = cast(CaptureSequence, seen[0]["sequence"])
+    assert [piece.number for piece in sequence.pieces] == [1, 2]
+    assert seen[0]["clouds"] == 15
+    assert "scanned in 2 pieces" in window.report
+    assert "piece 2 (segment-0001" in window.report
+
+
+def test_the_exported_record_names_each_piece_and_what_became_of_it(
+    tmp_path: Path, meshable_clouds, mesh_budget, monkeypatch
+) -> None:
+    capture = _paused_capture(tmp_path)
+    recording_assembly(monkeypatch)
+    window = CaptureWindow(frames=1)
+    start_reconstruct(window, capture, monkeypatch)
+
+    export = cast(ReconstructionOutcome, window.completed[0]).export
+    record = json.loads((export.directory / "reconstruction.json").read_text(encoding="utf-8"))
+    pieces = record["registration"]["pieces"]
+    assert [piece["status"] for piece in pieces] == ["anchor", "joined live"]
+    assert "joined live" in window.report

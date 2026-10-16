@@ -3,7 +3,7 @@
 Prepared at the owner's request to pause and let Claude take a fresh look.
 This is a self-contained record of the actual stop point, not a new experiment
 or a requirement to adopt the previous agent's hypotheses. Work directly in this
-repository under [AGENTS.md](../AGENTS.md); `.coordination/` is historical only.
+repository under [AGENTS.md](../../AGENTS.md); `.coordination/` is historical only.
 Older documents contain checkpoint-specific “next” actions that have since been
 completed or superseded. Use this document to locate the current stop point.
 
@@ -40,9 +40,9 @@ chronology; do not treat every historical proposal as an outstanding task.
 ## Physical reference: preserve the datum and feature identity
 
 The owner's two existing readings are recorded separately in
-[physical-print-20260831-steps-20260910.json](../reference/targets/reconstruction_v1/prints/physical-print-20260831-steps-20260910.json).
-The original [physical print record](../reference/targets/reconstruction_v1/prints/physical-print-20260831.json)
-and [CAD target manifest](../reference/targets/reconstruction_v1/reconstruction-target-v1.json)
+[physical-print-20260831-steps-20260910.json](../../reference/targets/reconstruction_v1/prints/physical-print-20260831-steps-20260910.json).
+The original [physical print record](../../reference/targets/reconstruction_v1/prints/physical-print-20260831.json)
+and [CAD target manifest](../../reference/targets/reconstruction_v1/reconstruction-target-v1.json)
 remain unchanged by these tests.
 
 | Actual physical measurement | Reading | Feature / interpretation |
