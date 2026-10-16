@@ -36,7 +36,11 @@ import pytest
 pytest.importorskip("PySide6")
 
 from scanner3d import depth_exposure, gui, v4l2_stream
-from scanner3d.config import config_path, configured_depth_exposure_ms
+from scanner3d.config import (
+    DEFAULT_DEPTH_EXPOSURE_MS,
+    config_path,
+    configured_depth_exposure_ms,
+)
 from scanner3d.depth_exposure import BASELINE, DepthExposureRefused, UsbIdentityUnavailable
 from scanner3d.geometry import Rigid
 from scanner3d.gui import (
@@ -259,24 +263,33 @@ def test_the_control_offers_every_accepted_exposure_with_the_power_on_one_first(
     assert "colour camera is off" in choice.toolTip()
 
 
-def test_the_window_opens_on_the_stated_exposure_and_falls_back_to_20_ms(qt_app) -> None:
+def test_the_window_opens_on_the_stated_exposure_or_the_default_and_falls_back_to_20_ms(
+    qt_app,
+) -> None:
     del qt_app
     window = CaptureWindow(frames=30)
     window._exposure_choice = gui.depth_exposure_choice()  # type: ignore[assignment]
     load = ScannerWindow._load_depth_exposure
     chosen = ScannerWindow._depth_exposure_us
 
+    # Nothing stated: the default, the same one `scanner3d sweep` uses.
     load(cast(ScannerWindow, window))
-    assert chosen(cast(ScannerWindow, window)) == 20000
+    assert chosen(cast(ScannerWindow, window)) == DEFAULT_DEPTH_EXPOSURE_MS * 1000 == 10000
 
     path = config_path()
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text("[captures]\ndepth_exposure_ms = 10\n", encoding="utf-8")
+    path.write_text("[captures]\ndepth_exposure_ms = 14\n", encoding="utf-8")
     load(cast(ScannerWindow, window))
-    assert chosen(cast(ScannerWindow, window)) == 10000
+    assert chosen(cast(ScannerWindow, window)) == 14000
+
+    # A stated 20 is honoured as 20: the one way to keep the power-on exposure
+    # now that the default is shorter.
+    path.write_text("[captures]\ndepth_exposure_ms = 20\n", encoding="utf-8")
+    load(cast(ScannerWindow, window))
+    assert chosen(cast(ScannerWindow, window)) == 20000
 
     # A value the control would refuse opens the window at the value that
-    # sends nothing, rather than stopping it opening.
+    # sends nothing - not at the default - rather than stopping it opening.
     path.write_text("[captures]\ndepth_exposure_ms = 25\n", encoding="utf-8")
     load(cast(ScannerWindow, window))
     assert chosen(cast(ScannerWindow, window)) == 20000

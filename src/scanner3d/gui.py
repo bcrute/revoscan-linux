@@ -181,7 +181,7 @@ from scanner3d.config import (
     config_path,
     configured_captures_dir,
     configured_depth_band,
-    configured_depth_exposure_ms,
+    effective_depth_exposure_ms,
     resolve_serial,
     set_captures_dir,
     set_depth_band,
@@ -394,7 +394,8 @@ DEPTH_EXPOSURE_TOOLTIP: Final = (
 REMEMBER_EXPOSURE_TOOLTIP: Final = (
     "Record the depth exposure to the left in the config file, so the next\n"
     "session opens on it. Until then it applies to this window only.\n"
-    "Only this application reads it: `scanner3d sweep` still takes --exposure-ms."
+    "This application and `scanner3d sweep` both read the file (sweep's\n"
+    "--exposure-ms wins); with nothing recorded, both use 10 ms."
 )
 
 #: The words on the button that acknowledges a failed restoration. Named so the
@@ -5359,19 +5360,22 @@ class ScannerWindow(QMainWindow):
 
     # -- the capture's depth exposure ----------------------------------------
     def _load_depth_exposure(self) -> None:
-        """Seed the exposure control from the config file, or the power-on 20 ms.
+        """Seed the exposure control from the config file, or the default.
 
-        A file that cannot be read, or that states a value the control would
-        refuse, is logged and the control falls back to 20 ms: the window must
-        still open, and the fallback is the one value that sends nothing to
-        the scanner.
+        The default is :data:`~scanner3d.config.DEFAULT_DEPTH_EXPOSURE_MS`,
+        10 ms since 2026-10-15, the same answer ``scanner3d sweep`` gets from
+        :func:`~scanner3d.config.effective_depth_exposure_ms`. A file that
+        cannot be read, or that states a value the control would refuse, is
+        logged and the control falls back to 20 ms, NOT the default: the window
+        must still open, and a file that cannot be trusted is no reason to
+        start writing controls to the scanner. 20 ms is the one value that
+        sends nothing.
         """
         try:
-            stated = configured_depth_exposure_ms()
+            wanted = effective_depth_exposure_ms() * 1000
         except ConfigFileUnreadable as exc:
-            LOG.error("capture depth exposure not read: %s", exc)
-            stated = None
-        wanted = POWER_ON_EXPOSURE_US if stated is None else stated * 1000
+            LOG.error("capture depth exposure not read, opening at the power-on 20 ms: %s", exc)
+            wanted = POWER_ON_EXPOSURE_US
         index = self._exposure_choice.findData(wanted)
         self._exposure_choice.setCurrentIndex(max(index, 0))
 
