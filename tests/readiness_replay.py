@@ -165,6 +165,8 @@ def replay(capture: Path, *, stride: int, limit: int | None, backend: str) -> di
         report["timing"] = {"prepare_s": prepared_s}
         return report
     registered_s = time.perf_counter() - started
+    # The frames the poses belong to: a frame the registration left out has none.
+    clouds = [clouds[index] for index in result.positions]
 
     started = time.perf_counter()
     poses, pose_failures = pose_evidence(clouds, result.poses)

@@ -36,6 +36,16 @@ and from the frames' delivery times when they are not - the desktop
 application's held spacing changes the frame interval mid-capture, and a
 frame index is then no measure of angle at all.
 
+The model is then the seed of a last stage (:func:`_refine`) that keeps its
+axis and measures the rest from the frames: every frame's own angle, and the
+centre. On a synthetic sweep with exact truth the direct estimators had the
+axis to 0.026 degrees and the rate to 0.006%, but the centre 0.24-0.28 mm off
+the axis, and the fused base plate came out 0.35-0.38 mm narrow; and a
+delivery time is not when a frame was taken - this scanner delivers frames in
+pairs though it takes them nearly evenly - so rate x tau is wrong by up to
+about a degree. The stage needs numpy and scipy; without them, or on the
+pure-python backend, the poses stay the model's and the result says so.
+
 The result is judged against the CAD target through ``tools/target_gate.py``,
 not by the image-period coherence check: frames one period apart agree by
 construction here, so that check only confirms the rate. On the 2026-09-04
@@ -47,14 +57,15 @@ between neighbours.
 
 from __future__ import annotations
 
+import importlib
 import math
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
-from typing import Final
+from typing import TYPE_CHECKING, Any, Final
 
 from scanner3d.capture_sequence import frame_times
 from scanner3d.coherence import PeriodEstimate, camera_orbit, image_period
-from scanner3d.compute import AUTO_BACKEND, ComputeBackend, select_backend
+from scanner3d.compute import AUTO_BACKEND, PYTHON_BACKEND, ComputeBackend, select_backend
 from scanner3d.errors import ScannerError
 from scanner3d.geometry import (
     Matrix3,
@@ -68,8 +79,18 @@ from scanner3d.geometry import (
     scaled,
     subtract,
 )
-from scanner3d.icp_plane import IcpPlaneGeometryUnusable, icp_point_to_plane
+from scanner3d.icp_plane import (
+    IcpPlaneCorrespondencesInsufficient,
+    IcpPlaneGeometryUnusable,
+    icp_point_to_plane,
+)
 from scanner3d.pipeline import SweepReconstruction
+
+if TYPE_CHECKING:
+    # Annotations only: numpy and scipy are optional at run time, and the
+    # refinement stage imports them inside the functions that need them.
+    import numpy as np
+    from numpy.typing import NDArray
 
 #: Points per frame for the seed chain and the agreement report. Enough to
 #: align neighbouring frames well; the direct estimators use the full clouds.
@@ -118,10 +139,53 @@ AGREEMENT_GATE_MM: Final = 6.0
 #: Frames a seed chain aligns: about a quarter turn, never fewer than this.
 MIN_CHAIN: Final = 12
 
+# The refinement stage (see _refine). Its numbers are the ones validated on
+# 2026-09-24 against a synthetic sweep with exact truth and the 2026-09-10
+# platform capture; they are not tuned here.
+
+#: Normals for the refinement: the principal axes of this many nearest points,
+#: used only where the neighbourhood is flat (smallest over middle eigenvalue
+#: below REFINE_PLANARITY); an edge's normal points nowhere useful.
+REFINE_NEIGHBOURS: Final = 12
+REFINE_PLANARITY: Final = 0.3
+
+#: Fewest points a pair must keep inside the gate, on flat target points.
+REFINE_MIN_POINTS: Final = 40
+
+#: The angle graph: pairs this many degrees apart, every frame starting one,
+#: plus frames one turn apart, each measured by a one-parameter alignment
+#: about the fixed axis, one Gauss-Newton step per gate.
+ANGLE_LAGS_DEGREES: Final = (3.0, 8.0, 20.0, 45.0, 60.0)
+ANGLE_GATES_MM: Final = (3.0, 2.0, 1.5, 1.0, 1.0, 0.8, 0.8, 0.8)
+
+#: Pairs whose angle carries less than this share of the median pair's
+#: information are left out of the graph: a disc or a sphere seen alone can
+#: turn without changing.
+MIN_INFO_FRACTION: Final = 0.05
+
+#: Solves of the angle graph, each reweighted by the last one's residuals.
+GRAPH_PASSES: Final = 4
+
+#: The joint solve of every angle and the centre: pairs this many degrees
+#: apart from every JOINT_STRIDE-th frame, plus frames one turn apart; one
+#: Gauss-Newton step per gate.
+JOINT_LAGS_DEGREES: Final = (3.0, 8.0, 20.0, 45.0, 60.0, 90.0)
+JOINT_STRIDE: Final = 2
+JOINT_GATES_MM: Final = (2.0, 1.5, 1.0, 1.0, 0.8, 0.8, 0.8, 0.8)
+
+#: Huber weights: a residual beyond this many robust scales (1.4826 times the
+#: median absolute residual, never below the floor) counts for less.
+HUBER_POINTS: Final = 1.5
+HUBER_GRAPH: Final = 2.5
+ANGLE_SCALE_FLOOR_MM: Final = 0.03
+JOINT_SCALE_FLOOR_MM: Final = 0.02
+GRAPH_SCALE_FLOOR_DEGREES: Final = 0.02
+
 Progress = Callable[[str], None] | None
 
 __all__ = [
     "TurntableNotDetected",
+    "TurntableRefinement",
     "TurntableRegistration",
     "TurntableUnusable",
     "frame_angles",
@@ -225,15 +289,28 @@ class TurntableModel:
     with R the rotation by ``-rate * tau[k]`` about the axis through
     ``centre``: what the object did is undone, so every frame lands on the
     same object.
+
+    ``angles``, when present, are each frame's own angle in degrees, in the
+    same sense and from the same zero as ``rate * tau``, and the poses use them
+    instead: the refinement stage measures them from the frames, because a
+    delivery time is not when a frame was taken and the platter does not turn
+    at one rate (see :func:`_refine`).
     """
 
     axis: Point
     centre: Point
     rate: float
     tau: tuple[float, ...]
+    angles: tuple[float, ...] | None = None
+
+    def angle(self, k: int) -> float:
+        """Frame k's angle in degrees: its measured one when there is one, else rate x tau."""
+        if self.angles is not None:
+            return self.angles[k]
+        return self.rate * self.tau[k]
 
     def pose(self, k: int) -> Rigid:
-        rotation = rotation_about(self.axis, -self.rate * self.tau[k])
+        rotation = rotation_about(self.axis, -self.angle(k))
         translation = subtract(self.centre, _apply(rotation, self.centre))
         return Rigid.of(rotation, translation)
 
@@ -258,8 +335,83 @@ class LagAgreement:
 
 
 @dataclass(frozen=True)
+class TurntableRefinement:
+    """What the last stage did to the model's angles and centre, or why it did nothing.
+
+    Changes are the refined values minus the model's: the centre's in the plane
+    across the axis, resolved toward frame 0's camera and across its line of
+    sight; the angles' against the model's rate x tau. ``weighted_rms_mm`` is
+    the joint solve's Huber-weighted point-to-plane residual in its last
+    iteration, over ``joint_pairs`` pairs of frames.
+    """
+
+    refined: bool
+    #: Why the poses are the model's own, when they are; None when refined.
+    reason: str | None
+    #: The direct estimators' centre, which the stage started from.
+    model_centre: Point
+    centre_change_mm: float = 0.0
+    centre_toward_camera_mm: float = 0.0
+    centre_across_mm: float = 0.0
+    angle_change_rms_degrees: float = 0.0
+    angle_change_max_degrees: float = 0.0
+    weighted_rms_mm: float | None = None
+    iterations: int = 0
+    angle_pairs: int = 0
+    joint_pairs: int = 0
+    #: Frames the angle graph joined to frame 0 by no chain of pairs: their
+    #: angles were measured against each other only (see _angle_graph).
+    unanchored_frames: int = 0
+
+    def clause(self, source: str) -> str:
+        """The statement's last clause; ``source`` names where rate x tau took tau from."""
+        if not self.refined:
+            return (
+                f"angles and centre NOT refined because {self.reason}: the poses are the "
+                f"model's rate and {source} about its own centre"
+            )
+        return (
+            f"angles and centre then refined from the frames ({self.joint_pairs} pairs, "
+            f"weighted residual {self.weighted_rms_mm or 0.0:.3f} mm after {self.iterations} "
+            f"iterations): the centre moved {self.centre_change_mm:.2f} mm "
+            f"({self.centre_toward_camera_mm:+.2f} toward the camera, "
+            f"{self.centre_across_mm:+.2f} across), the angles "
+            f"{self.angle_change_rms_degrees:.2f} degrees RMS and "
+            f"{self.angle_change_max_degrees:.2f} at most from the rate and {source}"
+            + (
+                f"; {self.unanchored_frames} frames are joined to frame 0 by no chain of "
+                "measured pairs, so their angles were measured against each other only and "
+                f"keep the mean offset that the rate and {source} gave them"
+                if self.unanchored_frames
+                else ""
+            )
+        )
+
+    def as_dict(self) -> dict[str, object]:
+        return {
+            "refined": self.refined,
+            "reason": self.reason,
+            "model_centre_mm": list(self.model_centre),
+            "centre_change_mm": self.centre_change_mm,
+            "centre_change_toward_camera_mm": self.centre_toward_camera_mm,
+            "centre_change_across_mm": self.centre_across_mm,
+            "angle_change_rms_degrees": self.angle_change_rms_degrees,
+            "angle_change_max_degrees": self.angle_change_max_degrees,
+            "weighted_rms_mm": self.weighted_rms_mm,
+            "iterations": self.iterations,
+            "angle_pairs": self.angle_pairs,
+            "joint_pairs": self.joint_pairs,
+            "unanchored_frames": self.unanchored_frames,
+        }
+
+
+@dataclass(frozen=True)
 class TurntableRegistration:
-    """A registered turntable sweep and the evidence it rests on."""
+    """A registered turntable sweep and the evidence it rests on.
+
+    ``poses`` and ``centre`` are the final ones: refined when ``refinement``
+    says so, the model's own otherwise. ``rate_degrees`` is always the model's.
+    """
 
     poses: tuple[Rigid, ...]
     axis: Point
@@ -279,6 +431,9 @@ class TurntableRegistration:
     #: not to be, and a capped fit once read as a 3 mm undersize.
     converged: bool = True
     rounds: int = 0
+    #: The refinement stage's record; None only for a registration made
+    #: without one.
+    refinement: TurntableRefinement | None = None
 
     @property
     def frames(self) -> int:
@@ -311,12 +466,13 @@ class TurntableRegistration:
                 f"when the {self.rounds}-round budget ran out"
             )
         )
+        refined = "" if self.refinement is None else "; " + self.refinement.clause(source)
         return (
             f"turntable model: one axis, {self.frames_per_turn:.2f} frames per turn from "
             f"{source}, from {self.pairs_used} pairs {PAIR_DEGREES:.0f} degrees apart "
             f"(axis scatter {self.axis_scatter_degrees:.2f} degrees, centre moved "
             f"{self.centre_shift_mm:.2f} mm in the last round, {settled}); {neighbours}, "
-            f"{leftover}"
+            f"{leftover}{refined}"
         )
 
     def as_dict(self) -> dict[str, object]:
@@ -335,6 +491,7 @@ class TurntableRegistration:
             "converged": self.converged,
             "rounds": self.rounds,
             "period_leftover_degrees": self.period_leftover_degrees,
+            "refinement": None if self.refinement is None else self.refinement.as_dict(),
             "agreement": [a.as_dict() for a in self.agreement],
             "backend": self.backend,
         }
@@ -343,8 +500,9 @@ class TurntableRegistration:
         """The shape the export and its record take: the poses, and what is NOT claimed.
 
         No closure score, because there is no chain to close; the model's own
-        evidence goes into the limitations, where the record's reader will
-        find it beside the frame count.
+        evidence, and what the refinement changed or why it did not run, go
+        into the limitations, where the record's reader will find them beside
+        the frame count.
         """
         return SweepReconstruction(
             poses=self.poses,
@@ -406,7 +564,12 @@ def _align(
     reach: float,
     backend: str | ComputeBackend,
 ) -> Rigid | None:
-    """Source onto target by point-to-plane ICP, or None when the pair cannot be fitted."""
+    """Source onto target by point-to-plane ICP, or None when the pair cannot be fitted.
+
+    A pair that leaves some motion unconstrained, or whose points lose their
+    partners inside the gate part-way through, is a pair the model does without;
+    the callers count what is left and refuse the capture when too little is.
+    """
     try:
         if initial is None:
             fit = icp_point_to_plane(
@@ -416,7 +579,7 @@ def _align(
             fit = icp_point_to_plane(
                 source, target, initial=initial, max_correspondence_distance=reach, backend=backend
             )
-    except IcpPlaneGeometryUnusable:
+    except (IcpPlaneGeometryUnusable, IcpPlaneCorrespondencesInsufficient):
         return None
     return fit.transform
 
@@ -623,6 +786,412 @@ def _rate_round(
     return TurntableModel(model.axis, model.centre, rate, model.tau), leftover
 
 
+# --- the refinement: every frame's angle, and the centre, from the frames ------------
+
+
+class _RefinementFailed(Exception):
+    """The refinement could not be carried through; the model's own poses stand."""
+
+
+def _refinement_unavailable(resolved: str) -> str | None:
+    """Why the refinement cannot run here, or None when it can.
+
+    It is numpy and scipy throughout - a KD-tree per frame, a sparse
+    least-squares solve - and the pure-python backend is what a caller
+    chooses where they are not wanted or not there.
+    """
+    if resolved == PYTHON_BACKEND:
+        return "the pure-python backend was selected and the refinement runs on numpy and scipy"
+    for module in ("numpy", "scipy.sparse.csgraph", "scipy.sparse.linalg", "scipy.spatial"):
+        try:
+            importlib.import_module(module)
+        except ImportError as exc:
+            return (
+                f"{module} is not importable here ({exc}) and the refinement runs on "
+                "numpy and scipy"
+            )
+    return None
+
+
+@dataclass(frozen=True)
+class _Surface:
+    """One frame as the refinement reads it: points, their KD-tree, normals, which are flat."""
+
+    points: NDArray[np.float64]
+    tree: Any  # scipy.spatial.cKDTree, imported where it is built
+    normals: NDArray[np.float64]
+    flat: NDArray[np.bool_]
+
+
+def _surface(cloud: Sequence[Point]) -> _Surface:
+    import numpy as np
+    from scipy.spatial import cKDTree
+
+    points = np.asarray(cloud, dtype=np.float64).reshape(-1, 3)
+    tree = cKDTree(points)
+    if len(points) < REFINE_NEIGHBOURS:
+        # Too few points for one normal: nothing in this frame can be a target.
+        return _Surface(points, tree, np.zeros_like(points), np.zeros(len(points), dtype=bool))
+    _, index = tree.query(points, k=REFINE_NEIGHBOURS)
+    around = points[index]
+    centred = around - around.mean(axis=1, keepdims=True)
+    covariance = np.einsum("nki,nkj->nij", centred, centred) / REFINE_NEIGHBOURS
+    values, vectors = np.linalg.eigh(covariance)
+    flatness = values[:, 0] / np.maximum(values[:, 1], 1e-12)
+    return _Surface(points, tree, vectors[:, :, 0], flatness < REFINE_PLANARITY)
+
+
+def _turn(axis: NDArray[np.float64], radians: float) -> NDArray[np.float64]:
+    """The rotation by ``radians`` about the unit ``axis``: :func:`rotation_about`, in numpy."""
+    import numpy as np
+
+    x, y, z = (float(v) for v in axis)
+    k = np.array([[0.0, -z, y], [z, 0.0, -x], [-y, x, 0.0]])
+    rotation: NDArray[np.float64] = (
+        np.eye(3) + math.sin(radians) * k + (1.0 - math.cos(radians)) * (k @ k)
+    )
+    return rotation
+
+
+def _index_lags(degrees: Sequence[float], per_turn: float) -> list[int]:
+    """The lags, in frames, for these angles - always including neighbouring frames.
+
+    Lag 1 is always there because pairs start at every JOINT_STRIDE-th frame:
+    with nothing but even lags (every lag above rounds to an even number at
+    about 254 frames per turn) the odd frames would form a graph of their own,
+    joined to frame 0 by no chain of pairs, and a capture whose odd frames are
+    all off by the same amount - this scanner delivers frames in pairs, so
+    delivery times put alternate frames about a third of an interval out -
+    would keep that error. Neighbouring frames always overlap.
+    """
+    return sorted({1} | {max(1, round(d / 360.0 * per_turn)) for d in degrees})
+
+
+def _turn_between(
+    source: _Surface,
+    target: _Surface,
+    axis: NDArray[np.float64],
+    centre: NDArray[np.float64],
+    start: float,
+) -> tuple[float, float] | None:
+    """The turn about the fixed axis laying ``source`` on ``target``, and its information.
+
+    Radians, from ``start``: one unknown, so each gate's Gauss-Newton step is
+    a ratio of two sums. The information - the weighted sum of squared slopes
+    over the squared robust scale - is how sharply the pair fixes the angle.
+    None when too few points keep a flat partner inside a gate.
+    """
+    import numpy as np
+
+    alpha = start
+    offsets = source.points - centre
+    information = 0.0
+    for gate in ANGLE_GATES_MM:
+        moved = offsets @ _turn(axis, alpha).T + centre
+        distance, index = target.tree.query(moved, distance_upper_bound=gate)
+        hit = np.isfinite(distance)
+        if int(hit.sum()) < REFINE_MIN_POINTS:
+            return None
+        partner = index[hit]
+        keep = target.flat[partner]
+        if int(keep.sum()) < REFINE_MIN_POINTS:
+            return None
+        placed = moved[hit][keep]
+        normals = target.normals[partner[keep]]
+        residual = np.einsum("ij,ij->i", normals, placed - target.points[partner[keep]])
+        slope = np.einsum("ij,ij->i", normals, np.cross(axis, placed - centre))
+        scale = max(1.4826 * float(np.median(np.abs(residual))), ANGLE_SCALE_FLOOR_MM)
+        weight = 1.0 / np.maximum(1.0, np.abs(residual) / (HUBER_POINTS * scale))
+        denominator = float(np.sum(weight * slope * slope))
+        if denominator <= 0.0:
+            return None
+        alpha -= float(np.sum(weight * slope * residual)) / denominator
+        information = denominator / scale**2
+    return alpha, information
+
+
+def _angle_graph(
+    surfaces: Sequence[_Surface],
+    axis: NDArray[np.float64],
+    centre: NDArray[np.float64],
+    start: NDArray[np.float64],
+    per_turn: float,
+    report: Callable[[str], None],
+) -> tuple[NDArray[np.float64], int, int]:
+    """Every frame's angle, in radians, from pairwise turns about the fixed axis.
+
+    Each aligned pair (k, j) says phi_k - phi_j is its turn. Short lags tie
+    neighbours to each other, wide lags and one-turn pairs keep the sum from
+    drifting, and the graph is solved in least squares with frame 0's angle
+    held: weighted by each pair's information, then reweighted by the graph's
+    own residuals.
+
+    A frame the pairs join to frame 0 by no chain is measured against the
+    frames it is joined to only; least squares then keeps its group's mean
+    where rate x tau put it. When every lag is an even number of frames - as
+    at about 254 frames per turn - that group is every odd frame, and an
+    offset between odd and even frames, which delivery times in pairs make,
+    is not measured. Returns the angles, the pairs used and the count of
+    frames not joined to frame 0.
+    """
+    import numpy as np
+    from scipy.sparse import coo_matrix
+    from scipy.sparse.csgraph import connected_components
+    from scipy.sparse.linalg import lsqr
+
+    count = len(surfaces)
+    lags = _index_lags(ANGLE_LAGS_DEGREES, per_turn)
+    turn = round(per_turn)
+    rows: list[tuple[int, int, float, float]] = []
+    for lag in [*lags, turn]:
+        for k in range(count - lag):
+            j = k + lag
+            fit = _turn_between(surfaces[j], surfaces[k], axis, centre, float(start[k] - start[j]))
+            if fit is not None:
+                rows.append((k, j, fit[0], fit[1]))
+    if not rows:
+        raise _RefinementFailed("no pair of frames could be aligned about the fixed axis")
+    typical = float(np.median([row[3] for row in rows]))
+    if not typical > 0.0:
+        raise _RefinementFailed("the aligned pairs carry no information about the angle")
+    rows = [row for row in rows if row[3] >= MIN_INFO_FRACTION * typical]
+    if len(rows) < MIN_PAIRS:
+        raise _RefinementFailed(
+            f"only {len(rows)} pairs of frames fix the angle; the graph needs at least {MIN_PAIRS}"
+        )
+    first = np.array([row[0] for row in rows])
+    second = np.array([row[1] for row in rows])
+    measured = np.array([row[2] for row in rows], dtype=np.float64)
+    base = np.array([row[3] for row in rows], dtype=np.float64)
+    base = base / float(np.median(base))
+    edges = np.arange(len(rows))
+    moving = first > 0  # frame 0's angle is held, so it is no unknown
+    guess = start[1:]
+    _, group = connected_components(
+        coo_matrix((np.ones(len(rows)), (first, second)), shape=(count, count)), directed=False
+    )
+    unanchored = int(np.sum(group != group[0]))
+
+    def solve(weights: NDArray[np.float64]) -> NDArray[np.float64]:
+        root = np.sqrt(weights)
+        rhs = measured * root - np.where(moving, 0.0, start[0] * root)
+        matrix = coo_matrix(
+            (
+                np.concatenate([root[moving], -root]),
+                (
+                    np.concatenate([edges[moving], edges]),
+                    np.concatenate([first[moving], second]) - 1,
+                ),
+            ),
+            shape=(len(rows), count - 1),
+        ).tocsr()
+        found = lsqr(matrix, rhs - matrix @ guess, atol=1e-14, btol=1e-14, iter_lim=20000)[0]
+        solution: NDArray[np.float64] = np.concatenate([start[:1], found + guess])
+        return solution
+
+    weights = base.copy()
+    angles = start.copy()
+    floor = math.radians(GRAPH_SCALE_FLOOR_DEGREES)
+    for _ in range(GRAPH_PASSES):
+        angles = solve(weights)
+        residual = angles[first] - angles[second] - measured
+        scale = max(1.4826 * float(np.median(np.abs(residual))), floor)
+        weights = base / np.maximum(1.0, np.abs(residual) / (HUBER_GRAPH * scale))
+    residual = angles[first] - angles[second] - measured
+    note = ""
+    if unanchored:
+        note = f"; {unanchored} frames joined to frame 0 by no chain of pairs"
+        if all(lag % 2 == 0 for lag in [*lags, turn]):
+            note += " (every lag an even number of frames)"
+    report(
+        f"  angles: {len(rows)} pairs about the fixed axis, {lags} and {turn} frames apart; "
+        f"graph residual {math.degrees(float(np.sqrt(np.mean(residual**2)))):.3f} degrees "
+        f"RMS{note}"
+    )
+    return angles, len(rows), unanchored
+
+
+def _joint(
+    surfaces: Sequence[_Surface],
+    axis_point: Point,
+    centre: NDArray[np.float64],
+    start: NDArray[np.float64],
+    per_turn: float,
+    report: Callable[[str], None],
+) -> tuple[NDArray[np.float64], NDArray[np.float64], float, int]:
+    """Every angle and the centre across the axis from one point-to-plane solve.
+
+    Every pair (k, j) is held to a pure turn by phi_k - phi_j about the one
+    axis through the one centre; the residuals n . (R (p - c) + c - q) over
+    all pairs and lags are minimised by Gauss-Newton with Huber weights, one
+    step per gate, frame 0's angle held. The axis is held too: the direct
+    estimators have it to a few hundredths of a degree, and the residuals
+    cannot see one of its tilts (see the module docstring). Pairs start at
+    every JOINT_STRIDE-th frame from frame 0; the one-frame lag that
+    :func:`_index_lags` always adds puts every odd frame in a pair with its
+    even neighbour. Returns the angles, the centre, the last iteration's
+    weighted RMS and its pair count.
+    """
+    import numpy as np
+
+    count = len(surfaces)
+    axis = np.asarray(axis_point, dtype=np.float64)
+    e1, e2 = (np.asarray(v, dtype=np.float64) for v in _basis(axis_point))
+    across = np.column_stack([e1, e2])
+    lags = _index_lags(JOINT_LAGS_DEGREES, per_turn)
+    turn = round(per_turn)
+    pairs = [(k, k + lag) for lag in lags for k in range(0, count - lag, JOINT_STRIDE)]
+    pairs += [(k, k + turn) for k in range(0, count - turn, JOINT_STRIDE)]
+    angles = start.copy()
+    c = centre.copy()
+    size = count + 2  # the angles, then the centre's two components across the axis
+    rms = math.nan
+    used = 0
+    for iteration, gate in enumerate(JOINT_GATES_MM, start=1):
+        hessian = np.zeros((size, size))
+        gradient = np.zeros(size)
+        weight_total = 0.0
+        weighted_squares = 0.0
+        used = 0
+        for k, j in pairs:
+            rotation = _turn(axis, float(angles[k] - angles[j]))
+            moved = (surfaces[j].points - c) @ rotation.T + c
+            distance, index = surfaces[k].tree.query(moved, distance_upper_bound=gate)
+            hit = np.isfinite(distance)
+            if int(hit.sum()) < REFINE_MIN_POINTS:
+                continue
+            partner = index[hit]
+            keep = surfaces[k].flat[partner]
+            if int(keep.sum()) < REFINE_MIN_POINTS:
+                continue
+            placed = moved[hit][keep]
+            normals = surfaces[k].normals[partner[keep]]
+            residual = np.einsum("ij,ij->i", normals, placed - surfaces[k].points[partner[keep]])
+            slope = np.einsum("ij,ij->i", normals, np.cross(axis, placed - c))
+            jacobian = np.column_stack([slope, -slope, normals @ ((np.eye(3) - rotation) @ across)])
+            scale = max(1.4826 * float(np.median(np.abs(residual))), JOINT_SCALE_FLOOR_MM)
+            weight = 1.0 / np.maximum(1.0, np.abs(residual) / (HUBER_POINTS * scale))
+            weighted = jacobian * weight[:, None]
+            unknowns = np.array([k, j, count, count + 1])
+            hessian[np.ix_(unknowns, unknowns)] += weighted.T @ jacobian
+            gradient[unknowns] += weighted.T @ residual
+            weight_total += float(weight.sum())
+            weighted_squares += float(np.sum(weight * residual * residual))
+            used += 1
+        if used < MIN_PAIRS:
+            raise _RefinementFailed(
+                f"only {used} pairs of frames kept points inside the {gate} mm gate of the "
+                f"joint solve; it needs at least {MIN_PAIRS}"
+            )
+        free = np.arange(1, size)
+        reduced = hessian[np.ix_(free, free)]
+        reduced[np.diag_indices_from(reduced)] += 1e-9 * max(1.0, float(np.max(np.diag(reduced))))
+        step = np.zeros(size)
+        step[free] = -np.linalg.solve(reduced, gradient[free])
+        angles[1:] += step[1:count]
+        shift = step[count] * e1 + step[count + 1] * e2
+        c = c + shift
+        rms = math.sqrt(weighted_squares / max(weight_total, 1e-12))
+        report(
+            f"  joint {iteration}/{len(JOINT_GATES_MM)}: gate {gate} mm, {used} pairs, weighted "
+            f"residual {rms:.4f} mm; centre moved {float(np.linalg.norm(shift)):.4f} mm, angles "
+            f"up to {math.degrees(float(np.max(np.abs(step[1:count])))):.4f} degrees"
+        )
+    return angles, c, rms, used
+
+
+def _refine(
+    full: Sequence[Sequence[Point]],
+    model: TurntableModel,
+    report: Callable[[str], None],
+) -> tuple[TurntableModel, TurntableRefinement]:
+    """Every frame's angle and the centre, measured from the frames about the model's axis.
+
+    The model leaves two things wrong. Its centre, from 60-degree alignments
+    by (I - R) c = t, sat 0.24-0.28 mm off the true axis on a synthetic sweep
+    with exact truth, even forced to converge, and the fused base plate came
+    out 0.35-0.38 mm narrow. And its angles are rate x tau, where a delivery
+    time is not when the frame was taken - this scanner delivers frames in
+    pairs, about 53 and 386 ms apart, though it takes them nearly evenly - and
+    the platter's speed wobbles by about 0.43 degrees once a turn.
+
+    So, with the axis held and frame 0's angle held, the angles are measured
+    first, by one-parameter alignments about the axis solved as a graph
+    (:func:`_angle_graph`), and then every angle and the centre together by one
+    point-to-plane solve (:func:`_joint`). On the synthetic sweep that put the
+    base widths within 0.006 mm of the truth.
+
+    Returns the model unchanged, and says why, when the stage cannot be
+    carried through.
+    """
+    import numpy as np
+
+    frames = len(full)
+    start = np.radians(np.array([model.angle(k) for k in range(frames)], dtype=np.float64))
+    total = abs(math.degrees(float(start[-1] - start[0])))
+    # Frames per turn in frame INDEX units, which the pairs are chosen in (tau
+    # may be in delivery-time units): frames x 360 / the total angle, as
+    # validated. The lags' parities follow from it; see _joint.
+    per_turn = frames * 360.0 / total if total > 0.0 else math.inf
+    axis = np.asarray(model.axis, dtype=np.float64)
+    centre = np.asarray(model.centre, dtype=np.float64)
+    try:
+        if not math.isfinite(per_turn):
+            raise _RefinementFailed("the model's angles do not change over the sweep")
+        surfaces = [_surface(cloud) for cloud in full]
+        graph, graph_pairs, unanchored = _angle_graph(
+            surfaces, axis, centre, start, per_turn, report
+        )
+        angles, refined, rms, joint_pairs = _joint(
+            surfaces, model.axis, centre, graph, per_turn, report
+        )
+        if not (np.all(np.isfinite(angles)) and np.all(np.isfinite(refined))):
+            raise _RefinementFailed("the joint solve did not return finite values")
+    except (_RefinementFailed, np.linalg.LinAlgError) as exc:
+        reason = f"the refinement could not be carried through ({exc})"
+        report(f"  angles and centre not refined: {reason}")
+        return model, TurntableRefinement(refined=False, reason=reason, model_centre=model.centre)
+    change = refined - centre
+    change = change - float(change @ axis) * axis
+    # Resolved toward frame 0's camera, at the origin, and across its line of sight.
+    toward = -centre - float(-centre @ axis) * axis
+    length = float(np.linalg.norm(toward))
+    toward = toward / length if length > 1e-9 else np.zeros(3)
+    moved = np.degrees(angles - start)
+    measured = [model.angle(0)] + [math.degrees(float(v)) for v in angles[1:]]
+    record = TurntableRefinement(
+        refined=True,
+        reason=None,
+        model_centre=model.centre,
+        centre_change_mm=float(np.linalg.norm(change)),
+        centre_toward_camera_mm=float(change @ toward),
+        centre_across_mm=float(change @ np.cross(axis, toward)),
+        angle_change_rms_degrees=float(np.sqrt(np.mean(moved**2))),
+        angle_change_max_degrees=float(np.max(np.abs(moved))),
+        weighted_rms_mm=rms,
+        iterations=len(JOINT_GATES_MM),
+        angle_pairs=graph_pairs,
+        joint_pairs=joint_pairs,
+        unanchored_frames=unanchored,
+    )
+    report(
+        f"  refined: centre moved {record.centre_change_mm:.3f} mm "
+        f"({record.centre_toward_camera_mm:+.3f} toward the camera, "
+        f"{record.centre_across_mm:+.3f} across), angles {record.angle_change_rms_degrees:.3f} "
+        f"degrees RMS and {record.angle_change_max_degrees:.3f} at most from rate x tau"
+    )
+    return (
+        TurntableModel(
+            axis=model.axis,
+            centre=(float(refined[0]), float(refined[1]), float(refined[2])),
+            rate=model.rate,
+            tau=model.tau,
+            angles=tuple(measured),
+        ),
+        record,
+    )
+
+
 def _normals(compute: ComputeBackend, cloud: Sequence[Point]) -> list[Point]:
     """A unit normal per point from the plane through its nearest neighbours.
 
@@ -771,6 +1340,7 @@ def register_turntable(
     times: Sequence[float] | None = None,
     backend: str | ComputeBackend = AUTO_BACKEND,
     on_progress: Progress = None,
+    refine: bool = True,
 ) -> TurntableRegistration:
     """Register a turntable sweep: one axis, one rate, every frame's pose from its angle.
 
@@ -781,6 +1351,13 @@ def register_turntable(
     prove a turntable falls back to :func:`scanner3d.pipeline.reconstruct_sweep`.
     ``times`` are the frames' delivery times in seconds (see
     :func:`frame_times`); without them the frames are taken as evenly spaced.
+
+    Once the model's rounds are done, every frame's angle and the centre are
+    refined from the frames about the model's axis (:func:`_refine`), and the
+    poses are the refined ones. The stage is skipped, and the result says so
+    and why, when ``refine`` is False, when the pure-python backend is the
+    one selected, or when numpy or scipy is not importable; the poses are then
+    the model's rate x tau about its own centre.
 
     Raises :class:`TurntableUnusable` when the frames repeat but too few pairs
     align, or the seed chain finds no circle: the frames are then not a rigid
@@ -843,6 +1420,17 @@ def register_turntable(
             f"  not converged: the centre still moved {shift:.2f} mm in round {rounds} "
             f"(limit {CONVERGED_MM} mm); the model is returned and says so"
         )
+    unavailable = (
+        "it was not requested" if not refine else _refinement_unavailable(selection.resolved)
+    )
+    if unavailable is None:
+        model, refinement = _refine(full, model, report)
+    else:
+        refinement = TurntableRefinement(
+            refined=False, reason=unavailable, model_centre=model.centre
+        )
+        report(f"  angles and centre not refined: {unavailable}")
+    # The report card is on the poses returned, refined or not.
     agreement = _agreement(full, sub, model, compute)
     for entry in agreement:
         report(
@@ -864,4 +1452,5 @@ def register_turntable(
         backend=selection.resolved,
         converged=converged,
         rounds=rounds,
+        refinement=refinement,
     )

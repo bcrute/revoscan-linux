@@ -214,6 +214,17 @@ class FrameRecord:
         }
 
 
+#: A caller that issues device controls on the STREAMING descriptor while frames
+#: flow: handed ``(fd, record)`` once per delivery, short ones included, after
+#: that delivery's buffer has been re-queued. See :func:`stream_frames`.
+StreamControl = Callable[[int, FrameRecord], None]
+
+#: A caller's last chance to use the streaming descriptor: handed ``(fd,
+#: error)`` once, while the stream is still on, before ``STREAMOFF``. ``error``
+#: is the exception ending the run, or ``None`` for an ordinary end.
+BeforeStreamoff = Callable[[int, BaseException | None], None]
+
+
 @dataclass(frozen=True, slots=True)
 class StreamResult:
     """What a run actually did. Every field is recorded, none inferred.
@@ -808,6 +819,8 @@ def stream_frames(
     decimate: int | Cadence = 1,
     duration_s: float = MAX_DURATION_S,
     buffers: int = REQUESTED_BUFFERS,
+    stream_control: StreamControl | None = None,
+    before_streamoff: BeforeStreamoff | None = None,
 ) -> StreamResult:
     """Open the depth stream once and consume ``frames`` frames from it.
 
@@ -890,6 +903,28 @@ def stream_frames(
     me to stop" differently from "this finished" reads those two fields; nothing
     here decides that for it.
 
+    ``stream_control`` and ``before_streamoff`` hand the caller the STREAMING
+    descriptor while the stream is on. That is the descriptor device controls
+    have been sent on mid-stream on this unit without incident, whereas a
+    control sent shortly after a stream closed hung its USB stack (see
+    :mod:`scanner3d.depth_exposure`). Neither changes anything for a caller
+    that does not pass it.
+
+    - ``stream_control(fd, record)`` is called once per delivery, complete or
+      short, after that delivery's buffer has been re-queued and BEFORE
+      ``on_delivery``, ``on_frame`` and ``after_frame`` - so a consumer asked
+      about this delivery sees whatever the control just decided. It may take
+      its time: every buffer is queued, so the camera keeps filling them, and
+      frames are dropped only once all are full. An exception it raises ends
+      the run like a callback's.
+    - ``before_streamoff(fd, error)`` is called exactly once when the run ends
+      by ANY route - frame count, duration budget, ``should_stop``, a callback
+      or ``stream_control`` exception, a stall, an interrupt - while the
+      stream is still on and before ``STREAMOFF``. ``error`` is the exception
+      ending the run, which still propagates afterwards, or ``None``. It is not
+      called when ``STREAMON`` itself never succeeded. Cleanup runs even if it
+      raises, and its exception then propagates.
+
     Cleanup runs in ``finally`` — ``STREAMOFF``, unmap, release, close — so a
     callback that raises still leaves the device closed rather than held, but
     "closed" and "healthy" are not the same thing and only the flag gives both.
@@ -932,6 +967,8 @@ def stream_frames(
     maps: list[mmap.mmap] = []
     streaming = False
     granted = 0
+    # Only ever read to be handed to ``before_streamoff``; it always propagates.
+    ended_by: BaseException | None = None
     try:
         try:
             fcntl.ioctl(fd, VIDIOC_S_FMT, pack_format(), True)
@@ -1072,6 +1109,12 @@ def stream_frames(
             # ring, and used to leave it outstanding if a callback raised.
             fcntl.ioctl(fd, VIDIOC_QBUF, buf, True)
 
+            # Controls go first, with the buffer already returned, so the
+            # consumers below are asked about this delivery AFTER whatever the
+            # control decided about it.
+            if stream_control is not None:
+                stream_control(fd, record)
+
             if complete and wanted:
                 # Display first, and the keep second, because the keep is the
                 # expensive one: writing the frame, deprojecting it and aligning
@@ -1110,19 +1153,32 @@ def stream_frames(
             # bring the next keep forward, so a coarser answer still takes
             # effect at the next keep and never extends the current run.
             pending = min(pending, spacing - 1)
+    except BaseException as exc:
+        ended_by = exc
+        raise
     finally:
-        # Each step is suppressed on its own: a failure in one must not skip the
-        # rest, or a run that died mid-stream would leave the device held open.
-        if streaming:
-            with contextlib.suppress(OSError):
-                fcntl.ioctl(fd, VIDIOC_STREAMOFF, pack_buf_type(), True)
-        for mapping in maps:
-            with contextlib.suppress(BufferError, ValueError):
-                mapping.close()
-        if granted:
-            with contextlib.suppress(OSError):
-                fcntl.ioctl(fd, VIDIOC_REQBUFS, pack_requestbuffers(count=0, limit=1), True)
-        os.close(fd)
+        try:
+            # Still streaming here, on every route out of the loop: this is the
+            # last moment a control can go to the device on this descriptor.
+            if streaming and before_streamoff is not None:
+                before_streamoff(fd, ended_by)
+        finally:
+            # Drop the reference so the exception's traceback does not keep
+            # this frame - and the last payload it holds - alive in a cycle.
+            ended_by = None
+            # Each step is suppressed on its own: a failure in one must not skip
+            # the rest, or a run that died mid-stream would leave the device
+            # held open.
+            if streaming:
+                with contextlib.suppress(OSError):
+                    fcntl.ioctl(fd, VIDIOC_STREAMOFF, pack_buf_type(), True)
+            for mapping in maps:
+                with contextlib.suppress(BufferError, ValueError):
+                    mapping.close()
+            if granted:
+                with contextlib.suppress(OSError):
+                    fcntl.ioctl(fd, VIDIOC_REQBUFS, pack_requestbuffers(count=0, limit=1), True)
+            os.close(fd)
 
     dropped = _dropped_frames(tuple(r.sequence for r in records))
 

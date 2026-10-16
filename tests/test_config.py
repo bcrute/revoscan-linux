@@ -1166,3 +1166,66 @@ def test_a_band_the_clip_could_not_apply_is_refused_before_the_file_is_touched(n
     with pytest.raises(ConfigWriteRefused):
         config_module.set_depth_band(near, far)
     assert config_path().read_text(encoding="utf-8") == before
+
+
+# --- the desktop application's capture depth exposure ----------------------------
+
+
+def test_no_stated_depth_exposure_reads_as_not_stated():
+    assert config_module.configured_depth_exposure_ms() is None
+    assert config_module.depth_exposure_source() is None
+
+
+def test_the_depth_exposure_is_read_from_the_captures_table():
+    path = _write_config('[captures]\ndirectory = "/scans"\ndepth_exposure_ms = 10\n')
+    assert config_module.configured_depth_exposure_ms() == 10
+    assert config_module.depth_exposure_source() == str(path)
+    # A second key in the same table changes nothing about the first.
+    assert configured_captures_dir() == Path("/scans")
+
+
+@pytest.mark.parametrize(
+    "value", ["6", "21", "0", "-10", "10.5", "true", '"10"', "[10]", "nan", "inf"]
+)
+def test_a_depth_exposure_the_control_would_refuse_is_refused_rather_than_ignored(value):
+    """The same gate the capture uses: whole milliseconds from 7 to 20."""
+    _write_config(f"[captures]\ndepth_exposure_ms = {value}\n")
+    with pytest.raises(ConfigFileUnreadable) as caught:
+        config_module.configured_depth_exposure_ms()
+    assert "depth_exposure_ms" in str(caught.value)
+    assert "whole milliseconds from 7 to 20" in str(caught.value)
+
+
+def test_a_whole_float_is_accepted_and_read_as_whole_milliseconds():
+    _write_config("[captures]\ndepth_exposure_ms = 10.0\n")
+    assert config_module.configured_depth_exposure_ms() == 10
+
+
+def test_recording_the_depth_exposure_writes_whole_milliseconds_and_keeps_the_rest():
+    _write_config('[captures]\ndirectory = "/scans"  # kept\n')
+    assert config_module.set_depth_exposure_ms(10) is True
+    text = config_path().read_text(encoding="utf-8")
+    assert "depth_exposure_ms = 10\n" in text
+    assert 'directory = "/scans"  # kept' in text
+    assert config_module.configured_depth_exposure_ms() == 10
+    # The same value again changes nothing, and says so; 20 is recorded too.
+    assert config_module.set_depth_exposure_ms(10.0) is False
+    assert config_module.set_depth_exposure_ms(20) is True
+    assert config_module.configured_depth_exposure_ms() == 20
+
+
+def test_clearing_the_depth_exposure_removes_only_that_key():
+    _write_config('[captures]\ndirectory = "/scans"\ndepth_exposure_ms = 10\n')
+    assert config_module.clear_depth_exposure_ms() is True
+    assert config_module.configured_depth_exposure_ms() is None
+    assert configured_captures_dir() == Path("/scans")
+    assert config_module.clear_depth_exposure_ms() is False
+
+
+@pytest.mark.parametrize("milliseconds", [6, 21, 10.5, 0])
+def test_a_depth_exposure_the_control_would_refuse_is_never_written(milliseconds):
+    _write_config('[captures]\ndirectory = "/scans"\n')
+    before = config_path().read_text(encoding="utf-8")
+    with pytest.raises(ConfigWriteRefused):
+        config_module.set_depth_exposure_ms(milliseconds)
+    assert config_path().read_text(encoding="utf-8") == before

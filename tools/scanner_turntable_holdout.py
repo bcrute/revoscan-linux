@@ -62,6 +62,9 @@ def run(replay_path: Path, output: Path) -> None:
                 times=sampled_times,
                 backend="scipy",
                 on_progress=progress,
+                # The held-out turns are placed by rate x time, so the fit is
+                # the model's own; refined per-frame angles do not extend.
+                refine=False,
             )
         spacing = statistics.median(b - a for a, b in itertools.pairwise(sampled_times))
         model = TurntableModel(

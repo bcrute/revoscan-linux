@@ -634,3 +634,44 @@ def test_a_sweep_writes_the_scans_project_file_beside_its_frames(
     assert project.capture["decimate"] == 2
     assert project.capture["frames_written"] == 0
     assert project.capture["stop_reason"] == "frame budget reached"
+
+
+def test_recording_the_desktop_depth_exposure_is_read_back_by_the_command(capsys) -> None:
+    assert main(["config"]) == 0
+    assert "desktop capture depth exposure: not set - the scanner's power-on 20 ms" in (
+        capsys.readouterr().out
+    )
+    assert main(["config", "--set-depth-exposure", "10"]) == 0
+    out = capsys.readouterr().out
+    assert "desktop capture depth exposure recorded as 10 ms" in out
+    assert "desktop capture depth exposure: 10 ms (from " in out
+    assert main(["config", "--json"]) == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["desktop_depth_exposure"] == {"value_ms": 10, "source": str(config_path())}
+    assert main(["config", "--set-depth-exposure", "10"]) == 0
+    assert "already recorded as 10 ms" in capsys.readouterr().out
+    assert main(["config", "--set-depth-exposure", "20"]) == 0
+    assert "20 ms (from " in (out := capsys.readouterr().out) and "no control is sent" in out
+
+
+def test_clearing_the_desktop_depth_exposure_returns_it_to_the_power_on_value(capsys) -> None:
+    assert main(["config", "--set-depth-exposure", "10"]) == 0
+    capsys.readouterr()
+    assert main(["config", "--unset-depth-exposure"]) == 0
+    out = capsys.readouterr().out
+    assert "desktop capture depth exposure cleared" in out
+    assert "desktop capture depth exposure: not set" in out
+    assert main(["config", "--unset-depth-exposure"]) == 0
+    assert "nothing changed" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("value", ["6", "21", "10.5"])
+def test_a_depth_exposure_the_control_would_refuse_is_refused_with_a_sentence(
+    capsys, value: str
+) -> None:
+    code = main(["config", "--set-depth-exposure", value])
+    err = capsys.readouterr().err
+    assert code != 0
+    assert "configuration not changed" in err
+    assert "whole milliseconds from 7 to 20" in err
+    assert not config_path().exists()

@@ -25,9 +25,11 @@ the node is a real file in ``tmp_path``, so descriptor ownership and the
 
 from __future__ import annotations
 
+import errno
 import json
 import struct
 from collections.abc import Iterator
+from types import SimpleNamespace
 
 import pytest
 
@@ -38,12 +40,14 @@ from scanner3d.v4l2_capture import (
     VIDIOC_QBUF,
     VIDIOC_REQBUFS,
     VIDIOC_STREAMOFF,
+    VIDIOC_STREAMON,
 )
 from scanner3d.v4l2_stream import (
     CALLER_STOP_REASON,
     FrameRecord,
     StreamRequestUnusable,
     StreamResult,
+    StreamStalled,
     stream_frames,
 )
 from tests.fake_v4l2 import (
@@ -844,3 +848,173 @@ def test_the_record_reports_the_span_a_run_actually_used(stream_kernel) -> None:
     assert payload["decimate_varied"] is True
     assert payload["decimate_refusals"] == 0
     assert json.loads(json.dumps(payload, allow_nan=False)) == payload
+
+
+# -- controls on the streaming descriptor -------------------------------------
+#
+# ``stream_control`` and ``before_streamoff`` exist so a caller can send device
+# controls on the descriptor that is streaming, and only while it streams: on
+# this device a control sent shortly after a stream closes has hung the USB
+# stack. What is pinned here is WHERE they run relative to the buffer ring and
+# to STREAMOFF, because that ordering is the whole of their safety argument.
+
+
+def _observed(wire, deliveries: tuple[Delivery, ...], monkeypatch, events: list[tuple]):
+    """Wire ``deliveries`` and log STREAMON/QBUF/STREAMOFF, with the descriptor, into ``events``."""
+    kernel = wire(deliveries)
+
+    def ioctl(fd: int, request: int, packed: bytearray, mutate: bool) -> int:
+        if request == VIDIOC_STREAMON:
+            events.append(("STREAMON", fd))
+        elif request == VIDIOC_STREAMOFF:
+            events.append(("STREAMOFF", fd))
+        result = kernel.ioctl(fd, request, packed, mutate)
+        if request == VIDIOC_QBUF and kernel.streaming:
+            events.append(("QBUF", kernel.requeued[-1]))
+        return result
+
+    monkeypatch.setattr(v4l2_stream, "fcntl", SimpleNamespace(ioctl=ioctl))
+    return kernel
+
+
+def test_stream_control_sees_every_delivery_after_its_buffer_and_before_any_consumer(
+    stream_kernel, monkeypatch
+) -> None:
+    """Short deliveries included, on the streaming descriptor, buffer already returned.
+
+    A control that waited for a buffer to come back first would hold one of the
+    camera's four for the length of a readback; one that ran after the
+    consumers would let a consumer act on a delivery the control had not yet
+    judged.
+    """
+    events: list[tuple] = []
+    deliveries = (
+        short_frame(),
+        whole_frame(0xE1, buffer_index=1),
+        whole_frame(0xE2, buffer_index=2),
+    )
+    _observed(stream_kernel, deliveries, monkeypatch, events)
+
+    stream_frames(
+        frames=3,
+        stream_control=lambda fd, record: events.append(
+            ("control", fd, record.index, record.complete)
+        ),
+        on_delivery=lambda _payload, record: events.append(("delivery", record.index)),
+        on_frame=lambda _payload, record: events.append(("frame", record.index)),
+    )
+
+    (fd,) = [event[1] for event in events if event[0] == "STREAMON"]
+    assert [event for event in events if event[0] not in ("STREAMON", "STREAMOFF")] == [
+        ("QBUF", 0),
+        ("control", fd, 0, False),
+        ("QBUF", 1),
+        ("control", fd, 1, True),
+        ("delivery", 1),
+        ("frame", 1),
+        ("QBUF", 2),
+        ("control", fd, 2, True),
+        ("delivery", 2),
+        ("frame", 2),
+    ]
+
+
+@pytest.mark.parametrize(
+    "route",
+    [
+        "frame count",
+        "caller stop",
+        "duration",
+        "callback raises",
+        "interrupt",
+        "control raises",
+        "stall",
+    ],
+)
+def test_before_streamoff_runs_once_while_streaming_whatever_ends_the_run(
+    stream_kernel, monkeypatch, route: str
+) -> None:
+    """Every route out of the loop gets the one last in-stream call, before STREAMOFF.
+
+    The exception ending the run is handed over and still propagates afterwards;
+    an ordinary end hands over ``None``.
+    """
+    events: list[tuple] = []
+    kernel = _observed(stream_kernel, _deliveries(3), monkeypatch, events)
+    monkeypatch.setattr(v4l2_stream, "FRAME_TIMEOUT_S", 0.05)
+    failures = {
+        "callback raises": RuntimeError("synthetic consumer failure"),
+        "interrupt": KeyboardInterrupt(),
+        "control raises": ValueError("synthetic control failure"),
+    }
+
+    def on_frame(_payload: bytes, record: FrameRecord) -> None:
+        if route in ("callback raises", "interrupt") and record.index == 1:
+            raise failures[route]
+
+    def control(_fd: int, record: FrameRecord) -> None:
+        if route == "control raises" and record.index == 1:
+            raise failures[route]
+
+    kwargs: dict[str, object] = {
+        "frames": 4 if route == "stall" else 3,
+        "on_frame": on_frame,
+        "stream_control": control,
+        "before_streamoff": lambda fd, error: events.append(("before_streamoff", fd, error)),
+    }
+    if route == "caller stop":
+        kwargs["should_stop"] = lambda: True
+    if route == "duration":
+        kwargs["duration_s"] = 1e-9
+    expected: type[BaseException] | None = {
+        "callback raises": RuntimeError,
+        "interrupt": KeyboardInterrupt,
+        "control raises": ValueError,
+        "stall": StreamStalled,
+    }.get(route)
+    if expected is None:
+        stream_frames(**kwargs)  # type: ignore[arg-type]
+    else:
+        with pytest.raises(expected):
+            stream_frames(**kwargs)  # type: ignore[arg-type]
+
+    calls = [event for event in events if event[0] == "before_streamoff"]
+    (fd,) = [event[1] for event in events if event[0] == "STREAMON"]
+    assert len(calls) == 1
+    assert calls[0][1] == fd
+    assert events.index(calls[0]) == events.index(("STREAMOFF", fd)) - 1
+    error = calls[0][2]
+    assert (error is None) if expected is None else isinstance(error, expected)
+    assert kernel.count(VIDIOC_STREAMOFF) == 1
+
+
+def test_before_streamoff_is_not_called_when_streamon_never_succeeded(stream_kernel) -> None:
+    """No stream, no in-stream moment: there is nothing a control could safely ride on."""
+    kernel = stream_kernel(_deliveries(1), errors={VIDIOC_STREAMON: errno.EIO})
+    calls: list[object] = []
+
+    with pytest.raises(OSError):
+        stream_frames(frames=1, before_streamoff=lambda fd, error: calls.append(error))
+
+    assert calls == []
+    assert kernel.count(VIDIOC_STREAMOFF) == 0
+
+
+def test_a_raising_before_streamoff_still_tears_the_stream_down(stream_kernel) -> None:
+    """The hook is the caller's code. Its failure must not leave the device held open."""
+    kernel = stream_kernel(_deliveries(2))
+
+    def broken(_fd: int, _error: BaseException | None) -> None:
+        raise RuntimeError("synthetic hook failure")
+
+    with pytest.raises(RuntimeError, match="synthetic hook failure"):
+        stream_frames(frames=2, before_streamoff=broken)
+
+    assert kernel.count(VIDIOC_STREAMOFF) == 1
+    assert all(mapping.closes == 1 for mapping in kernel.mappings)
+    releases = [
+        packed
+        for request, packed in kernel.calls
+        if request == VIDIOC_REQBUFS and struct.unpack_from("=I", packed, 0)[0] == 0
+    ]
+    assert len(releases) == 1

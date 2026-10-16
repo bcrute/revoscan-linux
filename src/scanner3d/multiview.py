@@ -56,11 +56,13 @@ produced.
 
 from __future__ import annotations
 
+import functools
 import itertools
 import math
+import operator
 from collections.abc import Sequence
 from dataclasses import dataclass
-from typing import Final
+from typing import Any, Final
 
 from scanner3d.errors import DoctorStatus, ScannerError
 from scanner3d.geometry import (
@@ -68,6 +70,7 @@ from scanner3d.geometry import (
     Point,
     Rigid,
     centroid,
+    covariance_rank,
     dot,
     ensure_rotation,
     spanned_dimensions,
@@ -165,6 +168,24 @@ class CloudTooSmall(MultiviewNotAllowed):
 
 class CloudDegenerate(MultiviewNotAllowed):
     """A cloud does not span three dimensions, so no orientation is determined."""
+
+
+#: numpy, once imported: see :func:`_np`.
+_NUMPY: list[Any] = []
+
+
+def _np() -> Any:
+    """numpy, imported on first use, for helpers called thousands of times a search.
+
+    This module still imports without numpy. A function-level ``import`` of a
+    module already imported is cheap on its own, but the desktop window's
+    Qt bindings wrap the import machinery, and there it costs microseconds.
+    """
+    if not _NUMPY:
+        import numpy
+
+        _NUMPY.append(numpy)
+    return _NUMPY[0]
 
 
 @dataclass(frozen=True, slots=True)
@@ -304,7 +325,59 @@ def principal_frame(points: Sequence[Point]) -> tuple[Matrix3, bool]:
             "the cloud does not span three dimensions, so no orientation is determined"
         )
     centre = centroid(points)
-    values, vectors = _jacobi(_covariance(points, centre))
+    return _frame_from(*_jacobi(_covariance(points, centre)))
+
+
+def _principal_frame_rows(points: Sequence[Point]) -> tuple[Point, Matrix3, bool, float]:
+    """``centroid``, :func:`principal_frame` and ``_extent`` over arrays: the same numbers.
+
+    Every sum the tuple path takes with :func:`math.fsum` is taken with
+    :func:`math.fsum` over the same values, and :func:`_covariance`'s running
+    sums are run the same way, one addition at a time from zero
+    (``numpy.add.accumulate`` is sequential); the eigensolvers are the same
+    functions on the same matrices.
+    """
+    import numpy as np
+
+    if len(points) < MIN_ALIGN_POINTS:
+        raise CloudTooSmall(
+            f"{len(points)} points is below the {MIN_ALIGN_POINTS} needed for a "
+            "principal frame to carry any information"
+        )
+    rows = np.asarray(points, dtype=np.float64).reshape(-1, 3)
+    count = len(rows)
+    centre: Point = (
+        math.fsum(rows[:, 0].tolist()) / count,
+        math.fsum(rows[:, 1].tolist()) / count,
+        math.fsum(rows[:, 2].tolist()) / count,
+    )
+    offsets = rows - np.asarray(centre, dtype=np.float64)
+    columns = (offsets[:, 0], offsets[:, 1], offsets[:, 2])
+    # geometry.spanned_dimensions: math.fsum of each product, over the offsets.
+    spanned = covariance_rank(
+        [[math.fsum((columns[i] * columns[j]).tolist()) for j in range(3)] for i in range(3)]
+    )
+    if spanned < 3:
+        raise CloudDegenerate(
+            "the cloud does not span three dimensions, so no orientation is determined"
+        )
+
+    def running(products: Any) -> float:
+        # ``total = 0.0; total += product`` for each, in order.
+        return float(np.add.accumulate(np.concatenate(([0.0], products)))[-1])
+
+    a, b, c = columns
+    xx, xy, xz = running(a * a), running(a * b), running(a * c)
+    yy, yz, zz = running(b * b), running(b * c), running(c * c)
+    frame, degenerate = _frame_from(*_jacobi([[xx, xy, xz], [xy, yy, yz], [xz, yz, zz]]))
+    # _extent: the largest side of the bounding box; min and max select, so
+    # they are the same numbers from an array as from the tuples.
+    extent = float((rows.max(axis=0) - rows.min(axis=0)).max())
+    return centre, frame, degenerate, extent
+
+
+def _frame_from(values: list[float], vectors: list[list[float]]) -> tuple[Matrix3, bool]:
+    """The frame from its covariance's eigen-decomposition; see :func:`principal_frame`."""
     order = sorted(range(3), key=lambda i: values[i], reverse=True)
     ordered = [values[i] for i in order]
     degenerate = any(
@@ -373,6 +446,287 @@ def _decimate(points: Sequence[Point], target: int) -> tuple[Point, ...]:
         return tuple(points)
     step = len(points) / target
     return tuple(points[int(i * step)] for i in range(target))
+
+
+# --- exact array paths ------------------------------------------------------------
+#
+# Since 2026-09-29 the scoring grid and the overlap grid below also have ARRAY
+# paths, for :mod:`scanner3d.relocalize`, which calls them dozens of times per
+# search: the same cells, the same candidates, the same distances and the same
+# sums as the tuple loops, computed with numpy, so the numbers they return are
+# the tuple loops' numbers - not close to them. What makes that true, step by
+# step:
+#
+# - a point's cell is ``int(x // cell)``; ``numpy.floor_divide`` on float64 is
+#   the same divmod-and-snap algorithm as Python's float ``//``;
+# - a transformed point is ``r00*x + r01*y + r02*z + t0`` evaluated left to
+#   right by numpy's elementwise operators, which round exactly as Python's
+#   float operators do (:func:`_apply_rows`);
+# - the candidates are exactly the points in the 27 cells around a query
+#   (:class:`_BlockGrid`), and "the least distance" and "any within" do not
+#   depend on the order the candidates are visited in;
+# - a distance that decides something is computed the tuple way: ``** 2`` is
+#   the float power (glibc's ``pow``, which differs from ``x * x`` in about
+#   one square in a thousand), and :func:`~scanner3d.geometry.dot` is
+#   :func:`math.fsum`. A vectorised approximation only chooses WHICH
+#   candidates to compute exactly: it is within a few units in the last place
+#   of the exact value, and every candidate within a relative 1e-12 of the
+#   decision is recomputed exactly, so no decision can come out differently;
+# - totals the tuple loop adds one at a time are added one at a time, in the
+#   same order (:func:`_sequential_sum`).
+#
+# ``tests/test_multiview.py`` holds both paths to that, number for number.
+
+#: How close, relatively, a vectorised approximation of a distance has to be
+#: to a decision before the exact value is computed instead. The two differ by
+#: a few units in the last place (about 1e-15); this leaves eleven orders of
+#: magnitude of room.
+_EXACT_BAND: Final = 1e-12
+
+#: And the absolute room below that, for squares small enough to be subnormal.
+_EXACT_FLOOR: Final = 1e-300
+
+#: Largest cell index the array paths handle; anything further out is left to
+#: the tuple loops, whose integers do not overflow.
+_MAX_ARRAY_KEY: Final = 2**40
+
+
+def _apply_rows(transform: Rigid, points: Any) -> Any:
+    """:meth:`~scanner3d.geometry.Rigid.apply_all` over ``(N, 3)`` rows, as ``(N, 3)``."""
+    np = _np()
+
+    r, t = transform.rotation, transform.translation
+    x, y, z = points[:, 0], points[:, 1], points[:, 2]
+    return np.stack(
+        (
+            r[0][0] * x + r[0][1] * y + r[0][2] * z + t[0],
+            r[1][0] * x + r[1][1] * y + r[1][2] * z + t[1],
+            r[2][0] * x + r[2][1] * y + r[2][2] * z + t[2],
+        ),
+        axis=1,
+    )
+
+
+def _cell_keys(points: Any, cell: float) -> Any | None:
+    """``int(x // cell)`` per coordinate, or ``None`` where the arrays cannot say it exactly."""
+    np = _np()
+
+    if not len(points):
+        return np.zeros((0, 3), dtype=np.int64)
+    keys = np.floor_divide(points, cell)
+    if not np.isfinite(keys).all() or float(np.abs(keys).max()) > _MAX_ARRAY_KEY:
+        return None
+    return keys.astype(np.int64)
+
+
+def _sequential_sum(values: Sequence[float]) -> float:
+    """``total = 0.0; for v in values: total += v`` - not ``sum()``, which compensates."""
+    return functools.reduce(operator.add, values, 0.0)
+
+
+def _squares_exact(differences: Any) -> Any:
+    """``d ** 2`` for every entry, by the float power the tuple loop uses."""
+    np = _np()
+
+    return np.asarray(
+        list(map(pow, differences.ravel().tolist(), itertools.repeat(2))), dtype=np.float64
+    ).reshape(differences.shape)
+
+
+class _BlockGrid:
+    """A point set in the grid the tuple loops build, and its 27-cell blocks.
+
+    :meth:`pairs` returns every (query, point) pair in which the point lies in
+    one of the 27 cells around the query's own - exactly the points the tuple
+    loop's ``grid.get`` visits for that query, no more and no fewer.
+    """
+
+    __slots__ = ("_high", "_low", "_order", "_sorted", "_span", "points")
+
+    def __init__(self, points: Any, keys: Any) -> None:
+        import numpy as np
+
+        self.points = points
+        if not len(points):
+            self._low = self._high = np.zeros(3, dtype=np.int64)
+            self._span = np.ones(3, dtype=np.int64)
+            self._sorted = np.zeros(0, dtype=np.int64)
+            self._order = np.zeros(0, dtype=np.int64)
+            return
+        self._low = keys.min(axis=0)
+        self._high = keys.max(axis=0)
+        self._span = self._high - self._low + 1
+        codes = self._codes(keys)
+        self._order = np.argsort(codes, kind="stable")
+        self._sorted = codes[self._order]
+
+    @property
+    def affordable(self) -> bool:
+        return float(self._span[0]) * float(self._span[1]) * float(self._span[2]) < 2.0**62
+
+    def _codes(self, keys: Any) -> Any:
+        shifted = keys - self._low
+        return (shifted[:, 0] * self._span[1] + shifted[:, 1]) * self._span[2] + shifted[:, 2]
+
+    def pairs(self, keys: Any) -> tuple[Any, Any]:
+        """``(query index, point index)`` for every point in each query's 27 cells.
+
+        Nine lookups a query rather than 27: points are sorted by
+        ``(x, y, z)`` cell, so the three cells ``z - 1``, ``z``, ``z + 1`` of
+        one ``(x, y)`` column - clipped to the occupied range, so a code never
+        runs into the next column - are one contiguous run.
+        """
+        np = _np()
+
+        empty = np.zeros(0, dtype=np.int64)
+        if not len(keys) or not len(self._sorted):
+            return empty, empty
+        columns = np.asarray([(dx, dy) for dx in (-1, 0, 1) for dy in (-1, 0, 1)], dtype=np.int64)
+        x = keys[:, None, 0] + columns[None, :, 0]
+        y = keys[:, None, 1] + columns[None, :, 1]
+        low_z = np.maximum(keys[:, 2] - 1, self._low[2])
+        high_z = np.minimum(keys[:, 2] + 1, self._high[2])
+        inside = (
+            (x >= self._low[0])
+            & (x <= self._high[0])
+            & (y >= self._low[1])
+            & (y <= self._high[1])
+            & (low_z <= high_z)[:, None]
+        )
+        query, column = np.nonzero(inside)
+        row = (x[query, column] - self._low[0]) * self._span[1] + (y[query, column] - self._low[1])
+        first_code = row * self._span[2] + (low_z[query] - self._low[2])
+        last_code = row * self._span[2] + (high_z[query] - self._low[2])
+        start = np.searchsorted(self._sorted, first_code, side="left")
+        count = np.searchsorted(self._sorted, last_code, side="right") - start
+        present = count > 0
+        query, start, count = query[present], start[present], count[present]
+        total = int(count.sum())
+        if not total:
+            return empty, empty
+        first = np.repeat(np.cumsum(count) - count, count)
+        position = np.repeat(start, count) + (np.arange(total) - first)
+        return np.repeat(query, count), self._order[position]
+
+
+class _Scorer:
+    """:func:`_score` over arrays: the same truncated mean, the same matched count.
+
+    Built once per decimated source and target grid, and asked about as many
+    transforms as the caller has.
+    """
+
+    __slots__ = ("_cell", "_grid", "_miss", "_source")
+
+    def __init__(self, small_src: Sequence[Point], small_dst: Sequence[Point], cell: float) -> None:
+        import numpy as np
+
+        self._source = np.asarray(small_src, dtype=np.float64).reshape(-1, 3)
+        target = np.asarray(small_dst, dtype=np.float64).reshape(-1, 3)
+        keys = _cell_keys(target, cell)
+        self._grid = _BlockGrid(target, keys) if keys is not None else None
+        self._cell = cell
+        self._miss = SCORE_MISS_CELLS * cell
+
+    @property
+    def usable(self) -> bool:
+        return self._grid is not None and self._grid.affordable
+
+    def score(self, transform: Rigid) -> tuple[float, int] | None:
+        """``_score(transform.apply_all(small_src), grid, cell)``; ``None`` to use that instead."""
+        np = _np()
+
+        grid = self._grid
+        count = len(self._source)
+        if grid is None or not count:
+            return None
+        moved = _apply_rows(transform, self._source)
+        keys = _cell_keys(moved, self._cell)
+        if keys is None:
+            return None
+        query, point = grid.pairs(keys)
+        best = np.full(count, math.inf)
+        if len(query):
+            difference = moved[query] - grid.points[point]
+            approximate = (
+                difference[:, 0] * difference[:, 0]
+                + difference[:, 1] * difference[:, 1]
+                + difference[:, 2] * difference[:, 2]
+            )
+            lowest = np.full(count, math.inf)
+            np.minimum.at(lowest, query, approximate)
+            # Every candidate that could be the least exact distance.
+            close = approximate <= lowest[query] * (1.0 + _EXACT_BAND) + _EXACT_FLOOR
+            exact = _squares_exact(difference[close])
+            distance = exact[:, 0] + exact[:, 1] + exact[:, 2]
+            np.minimum.at(best, query[close], distance)
+        matched_rows = np.isfinite(best)
+        matched = int(matched_rows.sum())
+        if matched == 0:
+            return math.inf, 0
+        terms = np.full(count, self._miss)
+        terms[matched_rows] = np.minimum(np.sqrt(best[matched_rows]), self._miss)
+        return _sequential_sum(terms.tolist()) / count, matched
+
+
+class OverlapGrid:
+    """:func:`overlap_fraction`'s own answer, for one target, many sources, over arrays.
+
+    The tuple loop's grid (``cell = max(tolerance, 1e-6)``), its 27-cell
+    blocks and its inclusive :func:`~scanner3d.geometry.dot` test, built once
+    for a target a caller measures several placements against - which is what
+    :mod:`scanner3d.relocalize` does with its reference, eleven or so times a
+    search. :meth:`fraction` returns exactly what ``overlap_fraction(source,
+    target, transform, tolerance=tolerance)`` returns; where the arrays could
+    not say it exactly (coordinates astronomically far out, a tolerance that
+    is not a finite positive number) it asks that function instead.
+    """
+
+    __slots__ = ("_cell", "_grid", "_limit", "_target", "_tolerance")
+
+    def __init__(self, target: Sequence[Point], *, tolerance: float) -> None:
+        import numpy as np
+
+        self._target = target
+        self._tolerance = tolerance
+        self._cell = max(tolerance, 1e-6)
+        self._limit = tolerance * tolerance
+        self._grid: _BlockGrid | None = None
+        if target and math.isfinite(tolerance) and tolerance >= 1e-100:
+            points = np.asarray(target, dtype=np.float64).reshape(-1, 3)
+            keys = _cell_keys(points, self._cell)
+            if keys is not None:
+                grid = _BlockGrid(points, keys)
+                self._grid = grid if grid.affordable else None
+
+    def fraction(self, source: Sequence[Point], transform: Rigid) -> float:
+        np = _np()
+
+        grid = self._grid
+        if not source or not self._target or grid is None:
+            return overlap_fraction(source, self._target, transform, tolerance=self._tolerance)
+        points = np.asarray(source, dtype=np.float64).reshape(-1, 3)
+        moved = _apply_rows(transform, points)
+        keys = _cell_keys(moved, self._cell)
+        if keys is None:
+            return overlap_fraction(source, self._target, transform, tolerance=self._tolerance)
+        query, point = grid.pairs(keys)
+        hit = np.zeros(len(points), dtype=bool)
+        if len(query):
+            difference = moved[query] - grid.points[point]
+            squares = difference * difference
+            approximate = squares[:, 0] + squares[:, 1] + squares[:, 2]
+            band = self._limit * _EXACT_BAND + _EXACT_FLOOR
+            inside = approximate <= self._limit - band
+            unsure = np.flatnonzero(
+                (approximate > self._limit - band) & (approximate <= self._limit + band)
+            )
+            if len(unsure):
+                # dot(subtract(p, q), subtract(p, q)): math.fsum of the same three products.
+                exact = np.asarray(list(map(math.fsum, squares[unsure].tolist())), dtype=np.float64)
+                inside[unsure] = exact <= self._limit
+            hit[query[inside]] = True
+        return int(hit.sum()) / len(source)
 
 
 def _score(
@@ -464,6 +818,7 @@ def coarse_align(
     sample: int = COARSE_SAMPLE,
     include_octahedral: bool = True,
     priors: Sequence[Rigid] = (),
+    arrays: bool = False,
 ) -> CoarseAlignment:
     """Rank candidate orientations taking ``source`` onto ``target``.
 
@@ -481,17 +836,38 @@ def coarse_align(
     over everything the caller offered rather than over a subset of it. A prior
     is not privileged: it earns its rank or it does not, and passing one adds no
     search - it costs one more score of ``sample`` points.
+
+    ``arrays`` scores on the array path (see "exact array paths" above), which
+    returns the same scores; :mod:`scanner3d.relocalize` asks for it when
+    numpy is there.
     """
-    src_frame, src_degenerate = principal_frame(source)
-    dst_frame, dst_degenerate = principal_frame(target)
-    src_centre, dst_centre = centroid(source), centroid(target)
+    if arrays:
+        src_centre, src_frame, src_degenerate, _ = _principal_frame_rows(source)
+        dst_centre, dst_frame, dst_degenerate, target_extent = _principal_frame_rows(target)
+    else:
+        src_frame, src_degenerate = principal_frame(source)
+        dst_frame, dst_degenerate = principal_frame(target)
+        src_centre, dst_centre = centroid(source), centroid(target)
+        target_extent = _extent(target)
 
     small_src = _decimate(source, sample)
     small_dst = _decimate(target, sample)
-    cell = max(_extent(target) * SCORE_CELL_FRACTION, 1e-6)
-    grid: dict[tuple[int, int, int], list[Point]] = {}
-    for q in small_dst:
-        grid.setdefault((int(q[0] // cell), int(q[1] // cell), int(q[2] // cell)), []).append(q)
+    cell = max(target_extent * SCORE_CELL_FRACTION, 1e-6)
+    scorer = _Scorer(small_src, small_dst, cell) if arrays else None
+    if scorer is not None and not scorer.usable:
+        scorer = None
+    built: list[dict[tuple[int, int, int], list[Point]]] = []
+
+    def tuple_grid() -> dict[tuple[int, int, int], list[Point]]:
+        # Built only where the tuple loop scores: every time without arrays,
+        # and with them only if a placement lands where they cannot say.
+        if not built:
+            grid: dict[tuple[int, int, int], list[Point]] = {}
+            for q in small_dst:
+                key = (int(q[0] // cell), int(q[1] // cell), int(q[2] // cell))
+                grid.setdefault(key, []).append(q)
+            built.append(grid)
+        return built[0]
 
     # The composition order matters and is easy to get backwards. The sign and
     # axis ambiguity of an eigenvector triple lives in the PRINCIPAL frame, so
@@ -533,7 +909,12 @@ def coarse_align(
         if key in seen:
             continue
         seen.add(key)
-        score, matched = _score(tuple(transform.apply_all(small_src)), grid, cell)
+        scored = scorer.score(transform) if scorer is not None else None
+        score, matched = (
+            scored
+            if scored is not None
+            else _score(tuple(transform.apply_all(small_src)), tuple_grid(), cell)
+        )
         if matched:
             candidates.append(AlignmentCandidate(transform, score, matched, origin))
 
@@ -601,6 +982,51 @@ def coarse_align(
         duplicates_skipped=duplicates_skipped,
         priors_ranked=ranked_priors,
     )
+
+
+def score_placements(
+    source: Sequence[Point],
+    target: Sequence[Point],
+    transforms: Sequence[Rigid],
+    *,
+    sample: int = COARSE_SAMPLE,
+    arrays: bool = False,
+) -> tuple[tuple[float, int], ...]:
+    """:func:`coarse_align`'s own score, and matched count, for placements a caller has.
+
+    The same decimation, the same grid and the same truncated mean, so a
+    placement found some other way - :mod:`scanner3d.feature_search`'s, for a
+    segment that shows only part of the object - carries a number directly
+    comparable with every coarse candidate ever recorded. A placement that
+    matched nothing scores ``inf`` with a count of zero, as it would inside
+    :func:`coarse_align`, where it would not have been ranked at all.
+    """
+    if not source or not target:
+        return tuple((math.inf, 0) for _ in transforms)
+    small_src = _decimate(source, sample)
+    small_dst = _decimate(target, sample)
+    if arrays:
+        # _extent: min and max select, so they are the same numbers from an array.
+        rows = _np().asarray(target, dtype=float).reshape(-1, 3)
+        extent = float((rows.max(axis=0) - rows.min(axis=0)).max())
+    else:
+        extent = _extent(target)
+    cell = max(extent * SCORE_CELL_FRACTION, 1e-6)
+    grid: dict[tuple[int, int, int], list[Point]] = {}
+    for q in small_dst:
+        grid.setdefault((int(q[0] // cell), int(q[1] // cell), int(q[2] // cell)), []).append(q)
+    scorer = _Scorer(small_src, small_dst, cell) if arrays else None
+    if scorer is not None and not scorer.usable:
+        scorer = None
+    scores: list[tuple[float, int]] = []
+    for transform in transforms:
+        scored = scorer.score(transform) if scorer is not None else None
+        scores.append(
+            scored
+            if scored is not None
+            else _score(tuple(transform.apply_all(small_src)), grid, cell)
+        )
+    return tuple(scores)
 
 
 def overlap_fraction(

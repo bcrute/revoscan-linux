@@ -20,6 +20,7 @@ from scanner3d.config import (
     CAPTURES_KEY,
     CAPTURES_TABLE,
     DEPTH_BAND_KEY,
+    DEPTH_EXPOSURE_KEY,
     GUI_CAPTURE_COMMAND,
     REGISTRATION_TABLE,
     CaptureDirUnavailable,
@@ -30,14 +31,18 @@ from scanner3d.config import (
     captures_dir_source,
     clear_captures_dir,
     clear_depth_band,
+    clear_depth_exposure_ms,
     config_path,
     configured_captures_dir,
     configured_depth_band,
+    configured_depth_exposure_ms,
     configured_serial,
     depth_band_source,
+    depth_exposure_source,
     serial_source,
     set_captures_dir,
     set_depth_band,
+    set_depth_exposure_ms,
 )
 from scanner3d.control import (
     FIRMWARE_ALGORITHM_VERSION_READ,
@@ -91,7 +96,9 @@ from scanner3d.errors import (
 )
 
 if TYPE_CHECKING:  # pragma: no cover - typing only
+    from scanner3d.depth_exposure import DepthExposureSession
     from scanner3d.preparation import DepthBand
+    from scanner3d.v4l2_stream import FrameRecord, StreamResult
 from scanner3d.illumination_shutdown import (
     EMITTER_STATE_LINE,
     IlluminationShutdownOutcome,
@@ -420,7 +427,22 @@ def _cmd_config(args: argparse.Namespace) -> int:
     file_value: str | None = None
     file_changed = False
     band_change: str | None = None
+    exposure_change: str | None = None
     try:
+        if args.set_depth_exposure is not None:
+            wrote = set_depth_exposure_ms(args.set_depth_exposure)
+            exposure_change = (
+                "desktop capture depth exposure "
+                f"{'recorded as' if wrote else 'already recorded as'} "
+                f"{args.set_depth_exposure:g} ms in {config_path()}"
+            )
+        elif args.unset_depth_exposure:
+            exposure_change = (
+                "desktop capture depth exposure cleared; the desktop application is back to the "
+                "scanner's power-on 20 ms and sends no control"
+                if clear_depth_exposure_ms()
+                else "no desktop capture depth exposure was recorded, so nothing changed"
+            )
         if args.set_depth_band is not None:
             near, far = args.set_depth_band
             wrote = set_depth_band(near, far)
@@ -458,6 +480,8 @@ def _cmd_config(args: argparse.Namespace) -> int:
         plan = _captures_plan(captures)
         band = configured_depth_band()
         band_source = depth_band_source()
+        exposure_ms = configured_depth_exposure_ms()
+        exposure_source = depth_exposure_source()
     except ConfigFileUnreadable as exc:
         print(f"cannot read configuration: {exc}", file=sys.stderr)
         return EXIT_CODES[exc.status]
@@ -484,9 +508,13 @@ def _cmd_config(args: argparse.Namespace) -> int:
             "value": None if band is None else [band[0], band[1]],
             "source": band_source,
         },
+        # Read by the desktop application only; ``sweep`` takes --exposure-ms.
+        "desktop_depth_exposure": {"value_ms": exposure_ms, "source": exposure_source},
     }
     if band_change is not None:
         payload["depth_band_change"] = band_change
+    if exposure_change is not None:
+        payload["depth_exposure_change"] = exposure_change
     if action is not None:
         payload["changed"] = changed
         # The same facts as the sentence above, taken apart, so a script does
@@ -504,6 +532,8 @@ def _cmd_config(args: argparse.Namespace) -> int:
     if not args.json:
         if band_change is not None:
             print(band_change)
+        if exposure_change is not None:
+            print(exposure_change)
         if changed is not None:
             print(changed)
         print("scanner3d configuration")
@@ -521,6 +551,17 @@ def _cmd_config(args: argparse.Namespace) -> int:
             print("  registration depth band: not set - the sensor's own 60-300 interval is used")
         else:
             print(f"  registration depth band: {band[0]:g}-{band[1]:g} (from {band_source})")
+        if exposure_ms is None:
+            print(
+                "  desktop capture depth exposure: not set - the scanner's power-on 20 ms, "
+                "no control is sent"
+            )
+        else:
+            power_on = " - the power-on value, no control is sent" if exposure_ms == 20 else ""
+            print(
+                f"  desktop capture depth exposure: {exposure_ms} ms (from {exposure_source})"
+                f"{power_on}"
+            )
         print("  capture output directories:")
         width = max(len(name) for name, _ in plan)
         for name, where in plan:
@@ -2520,6 +2561,15 @@ def _cmd_sweep(args: argparse.Namespace) -> int:
     from scanner3d.config import resolve_serial
     from scanner3d.v4l2_stream import stream_frames
 
+    # Checked before a directory is allocated or anything is opened. None - no
+    # exposure named, or the 20 ms the scanner powers on with - is the ordinary
+    # sweep, which sends no control of any kind.
+    exposure_us: int | None = None
+    if args.exposure_ms is not None:
+        exposure_us, refused = _sweep_exposure_request(args)
+        if refused is not None:
+            return refused
+
     output = args.output
     if output is None:
         # A freshly created dated directory of its own, never the captures root
@@ -2553,6 +2603,16 @@ def _cmd_sweep(args: argparse.Namespace) -> int:
     colour_index: list[dict[str, object]] = []
     stop_colour = threading.Event()
 
+    session: DepthExposureSession | None = None
+    if exposure_us is not None:
+        from scanner3d.depth_exposure import DepthExposureSession
+
+        try:
+            session = DepthExposureSession(exposure_us, resolve_serial(args.serial))
+        except ScannerError as exc:
+            print(f"no sweep was started: {exc}", file=sys.stderr)
+            return EXIT_CODES[exc.status]
+
     def grab_colour(serial: str) -> None:
         """Save colour frames beside the depth ones, noting which they follow.
 
@@ -2585,9 +2645,19 @@ def _cmd_sweep(args: argparse.Namespace) -> int:
                 colour_written += 1
                 produced.unlink(missing_ok=True)
 
-    def on_frame(buf: bytes, _record: object) -> None:
+    def on_frame(buf: bytes, record: FrameRecord) -> None:
         nonlocal written
-        (args.output / f"frame_{written:04d}.raw").write_bytes(buf)
+        if session is not None and not session.may_keep(record):
+            # A settle discard, or anything after an exposure write that did
+            # not verify: never written as a kept frame.
+            return
+        target = args.output / f"frame_{written:04d}.raw"
+        try:
+            target.write_bytes(buf)
+        except OSError as exc:
+            if session is None:
+                raise
+            raise SweepFrameNotWritten(f"{target} could not be written: {exc}") from exc
         written += 1
         if args.rgb and written == 1:
             threading.Thread(
@@ -2604,14 +2674,20 @@ def _cmd_sweep(args: argparse.Namespace) -> int:
     }
     if args.serial:
         kwargs["serial"] = args.serial
-    try:
-        result = stream_frames(**kwargs)  # type: ignore[arg-type]
-    except ScannerError as exc:
-        print(f"capture refused: {exc}", file=sys.stderr)
-        return EXIT_CODES[getattr(exc, "status", DoctorStatus.INTERNAL_ERROR)]
-    except OSError as exc:
-        print(f"capture failed: {exc}", file=sys.stderr)
-        return EXIT_CODES[DoctorStatus.INTERNAL_ERROR]
+    if session is None:
+        try:
+            result = stream_frames(**kwargs)  # type: ignore[arg-type]
+        except ScannerError as exc:
+            print(f"capture refused: {exc}", file=sys.stderr)
+            return EXIT_CODES[getattr(exc, "status", DoctorStatus.INTERNAL_ERROR)]
+        except OSError as exc:
+            print(f"capture failed: {exc}", file=sys.stderr)
+            return EXIT_CODES[DoctorStatus.INTERNAL_ERROR]
+    else:
+        streamed = _stream_at_depth_exposure(session, kwargs, args)
+        if isinstance(streamed, int):
+            return streamed
+        result = streamed
 
     stop_colour.set()
     if args.rgb:
@@ -2623,27 +2699,24 @@ def _cmd_sweep(args: argparse.Namespace) -> int:
     from scanner3d.capture_sequence import FRAME_GLOB, frame_times
     from scanner3d.project import FRAME_TIMES_KEY, ProjectError, write_project
 
+    capture: dict[str, object] = {
+        "frames_requested": args.frames,
+        "decimate": args.decimate,
+        "duration_s": args.duration,
+        "frames_written": written,
+        FRAME_TIMES_KEY: list(frame_times(sorted(args.output.glob(FRAME_GLOB)))),
+        "delivered": result.delivered,
+        "dropped_by_sequence": result.dropped_by_sequence,
+        "short_frames": result.short_frames,
+        "stopped_early": result.stopped_early,
+        "stop_reason": result.stop_reason,
+        "colour_frames": colour_written,
+    }
+    if session is not None:
+        capture["depth_exposure"] = session.record()
     project_file: str | None
     try:
-        project_file = str(
-            write_project(
-                args.output,
-                source=SWEEP_COMMAND,
-                capture={
-                    "frames_requested": args.frames,
-                    "decimate": args.decimate,
-                    "duration_s": args.duration,
-                    "frames_written": written,
-                    FRAME_TIMES_KEY: list(frame_times(sorted(args.output.glob(FRAME_GLOB)))),
-                    "delivered": result.delivered,
-                    "dropped_by_sequence": result.dropped_by_sequence,
-                    "short_frames": result.short_frames,
-                    "stopped_early": result.stopped_early,
-                    "stop_reason": result.stop_reason,
-                    "colour_frames": colour_written,
-                },
-            )
-        )
+        project_file = str(write_project(args.output, source=SWEEP_COMMAND, capture=capture))
     except (ProjectError, OSError) as exc:
         project_file = None
         print(f"project file not written: {exc}; the frames are still captured", file=sys.stderr)
@@ -2660,6 +2733,8 @@ def _cmd_sweep(args: argparse.Namespace) -> int:
         "stopped_early": result.stopped_early,
         "stop_reason": result.stop_reason,
     }
+    if session is not None:
+        payload["depth_exposure"] = session.record()
     if not args.json:
         print(f"kept {written} of {result.delivered} delivered frames to {args.output}")
         if project_file is not None:
@@ -2671,7 +2746,193 @@ def _cmd_sweep(args: argparse.Namespace) -> int:
                 "  NOTE: dropped frames leave gaps in the sweep. Registration tolerates "
                 "some, but a path with many gaps may not revisit its own viewpoints.",
             )
+        if session is not None:
+            for line in session.summary_lines():
+                print(line)
     _emit(payload, args)
+    return 0 if session is None else _depth_exposure_status(session)
+
+
+class SweepFrameNotWritten(ScannerError):
+    """A kept frame could not be written during a sweep that changed the exposure.
+
+    Raised in place of the ``OSError`` so the exposure session, which sends
+    nothing after a USB transport fault, never mistakes a disk error - ``EIO``
+    included - for one and skips the restore it owes.
+    """
+
+
+def _sweep_exposure_request(args: argparse.Namespace) -> tuple[int | None, int | None]:
+    """The exposure a sweep will set, or the exit status of a refusal.
+
+    ``(None, None)`` is the ordinary sweep: the 20 ms power-on value sends no
+    control, exactly as naming no exposure does. Everything refused here is
+    refused before a directory is allocated or a node is opened.
+    """
+    from scanner3d.depth_exposure import (
+        MIN_DELIVERIES,
+        POWER_ON_EXPOSURE_US,
+        SETTLE_DELIVERIES,
+        DepthExposureRefused,
+        requested_exposure_us,
+    )
+
+    try:
+        exposure_us = requested_exposure_us(args.exposure_ms)
+    except DepthExposureRefused as exc:
+        print(f"no sweep was started: {exc}", file=sys.stderr)
+        return None, EXIT_CODES[exc.status]
+    if exposure_us == POWER_ON_EXPOSURE_US:
+        return None, None
+    reason: str | None = None
+    if args.rgb:
+        reason = (
+            "--rgb cannot be combined with a depth exposure change: the colour grabber opens "
+            "and closes streams of its own while the exposure controls run and during the "
+            "quiet boundary after the depth stream, and the two have never been exercised "
+            "together on the scanner"
+        )
+    elif args.frames < MIN_DELIVERIES:
+        reason = (
+            f"--frames {args.frames} leaves nothing to keep: the delivery the exposure is "
+            f"written on and {SETTLE_DELIVERIES} settle discards come first, so at least "
+            f"{MIN_DELIVERIES} deliveries are needed"
+        )
+    if reason is not None:
+        print(f"no sweep was started: {reason}; nothing was opened", file=sys.stderr)
+        return None, EXIT_CODES[DoctorStatus.UNSUPPORTED_MODE]
+    return exposure_us, None
+
+
+def _stream_at_depth_exposure(
+    session: DepthExposureSession, kwargs: dict[str, object], args: argparse.Namespace
+) -> StreamResult | int:
+    """Run the sweep's stream under the session, and restore whatever happens.
+
+    Returns the stream's result when it ended normally, leaving the caller to
+    write the project file as for any sweep. Otherwise it reports the failure
+    and the restoration and returns the exit status - always
+    :data:`~scanner3d.depth_exposure.RESTORATION_FAILED_EXIT` when the
+    restoration could not be verified, whatever else went wrong. The full
+    record is written beside the frames either way.
+    """
+    from scanner3d.depth_exposure import (
+        INTERRUPTED_EXIT,
+        POST_CLOSE_OBSERVATION_S,
+        QUIET_STOP_S,
+        RESTORATION_FAILED_EXIT,
+        STREAM_BUFFERS,
+        DepthExposureRefused,
+    )
+    from scanner3d.ownership import SignalReceived, cleanup_on_termination
+    from scanner3d.v4l2_stream import stream_frames
+
+    hooked: dict[str, object] = {
+        **kwargs,
+        "serial": session.serial,
+        "buffers": STREAM_BUFFERS,
+        "stream_control": session.stream_control,
+        "before_streamoff": session.before_streamoff,
+        "should_stop": session.should_stop,
+    }
+    result: StreamResult | None = None
+    error: BaseException | None = None
+    # The first SIGINT/SIGTERM becomes an exception, so the restore in the
+    # stream still runs; any later one is dropped - which is why the post-quiet
+    # readback runs inside this guard too, in a finally.
+    with cleanup_on_termination("a sweep at a shorter depth exposure was running"):
+        try:
+            if not args.json:
+                print(
+                    f"waiting {QUIET_STOP_S:.0f} s for a stable USB identity, then reading the "
+                    "scanner's timing baseline",
+                    file=sys.stderr,
+                    flush=True,
+                )
+            session.prepare()
+            result = stream_frames(**hooked)  # type: ignore[arg-type]
+        except BaseException as exc:
+            error = exc
+        finally:
+            if session.written and not args.json:
+                print(
+                    f"stream closed; waiting {QUIET_STOP_S:.0f} s for the scanner to "
+                    "re-enumerate, then reading its exposure back and watching its USB "
+                    f"identity for {POST_CLOSE_OBSERVATION_S:.0f} s",
+                    file=sys.stderr,
+                    flush=True,
+                )
+            session.finish()
+            _write_exposure_record(args.output, session)
+    if error is None:
+        assert result is not None
+        return result
+
+    if isinstance(error, DepthExposureRefused):
+        print(f"no sweep was started: {error}", file=sys.stderr)
+        code = EXIT_CODES[error.status]
+    elif isinstance(error, (SignalReceived, KeyboardInterrupt)):
+        print(f"sweep interrupted: {str(error) or type(error).__name__}", file=sys.stderr)
+        code = INTERRUPTED_EXIT
+    elif isinstance(error, (SweepFrameNotWritten, OSError)):
+        print(f"capture failed: {error}", file=sys.stderr)
+        code = EXIT_CODES[DoctorStatus.INTERNAL_ERROR]
+    elif isinstance(error, ScannerError):
+        print(f"capture refused: {error}", file=sys.stderr)
+        code = EXIT_CODES[error.status]
+    else:
+        print(f"capture failed: {type(error).__name__}: {error}", file=sys.stderr)
+        code = EXIT_CODES[DoctorStatus.INTERNAL_ERROR]
+    for line in session.summary_lines():
+        print(line, file=sys.stderr)
+    _emit(
+        {
+            "command": {"name": SWEEP_COMMAND, "output": str(args.output)},
+            "error": f"{type(error).__name__}: {error}",
+            "depth_exposure": session.record(),
+        },
+        args,
+    )
+    if session.restoration_failed:
+        print(session.failure_message(), file=sys.stderr)
+        return RESTORATION_FAILED_EXIT
+    return code
+
+
+def _write_exposure_record(directory: Path, session: DepthExposureSession) -> None:
+    """The full record, USB observations included, beside the frames."""
+    from scanner3d.depth_exposure import RECORD_NAME
+
+    try:
+        (directory / RECORD_NAME).write_text(
+            json.dumps(session.record(detail=True), indent=2) + "\n", encoding="utf-8"
+        )
+    except OSError as exc:
+        print(f"{RECORD_NAME} was not written: {exc}", file=sys.stderr)
+
+
+def _depth_exposure_status(session: DepthExposureSession) -> int:
+    """The exit status of a sweep whose stream ended normally, and why, on stderr."""
+    from scanner3d.depth_exposure import RESTORATION_FAILED_EXIT
+
+    if session.restoration_failed:
+        print(session.failure_message(), file=sys.stderr)
+        return RESTORATION_FAILED_EXIT
+    if session.written and not session.applied_verified:
+        print(
+            f"the requested depth exposure did not verify ({session.abort_reason}), so no "
+            "frame was kept; the scanner's exposure was restored and verified",
+            file=sys.stderr,
+        )
+        return EXIT_CODES[DoctorStatus.UNSUPPORTED_MODE]
+    if session.identity_unstable_after_close:
+        print(
+            "WARNING: the scanner's USB identity changed within 2 s of the final readback's "
+            "descriptor closing, which the proven sequence never showed. Its exposure had read "
+            "back 20000 us before that close.",
+            file=sys.stderr,
+        )
+        return EXIT_CODES[DoctorStatus.INTERNAL_ERROR]
     return 0
 
 
@@ -2744,7 +3005,17 @@ def _cmd_reconstruct(args: argparse.Namespace) -> int:
         print(f"{frames_dir} cannot be read as a capture: {exc}", file=sys.stderr)
         return EXIT_CODES[getattr(exc, "status", DoctorStatus.INTERNAL_ERROR)]
     paths = sequence.paths
-    boundaries = sequence.boundaries()
+    # A capture scanned in pieces (since 2026-09-30) - any segment, a legacy
+    # pause or recovery boundary included - is registered piece by piece and
+    # joined by evidence (scanner3d.pieces); a recorded join is re-checked
+    # rather than handed to the chain. One piece is the sweep it always was.
+    pieces = sequence.as_pieces()
+    in_pieces = len(pieces) > 1
+    boundaries = () if in_pieces else sequence.boundaries()
+    # The bridges a capture recorded before pieces existed are still named in
+    # the payload, as they always were - each is re-checked as a live join now
+    # (``pieces`` says what became of it) rather than registered through.
+    recorded = () if sequence.in_pieces else sequence.boundaries()
     if len(paths) < 3:
         print(
             f"{frames_dir} holds {len(paths)} usable frames at stride {args.stride}; "
@@ -2805,6 +3076,22 @@ def _cmd_reconstruct(args: argparse.Namespace) -> int:
                 "evidence saved during the capture rather than aligned here.",
                 flush=True,
             )
+        if in_pieces:
+            joined = sum(1 for piece in pieces if piece.join is not None)
+            print(
+                f"scanned in {len(pieces)} pieces ({joined} with a join recorded during the "
+                "capture): each is registered on its own and joined offline by evidence"
+                + (", the recorded joins set aside" if args.ignore_live_joins else "")
+                + ".",
+                flush=True,
+            )
+        # What the capture reader itself says about a folder that lost
+        # tracking - frames on disk that are not in the sequence, a loss the
+        # capture ended in. Nothing at all for a capture that never lost it,
+        # which prints exactly what it always did.
+        if sequence.excluded:
+            for limitation in sequence.limitations:
+                print(f"capture: {limitation}", flush=True)
 
     def progress(message: str) -> None:
         if not args.json:
@@ -2819,8 +3106,27 @@ def _cmd_reconstruct(args: argparse.Namespace) -> int:
     # A full turn of a turntable is one axis and one rate, and registers far
     # better as that than as a chain of frames (scanner3d.turntable). Tried
     # first: a capture whose frames never repeat is not one, and says so.
+    #
+    # Not for a capture with recorded bridges. A bridge is the evidence for a
+    # seam - a pause and reposition, or a recovered tracking loss - and the
+    # turntable model takes no bridges: it would place the frames either side
+    # of a reposition about one axis as though nothing had moved. Scanning in
+    # pieces is registered frame by frame, through its bridges.
     turntable: TurntableRegistration | None = None
-    if not args.no_turntable:
+    if in_pieces and not args.no_turntable:
+        progress(
+            f"registering piece by piece: this capture was scanned in {len(pieces)} pieces - "
+            "paused and repositioned, or tracking was lost - and one turntable axis cannot "
+            "describe a reposition"
+        )
+    elif boundaries and not args.no_turntable:
+        progress(
+            f"registering frame by frame: this capture has {len(boundaries)} recorded "
+            "relocalization bridge(s) - it was paused and repositioned, or recovered from a "
+            "tracking loss - and one turntable axis cannot describe a reposition, so the "
+            "recorded bridges are used instead"
+        )
+    elif not args.no_turntable:
         try:
             turntable = register_turntable(
                 clouds,
@@ -2847,6 +3153,21 @@ def _cmd_reconstruct(args: argparse.Namespace) -> int:
         if turntable is not None:
             result = turntable.as_reconstruction()
             progress(turntable.statement())
+        elif in_pieces:
+            from scanner3d.pieces import assemble_capture
+
+            registration_record["registration"] = "pieces"
+            result = assemble_capture(
+                sequence,
+                clouds,
+                backend=args.backend,
+                workers=args.workers,
+                point_to_plane=not args.point_to_point,
+                robust=not args.no_robust,
+                joint_refinement=not args.no_joint_refinement,
+                use_live_joins=not args.ignore_live_joins,
+                on_progress=progress,
+            )
         else:
             result = reconstruct_sweep(
                 clouds,
@@ -2855,11 +3176,33 @@ def _cmd_reconstruct(args: argparse.Namespace) -> int:
                 point_to_plane=not args.point_to_point,
                 robust=not args.no_robust,
                 bridges=boundaries,
+                joint_refinement=not args.no_joint_refinement,
                 on_progress=progress,
             )
+            if result.joint_refinement is not None:
+                registration_record["joint_refinement"] = result.joint_refinement.as_dict()
+            if result.dropped:
+                registration_record["placed_frames"] = len(result.poses)
+                registration_record["dropped_frames"] = [
+                    {
+                        "frame": item.frame,
+                        "path": str(paths[item.frame]),
+                        "failure_type": item.failure_type,
+                        "message": item.message,
+                    }
+                    for item in result.dropped
+                ]
+                progress(result.placement_statement())
     except ScannerError as exc:
         print(f"reconstruction refused: {exc}", file=sys.stderr)
         return EXIT_CODES[getattr(exc, "status", DoctorStatus.INTERNAL_ERROR)]
+
+    # The frames the poses belong to. A frame the registration could not place
+    # has no pose and is used by nothing below: every check, the readiness
+    # gates and --poses-out take the placed frames, by their positions.
+    positions = result.positions
+    placed_raws = [raws[index] for index in positions]
+    placed_clouds = [clouds[index] for index in positions]
 
     # Judged by the images themselves, before the readiness gates and whether
     # or not they refuse. Closure is scored on the constraints the optimiser
@@ -2867,7 +3210,7 @@ def _cmd_reconstruct(args: argparse.Namespace) -> int:
     # frames one turntable revolution apart have the same image, and their
     # poses either agree or they do not. See scanner3d.coherence.
     coherence = check_coherence(
-        raws,
+        placed_raws,
         result.poses,
         intrinsics=intrinsics,
         depth_scale=depth_scale,
@@ -2885,7 +3228,7 @@ def _cmd_reconstruct(args: argparse.Namespace) -> int:
     # Ahead of --poses-out deliberately: a refused reconstruction produces no
     # file of any kind, so there is nothing on disk afterwards that a later
     # reader could mistake for an accepted trajectory.
-    readiness = evaluate_readiness(frames_dir, clouds, result.poses)
+    readiness = evaluate_readiness(frames_dir, placed_clouds, result.poses)
     if not readiness.ready:
         print(readiness.refusal_text(), file=sys.stderr)
         _emit(
@@ -2907,8 +3250,18 @@ def _cmd_reconstruct(args: argparse.Namespace) -> int:
         return EXIT_CODES[ReconstructionRefused.status]
 
     if args.poses_out is not None:
+        # Each pose names its frame - the position in the sweep as read, after
+        # --stride, and the file - so a frame that was left out cannot shift
+        # every pose after it onto the wrong frame.
         args.poses_out.write_text(
-            json.dumps([pose.as_dict() for pose in result.poses], indent=2) + "\n",
+            json.dumps(
+                [
+                    {"frame": index, "path": str(paths[index]), **pose.as_dict()}
+                    for index, pose in zip(positions, result.poses, strict=True)
+                ],
+                indent=2,
+            )
+            + "\n",
             encoding="utf-8",
         )
 
@@ -2959,7 +3312,15 @@ def _cmd_reconstruct(args: argparse.Namespace) -> int:
             "dimensional_accuracy_claimed": False,
         },
     }
-    if boundaries:
+    if sequence.excluded:
+        # The reader's own account of a folder that lost tracking - the frames
+        # excluded, a loss the capture ended in - only when there is one, so
+        # every other capture emits byte for byte the payload it always did.
+        command = payload["command"]
+        assert isinstance(command, dict)
+        command["capture_limitations"] = list(sequence.limitations)
+        command["excluded_frames"] = [str(frame.path) for frame in sequence.excluded]
+    if recorded:
         # Only when there were any, so an ordinary capture emits byte for byte
         # the payload it always did.
         command = payload["command"]
@@ -2971,7 +3332,7 @@ def _cmd_reconstruct(args: argparse.Namespace) -> int:
                 "transform": boundary.transform.as_dict(),
                 "limitations": list(boundary.limitations),
             }
-            for boundary in boundaries
+            for boundary in recorded
         ]
     if not args.json:
         _render_reconstruction(result, sys.stdout)
@@ -2983,11 +3344,25 @@ def _render_reconstruction(result: object, stream: TextIO) -> None:
     """Print the scores, leading with the one that cannot be gamed."""
     chained = getattr(result, "chained_score", None)
     optimised = getattr(result, "optimised_score", None)
+    joint = getattr(result, "joint_refinement", None)
+    refined = bool(getattr(joint, "adopted", False))
     print(f"\nframes {getattr(result, 'frames', '?')}", file=stream)
+    pieces = getattr(result, "pieces", ())
+    if pieces:
+        print(f"\nPIECES ({len(pieces)}):", file=stream)
+        for piece in pieces:
+            print(f"  {piece.get('statement', '')}", file=stream)
+    if getattr(result, "dropped", ()):
+        print(result.placement_statement(), file=stream)  # type: ignore[attr-defined]
     print(f"revisited viewpoints found: {getattr(result, 'revisits_found', 0)}", file=stream)
 
     if optimised is None or chained is None:
-        print("\nNOT SCORED, and not corrected.", file=stream)
+        print(
+            "\nNOT SCORED by held-out closure; corrected by the joint refinement only."
+            if refined
+            else "\nNOT SCORED, and not corrected.",
+            file=stream,
+        )
         print(
             "Too few revisited viewpoints to withhold any. Without a viewpoint the "
             "scanner returned to, there is nothing a drifting trajectory can be "
@@ -3117,6 +3492,25 @@ def build_parser() -> argparse.ArgumentParser:
         "--unset-depth-band",
         action="store_true",
         help="remove the recorded depth band; registration returns to the sensor's own 60-300",
+    )
+    captures_setting.add_argument(
+        "--set-depth-exposure",
+        type=float,
+        metavar="MS",
+        help=(
+            f"record the desktop application's capture depth exposure, written as "
+            f"{DEPTH_EXPOSURE_KEY} under [{CAPTURES_TABLE}] in {config_path()}: whole "
+            "milliseconds from 7 to 20, where 20 is the scanner's power-on value and sends no "
+            "control. Only the desktop application reads it; sweep takes --exposure-ms"
+        ),
+    )
+    captures_setting.add_argument(
+        "--unset-depth-exposure",
+        action="store_true",
+        help=(
+            "remove the recorded depth exposure; the desktop application returns to the "
+            "power-on 20 ms"
+        ),
     )
     configure.add_argument("--json", action="store_true", help="emit JSON instead of text")
     configure.add_argument("--json-out", type=Path, help="also write the JSON result to this path")
@@ -3854,6 +4248,22 @@ def build_parser() -> argparse.ArgumentParser:
     sweep.add_argument(
         "--duration", type=float, default=400.0, help="hard stop after this many seconds"
     )
+    sweep.add_argument(
+        "--exposure-ms",
+        type=float,
+        metavar="MS",
+        help=(
+            "depth exposure in whole milliseconds, 7 to 20, at the fixed 20 ms frame time. "
+            "20 (the power-on value) or leaving this out sends no control at all, not even a "
+            "read. A shorter value waits 6 s for a stable USB identity and is refused unless "
+            "the scanner then reads back 20/20 ms; it "
+            "is then written on the streaming descriptor at the first frame and read back, the "
+            "next 12 frames and at least 1 s are discarded, and 20 ms is written back and read "
+            "back in the same stream before it stops, then read again once the scanner has "
+            "re-enumerated. The outcome goes in the project file and depth-exposure.json; a "
+            "restoration that cannot be verified exits 9. Not combinable with --rgb"
+        ),
+    )
     sweep.add_argument("--json", action="store_true", help="emit JSON instead of text")
     sweep.add_argument("--json-out", type=Path, help="also write the JSON result to this path")
     sweep.set_defaults(func=_cmd_sweep)
@@ -3912,6 +4322,23 @@ def build_parser() -> argparse.ArgumentParser:
         help="register frame by frame even when the frames repeat as a full turn of a "
         "turntable. By default a capture that proves a turn is registered as one axis and "
         "one rate (scanner3d.turntable), which holds where the frame-by-frame chain wanders",
+    )
+    recon.add_argument(
+        "--no-joint-refinement",
+        action="store_true",
+        help="leave the frame-by-frame poses as the pose graph returns them. By default every "
+        "pose is then refined together from point-to-plane residuals over neighbouring and "
+        "revisiting frames (scanner3d.joint_refinement), and the refined poses are used only "
+        "when revisit pairs withheld from that solve agree with them better; the report says "
+        "what it did either way, under joint_refinement. Not used for a turntable registration",
+    )
+    recon.add_argument(
+        "--ignore-live-joins",
+        action="store_true",
+        help="for a capture scanned in pieces, set aside every join recorded during the capture "
+        "(a live join, or a pause or recovery boundary) and join the pieces from the evidence "
+        "alone; the report then compares each offline placement with the recorded one. By "
+        "default a recorded join is re-checked offline and used only if it confirms",
     )
     recon.add_argument(
         "--no-metric-correction",

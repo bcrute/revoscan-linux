@@ -64,6 +64,7 @@ import pytest
 from scanner3d import gui, icp_plane, pipeline, reconstruction_export, tracking
 from scanner3d.capture_sequence import read_capture_sequence
 from scanner3d.cli import DEPTH_SCALE_METRES
+from scanner3d.depth_exposure import POWER_ON_EXPOSURE_US
 from scanner3d.depth_plausibility import StaticRegionTracker
 from scanner3d.geometry import Point, Rigid, rotation_about_axis
 from scanner3d.gui import ScannerWindow
@@ -91,6 +92,7 @@ from scanner3d.simulate import FACTORY_INTRINSICS, Sphere, render
 
 __all__ = [
     "CaptureWindow",
+    "FakeClock",
     "FakeSignal",
     "FakeWorker",
     "HeldExecutor",
@@ -109,6 +111,7 @@ __all__ = [
     "meshable_clouds",
     "models",
     "previewing",
+    "recovery_clock",
     "refusing",
     "registration",
     "relocalization_candidate",
@@ -296,6 +299,9 @@ class FakeWorker:
         self.pause_state = RecordingChannel("pause state", self._wake)
         self.scan_status = RecordingChannel("scan status", self._wake)
         self.progress = FakeSignal()
+        #: An ordinary queued signal in the real worker, not a coalescing
+        #: channel, so an ordinary recording signal here.
+        self.exposure_state = FakeSignal()
 
     def channels(self) -> tuple[gui.LatestOnly, ...]:
         return (
@@ -375,6 +381,32 @@ class FakeCombo:
 
     def setCurrentText(self, text: str) -> None:  # Qt's name
         self._text = text
+
+
+class FakeExposureChoice:
+    """The depth-exposure choice: the entries the window offers, and which one is chosen.
+
+    Built from the window's own :data:`~scanner3d.gui.DEPTH_EXPOSURE_CHOICES_US`,
+    so a stand-in can never offer a value the real control does not, and
+    choosing one it does not offer fails at construction.
+    """
+
+    def __init__(self, exposure_us: int = POWER_ON_EXPOSURE_US) -> None:
+        self.items = list(gui.DEPTH_EXPOSURE_CHOICES_US)
+        self.index = self.items.index(exposure_us)
+        self.enabled = True
+
+    def currentData(self) -> int:  # Qt's name
+        return self.items[self.index]
+
+    def findData(self, value: object) -> int:  # Qt's name
+        return self.items.index(value) if value in self.items else -1
+
+    def setCurrentIndex(self, index: int) -> None:  # Qt's name
+        self.index = index
+
+    def setEnabled(self, on: bool) -> None:  # Qt's name
+        self.enabled = on
 
 
 class FakeAction:
@@ -609,10 +641,28 @@ class CaptureWindow:
         hold_cadence: bool = False,
         depth_near: int = 60,
         depth_far: int = 300,
+        exposure_ms: int = 20,
     ) -> None:
         self.logged: list[str] = []
         self.busy: list[bool] = []
         self.worker = FakeWorker(deferred=deferred)
+        #: The depth-exposure control, at the power-on 20 ms by default: every
+        #: capture test written before the control existed describes a capture
+        #: that sends the scanner nothing, and still does.
+        self._exposure_choice = FakeExposureChoice(exposure_ms * 1000)
+        #: The running capture's exposure session and an unacknowledged failed
+        #: restoration: the window's own state, read by every capture ending.
+        self._exposure_session: object = None
+        self._exposure_unrestored: str | None = None
+        #: The banner a failed restoration raises, and its text.
+        self._exposure_alert = FakeLabel()
+        self._exposure_alert_text = FakeLabel()
+        #: The colour panel, which says why it has stopped during a
+        #: shorter-exposure capture.
+        self._colour_view = FakeLabel()
+        #: The stream a capture replaces, as ``_stop_preview`` leaves it:
+        #: ``None`` unless a test puts a preview worker here.
+        self._previous_stream: object = None
         #: What :meth:`_scanner_serial` answers. ``None`` by default, and that
         #: default is load-bearing: it is what stops every capture test in this
         #: suite from starting a colour pump against whatever scanner happens to
@@ -830,6 +880,7 @@ class CaptureWindow:
         self.worker.colour.connect(self._show_colour)
         self.worker.pause_state.connect(self._show_pause_state)
         self.worker.scan_status.connect(self._show_scan_status)
+        self.worker.exposure_state.connect(self._show_exposure_state)
         # The real ``_run`` wires progress to the report panel, and the pause
         # path is the first one whose important sentences - the refusals, the
         # bounded give-up - travel that way rather than through a coalescing
@@ -943,8 +994,8 @@ class CaptureWindow:
     def _show_tracking_loss_unrecorded(self, detail: str) -> None:
         ScannerWindow._show_tracking_loss_unrecorded(cast(ScannerWindow, self), detail)
 
-    def _show_recovering_tracking(self, detail: str) -> None:
-        ScannerWindow._show_recovering_tracking(cast(ScannerWindow, self), detail)
+    def _show_recovering_tracking(self, detail: str, summary: str = "") -> None:
+        ScannerWindow._show_recovering_tracking(cast(ScannerWindow, self), detail, summary)
 
     def _show_tracking_recovered(self, detail: str) -> None:
         ScannerWindow._show_tracking_recovered(cast(ScannerWindow, self), detail)
@@ -958,6 +1009,13 @@ class CaptureWindow:
 
     def _log_feedback_load(self) -> None:
         ScannerWindow._log_feedback_load(cast(ScannerWindow, self))
+
+    def _show_exposure_state(self, status: object) -> None:
+        ScannerWindow._show_exposure_state(cast(ScannerWindow, self), status)
+
+    def _acknowledge_exposure_failure(self) -> None:
+        """Press the banner's button, exactly as the real one is wired."""
+        ScannerWindow._acknowledge_exposure_failure(cast(ScannerWindow, self))
 
     # -- what a test reads -------------------------------------------------
     @property
@@ -1821,6 +1879,59 @@ def tentative_clouds(monkeypatch) -> list[int]:
     return seen
 
 
+class FakeClock:
+    """The clock an automatic recovery is timed and throttled by, driven by the test.
+
+    A recovery no longer ends by itself, so what bounds it is time: the gap a
+    search's cost buys before the next one, and the age past which an answer
+    is dropped. A suite that ran those on the machine's own clock would see
+    every scripted delivery arrive within a millisecond of the last one - no
+    search would ever be due twice - so this stands in for
+    :func:`scanner3d.gui._recovery_clock`, and :func:`recovery_clock` moves it
+    on by :attr:`step` at every delivery, which is the scanner's own pace:
+    about four frames a second by default.
+    """
+
+    def __init__(self, step: float = 0.25) -> None:
+        self.now = 1000.0
+        self.step = step
+
+    def __call__(self) -> float:
+        return self.now
+
+    def advance(self, seconds: float) -> None:
+        self.now += seconds
+
+
+@pytest.fixture
+def recovery_clock(monkeypatch) -> FakeClock:
+    """Run a recovery on a clock that moves one :attr:`FakeClock.step` per delivery.
+
+    Installed around the real capture's stream call, so the clock moves
+    BEFORE each delivery reaches ``on_delivery`` and the capture's own
+    callbacks, exactly as wall time would. A test can make a delivery take
+    longer by advancing it from a preview callback, or change the pace with
+    :attr:`FakeClock.step`.
+    """
+    clock = FakeClock()
+    real = gui.stream_with_colour
+
+    def stream(worker, serial, on_frame, **kwargs):
+        delivered = kwargs.get("on_delivery")
+        if delivered is not None:
+
+            def on_delivery(buf, record):
+                clock.advance(clock.step)
+                delivered(buf, record)
+
+            kwargs["on_delivery"] = on_delivery
+        return real(worker, serial, on_frame, **kwargs)
+
+    monkeypatch.setattr(gui, "stream_with_colour", stream)
+    monkeypatch.setattr(gui, "_recovery_clock", clock)
+    return clock
+
+
 @pytest.fixture
 def searches(monkeypatch) -> HeldExecutor:
     """The relocalization worker thread, replaced by one the test drives.
@@ -1833,3 +1944,47 @@ def searches(monkeypatch) -> HeldExecutor:
     executor = HeldExecutor()
     monkeypatch.setattr(gui, "_relocalization_executor", lambda: executor)
     return executor
+
+
+def recording_assembly(monkeypatch) -> list[dict[str, object]]:
+    """The piece assembly reduced to a recorder, so the WIRING is what is asserted.
+
+    Reconstruct hands a capture scanned in pieces - and a legacy capture with a
+    boundary is one - to :func:`scanner3d.pieces.assemble_capture`, with every
+    frame's cloud, and carries what comes back into the export and the report.
+    What the assembly does with the pieces is ``test_pieces.py``'s subject.
+    """
+    seen: list[dict[str, object]] = []
+
+    def run(sequence: object, clouds: Sequence[object], **kwargs: object) -> SweepReconstruction:
+        seen.append({"sequence": sequence, "clouds": len(clouds), **kwargs})
+        return SweepReconstruction(
+            poses=tuple(
+                rotation_about_axis((0.0, 1.0, 0.0), 0.05 * index, through=(0.0, 0.0, 130.0))
+                for index in range(len(clouds))
+            ),
+            frames=len(clouds),
+            revisits_found=0,
+            chained_score=None,
+            optimised_score=None,
+            optimised=False,
+            converged=False,
+            limitations=("This capture was scanned in 2 pieces.",),
+            pieces=(
+                {
+                    "piece": 1,
+                    "status": "anchor",
+                    "statement": "piece 1 (the capture root, 9 of 9 frames placed): the anchor",
+                },
+                {
+                    "piece": 2,
+                    "status": "joined live",
+                    "statement": "piece 2 (segment-0001, 6 of 6 frames placed): joined live",
+                },
+            ),
+        )
+
+    from scanner3d import pieces as pieces_module
+
+    monkeypatch.setattr(pieces_module, "assemble_capture", run)
+    return seen

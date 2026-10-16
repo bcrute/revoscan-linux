@@ -292,12 +292,17 @@ def test_the_command_line_prepares_a_capture_through_the_shared_path(
 
     def fake_reconstruct(clouds, **kwargs):
         seen["clouds"] = [tuple(cloud) for cloud in clouds]
-        # One pose per cloud, because that is what a registration returns and
-        # what everything downstream is entitled to assume. The stub used to
-        # hand back none at all, which no real result can be.
+        # One pose per cloud, because that is what a registration that places
+        # every frame returns - and the positions saying so, because a result
+        # that left a frame out has fewer poses than clouds, and everything
+        # downstream pairs them by position rather than assuming. The stub used
+        # to hand back no poses at all, which no real result can.
         return SimpleNamespace(
             as_dict=lambda: {"stub": True},
             poses=[Rigid.identity() for _ in clouds],
+            positions=tuple(range(len(clouds))),
+            dropped=(),
+            joint_refinement=None,
         )
 
     monkeypatch.setattr("scanner3d.pipeline.reconstruct_sweep", fake_reconstruct)

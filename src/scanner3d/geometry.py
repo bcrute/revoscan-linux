@@ -200,12 +200,15 @@ def determinant(m: Matrix3) -> float:
 
 def ensure_rotation(m: Matrix3, *, repair_roundoff: bool = False) -> Matrix3:
     """Refuse anything that is not a proper rotation, saying which way it failed."""
-    ensure_finite((value for row in m for value in row), "rotation matrix")
+    # Tuples rather than generators (since 2026-09-29): the same values, in
+    # the same order, to the same functions - this is called several times
+    # for every pose any fit produces, and a generator costs more than a sum.
+    ensure_finite((*m[0], *m[1], *m[2]), "rotation matrix")
     defect = 0.0
     for i in range(3):
         for j in range(i, 3):
             expected = 1.0 if i == j else 0.0
-            actual = math.fsum(m[k][i] * m[k][j] for k in range(3))
+            actual = math.fsum((m[0][i] * m[0][j], m[1][i] * m[1][j], m[2][i] * m[2][j]))
             defect = max(defect, abs(actual - expected))
             if abs(actual - expected) > ORTHONORMAL_TOLERANCE:
                 raise NotARotation(
@@ -296,8 +299,13 @@ class Rigid:
         that still looks like a scan.
         """
         a, b = self.rotation, inner.rotation
+        # Each entry the fsum of its three products, k = 0, 1, 2, as before;
+        # a tuple instead of a generator (since 2026-09-29).
         rotation = tuple(
-            tuple(math.fsum(a[i][k] * b[k][j] for k in range(3)) for j in range(3))
+            tuple(
+                math.fsum((a[i][0] * b[0][j], a[i][1] * b[1][j], a[i][2] * b[2][j]))
+                for j in range(3)
+            )
             for i in range(3)
         )
         return Rigid.of(rotation, self.apply(inner.translation), repair_roundoff=True)  # type: ignore[arg-type]
@@ -450,6 +458,16 @@ def spanned_dimensions(points: Sequence[Point]) -> int:
     centre = centroid(points)
     offsets = [subtract(point, centre) for point in points]
     covariance = [[math.fsum(o[i] * o[j] for o in offsets) for j in range(3)] for i in range(3)]
+    return covariance_rank(covariance)
+
+
+def covariance_rank(covariance: list[list[float]]) -> int:
+    """:func:`spanned_dimensions` of a cloud, from that cloud's centred covariance.
+
+    The covariance as :func:`spanned_dimensions` builds it - each entry the
+    :func:`math.fsum` of the offsets' products - so a caller that computes it
+    another way, from the same products, gets the same count.
+    """
     values, _ = _jacobi_eigen(covariance)
     largest = max(values)
     if largest <= 0.0:

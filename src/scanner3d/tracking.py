@@ -107,6 +107,38 @@ unchanged 5.200 agreement gate, and frames 30 to 39 - including 32 to 34 - were
 then placed by the ORDINARY references. The recovery's value there is one frame;
 what that one frame bought was the rest of the capture.
 
+When the adjacent answer is the one in question
+-----------------------------------------------
+The keyframe and model refinements are seeded from the adjacent answer whenever
+it was accepted, so when the adjacent solve settles in the wrong basin they
+start there too: they either refuse, leaving the adjacent placement standing
+alone, or follow it and outvote the one reference that did not. Measured on the
+owner's hand-held 2026-09-28 Resume (``20260928-150210``, deliveries 133-303
+registered as one piece): delivery 172 was placed by the adjacent reference
+alone at 17.5 degrees and 52 mm from 171, residual 2.12 and 0.77 matched, while
+the same two clouds hold a minimum at 4.1 degrees and 6.5 mm with residual 0.41
+and 1.00 matched; the identity seed lies in the wrong basin, damped steps reach
+it too, and the keyframe and model refinements seeded from it refused. A camera
+swinging round the object barely moves the surface, so the travel gate passed
+it, and every frame after it was 17-19 degrees out against the frames before.
+At delivery 288 the adjacent and the model it had seeded agreed at 23 degrees
+and outvoted the keyframe.
+
+So a CONTESTED decision - the adjacent candidate the only survivor, or the
+survivors disagreeing - has its adjacent answer checked against a pairwise
+:mod:`~scanner3d.feature_search` of the same two frames, which needs no seed
+(:meth:`IncrementalTracker._check_adjacent`). Only a placement the search
+finds decisively better - :data:`ADJACENT_CHECK_MARGIN` times the tracker's
+misfit on the search's own measure - counts, and only once the adjacent
+refinement started there clears the fit's own gates. If it clears travel too it
+replaces the adjacent candidate; if only travel refuses it, the scanner really
+did jump and the frame has no placement this decision can stand behind, so the
+adjacent candidate is refused. Either way the keyframe and model references are
+formed again from the corrected starting pose and the ordinary decision runs on
+the result, every gate unchanged. A search that cannot tell the two apart, or
+whose answer does not fit, changes nothing. The check is recorded on the
+decision (:class:`AdjacentCheck`).
+
 What "accepted" is allowed to mean
 ----------------------------------
 Not "ICP returned". Every candidate carries the four measurements the rest of
@@ -181,6 +213,10 @@ from functools import lru_cache
 from typing import Final
 
 from scanner3d.errors import DoctorStatus, ScannerError
+from scanner3d.feature_search import misfit as search_misfit
+from scanner3d.feature_search import search as feature_search
+from scanner3d.feature_search import unavailable_reason as search_unavailable_reason
+from scanner3d.feature_search import view_cloud
 from scanner3d.geometry import Point, Rigid, spanned_dimensions
 from scanner3d.icp_plane import icp_point_to_plane
 from scanner3d.multiview import (
@@ -475,6 +511,23 @@ AGREEMENT_RESIDUAL_MULTIPLE: Final = 2.0 * LOCAL_RESIDUAL_MULTIPLE
 #: fallback placed the frame, and all three references agreed again afterwards.
 AGREEMENT_CLUSTER_MARGIN: Final = AMBIGUITY_MARGIN
 
+#: How many times worse the tracker's contested adjacent placement must fit than
+#: the pairwise feature search's best before the search's answer is acted on
+#: (:meth:`IncrementalTracker._check_adjacent`). Both are scored by the search's
+#: own misfit (:func:`scanner3d.feature_search.misfit`), the tracker's where it
+#: stands, unsettled.
+#:
+#: Not the 1.15 ranking margin, because this overrides an ACCEPTED placement
+#: rather than ranking candidates. Measured 2026-10-15 over 13 captures, judged
+#: by re-fitting overlapping non-neighbour frame pairs: the two wrong placements
+#: of ``20260928-150210``'s Resume were 2.5-3.0x and 5.6x worse, and the one
+#: change that improved ``20260908-045034`` 2.19x; every change at 1.16-1.92x
+#: (11 of them, in five captures, both fits poor at misfits 1.4-3.7) improved
+#: nothing the judge could see, and one at 1.25x refused frame 12 of
+#: ``20260930-160546``'s second piece and lost the nine consistent frames after
+#: it.
+ADJACENT_CHECK_MARGIN: Final = 2.0
+
 #: Rotation and distance below which the scanner counts as not having moved.
 #: A keyframe is never taken from a frame inside this band, which is what stops
 #: a scanner left pointing at one spot from filling the keyframe set with twelve
@@ -713,6 +766,9 @@ PRIOR_SEED: Final = "motion_prior"
 PREDICTED_SEED: Final = "predicted"
 COARSE_SEED: Final = "coarse_search"
 RECOVERED_SEED: Final = "recovered_placement"
+#: The adjacent refinement started from the pairwise feature search's placement
+#: (:meth:`IncrementalTracker._check_adjacent`).
+FEATURE_SEED: Final = "features"
 
 #: The two gates this decision adds on top of the shared alignment vocabulary,
 #: named so a caller can tell WHICH of them a candidate failed without parsing a
@@ -721,6 +777,20 @@ RECOVERED_SEED: Final = "recovered_placement"
 #: implausible, and no starting pose can change where the last accepted frame is.
 OVERLAP_GATE: Final = "overlap"
 TRAVEL_GATE: Final = "travel"
+#: The adjacent candidate a pairwise feature search placed decisively elsewhere
+#: and whose own placement there the travel gate refused.
+ADJACENT_CHECK_GATE: Final = "adjacent_check"
+
+#: What :meth:`IncrementalTracker._check_adjacent` concluded, one word each.
+#: AGREES: the search's best is the tracker's placement. INDECISIVE: it is
+#: elsewhere, but not decisively better. NOT_CREDIBLE: decisively better on the
+#: search's measure, but the adjacent refinement started there failed the fit's
+#: own gates. REPLACED and REFUSED: acted on, as the module docstring says.
+CHECK_AGREES: Final = "agrees"
+CHECK_INDECISIVE: Final = "indecisive"
+CHECK_NOT_CREDIBLE: Final = "not credible"
+CHECK_REPLACED: Final = "replaced"
+CHECK_REFUSED: Final = "refused"
 
 RECOVERY_LIMITATIONS: Final = (
     "A bounded coarse recovery improves the STARTING POSE a refinement is run from. It does "
@@ -893,6 +963,12 @@ class TrackingPolicy:
     recovery_hypotheses: int = RECOVERY_HYPOTHESES
     recovery_ambiguity_margin: float = RECOVERY_AMBIGUITY_MARGIN
     recovery_coarse_distance_multiple: float = RECOVERY_COARSE_DISTANCE_MULTIPLE
+    #: Whether a contested adjacent placement is checked against a pairwise
+    #: feature search of the same two frames (:meth:`IncrementalTracker._check_adjacent`).
+    #: Runs only on the scipy backend the search needs; elsewhere nothing is
+    #: checked and nothing changes. Off for :data:`ADJACENT_ONLY_POLICY`, whose
+    #: every decision is the adjacent reference alone.
+    adjacent_check: bool = True
 
     def __post_init__(self) -> None:
         """Refuse a policy whose own bounds do not hold, before one is ever used.
@@ -1115,13 +1191,19 @@ class TrackingPolicy:
         """The ceiling on ICP solves the ORDINARY decision for one frame can cost.
 
         One more than :attr:`ordinary_candidates` while ``motion_prior`` is on,
-        and the difference is a CEILING rather than a cost. The adjacent retry
+        plus :attr:`max_check_solves`, and the difference is a CEILING rather than
+        a cost. The adjacent retry
         runs only where the identity-seeded attempt produced no accepted
         candidate, so a frame every reference places at the first attempt still
         pays exactly the references it is judged by - which is what a long
         capture pays on almost every frame.
         """
-        return self.ordinary_candidates + int(self.motion_prior)
+        return self.ordinary_candidates + int(self.motion_prior) + self.max_check_solves
+
+    @property
+    def max_check_solves(self) -> int:
+        """The most ICP solves the adjacent check adds: one refinement, the references re-formed."""
+        return self.ordinary_candidates if self.adjacent_check else 0
 
     @property
     def ordinary_candidates(self) -> int:
@@ -1198,6 +1280,11 @@ class TrackingPolicy:
             "overlap_tolerance": OVERLAP_TOLERANCE_MULTIPLE * NOISE_FLOOR,
             "use_keyframes": self.use_keyframes,
             "use_model": self.use_model,
+            "adjacent_check": {
+                "enabled": self.adjacent_check,
+                "margin": ADJACENT_CHECK_MARGIN,
+                "max_solves": self.max_check_solves,
+            },
             "recovery": {
                 "enabled": self.recovery_enabled,
                 "source_points": self.recovery_source_points,
@@ -1228,7 +1315,7 @@ DEFAULT_POLICY: Final = TrackingPolicy()
 #: What the tentative segment of a relocalization runs under: the same gates,
 #: with the references it does not have switched off.
 ADJACENT_ONLY_POLICY: Final = TrackingPolicy(
-    use_keyframes=False, use_model=False, recovery_enabled=False
+    use_keyframes=False, use_model=False, recovery_enabled=False, adjacent_check=False
 )
 
 
@@ -1827,6 +1914,53 @@ class KeyframeDecision:
 
 
 @dataclass(frozen=True, slots=True)
+class AdjacentCheck:
+    """What a pairwise feature search said about a contested adjacent placement.
+
+    See :meth:`IncrementalTracker._check_adjacent`. ``apart`` is how far the
+    search's best placement and the tracker's put the frame's surface from each
+    other, in depth units, and ``None`` when the search found no placement at
+    all; the two misfits are on the search's own measure
+    (:func:`scanner3d.feature_search.misfit`). ``failed_gates`` and
+    ``refusals`` belong to the adjacent refinement started from the search's
+    placement, and are empty where no such refinement ran.
+    """
+
+    frame: int
+    verdict: str
+    apart: float | None
+    tracker_misfit: float | None
+    search_misfit: float | None
+    search_degrees: float | None
+    failed_gates: tuple[str, ...] = ()
+    refusals: Refusals = ()
+
+    @property
+    def acted(self) -> bool:
+        """Whether the candidates the decision was made from are not the ones first formed."""
+        return self.verdict in (CHECK_REPLACED, CHECK_REFUSED)
+
+    def as_dict(self) -> dict[str, object]:
+        return {
+            "frame": self.frame,
+            "verdict": self.verdict,
+            "apart": None if self.apart is None else _json_number(self.apart),
+            "tracker_misfit": (
+                None if self.tracker_misfit is None else _json_number(self.tracker_misfit)
+            ),
+            "search_misfit": (
+                None if self.search_misfit is None else _json_number(self.search_misfit)
+            ),
+            "search_degrees": (
+                None if self.search_degrees is None else _json_number(self.search_degrees)
+            ),
+            "margin": ADJACENT_CHECK_MARGIN,
+            "failed_gates": list(self.failed_gates),
+            "refusals": list(self.refusals),
+        }
+
+
+@dataclass(frozen=True, slots=True)
 class TrackDecision:
     """Where one offered frame went, or why nowhere.
 
@@ -1877,6 +2011,11 @@ class TrackDecision:
     #: code.
     recovery: RecoveryEvidence | None = None
     limitations: tuple[str, ...] = LIMITATIONS
+    #: Present when the decision was contested and a pairwise feature search
+    #: checked the adjacent answer (:meth:`IncrementalTracker._check_adjacent`),
+    #: whatever it concluded. ``None`` on an uncontested decision and wherever
+    #: the search cannot run, which is the ordinary case.
+    adjacent_check: AdjacentCheck | None = None
 
     @property
     def best(self) -> TrackCandidate | None:
@@ -1953,7 +2092,7 @@ class TrackDecision:
         return line
 
     def as_dict(self) -> dict[str, object]:
-        return {
+        record: dict[str, object] = {
             "schema_version": SCHEMA_VERSION,
             "frame": self.frame,
             "accepted": self.accepted,
@@ -1972,6 +2111,11 @@ class TrackDecision:
             "recovery": None if self.recovery is None else self.recovery.as_dict(),
             "limitations": list(self.limitations),
         }
+        # Only where a check ran, so a record from a capture that never reached
+        # one reads exactly as it did before the check existed.
+        if self.adjacent_check is not None:
+            record["adjacent_check"] = self.adjacent_check.as_dict()
+        return record
 
 
 @dataclass(slots=True)
@@ -2067,6 +2211,9 @@ class IncrementalTracker:
         #: :attr:`RecoveryWork.icp_solves`, so the number in the record is what
         #: the solver was asked to do and not what the policy said it might be.
         self._solves = 0
+        #: Whether contested adjacent placements are checked. The policy asks
+        #: for it; the backend decides whether the feature search can answer.
+        self._checks_adjacent = policy.adjacent_check and search_unavailable_reason(backend) is None
 
     # -- what a caller may read -------------------------------------------
 
@@ -2271,7 +2418,15 @@ class IncrementalTracker:
         self._unformed = []
         source = _sampled(points, self._policy.candidate_source_points)
         candidates = self._candidates(index, source, previous, adjacent_fit)
-        return self._decide(index, points, source, previous, candidates)
+        check: AdjacentCheck | None = None
+        if self._checks_adjacent:
+            checked = self._check_adjacent(index, points, source, previous, candidates)
+            if checked is not None:
+                check, candidates = checked
+        decision = self._decide(index, points, source, previous, candidates)
+        if check is None:
+            return decision
+        return replace(decision, adjacent_check=check)
 
     # -- forming candidates ------------------------------------------------
 
@@ -2322,7 +2477,18 @@ class IncrementalTracker:
         predicted = previous.pose if prior is None else previous.pose.compose(prior)
         if adjacent is not None and adjacent.edge.accepted:
             predicted = adjacent.pose
+        candidates.extend(self._references(index, source, previous, predicted))
+        return tuple(candidates)
 
+    def _references(
+        self,
+        index: int,
+        source: tuple[Point, ...],
+        previous: _Accepted,
+        predicted: Rigid,
+    ) -> list[TrackCandidate]:
+        """The keyframe and model candidates, each refinement seeded from ``predicted``."""
+        candidates: list[TrackCandidate] = []
         confirming: set[int] = {previous.index}
         if self._policy.use_keyframes:
             for keyframe in self._selected_keyframes(previous, predicted):
@@ -2371,7 +2537,141 @@ class IncrementalTracker:
                 )
                 if candidate is not None:
                     candidates.append(candidate)
-        return tuple(candidates)
+        return candidates
+
+    def _check_adjacent(
+        self,
+        index: int,
+        points: tuple[Point, ...],
+        source: tuple[Point, ...],
+        previous: _Accepted,
+        candidates: tuple[TrackCandidate, ...],
+    ) -> tuple[AdjacentCheck, tuple[TrackCandidate, ...]] | None:
+        """A contested adjacent placement checked by a seedless search; ``None`` if uncontested.
+
+        Contested: the adjacent candidate cleared its gates and is either the
+        only one that did or one of survivors that disagree. Those are the two
+        shapes a wrong adjacent answer takes - alone, or followed by the
+        references seeded from it and outvoting the one that was not - and an
+        uncontested decision is never searched, so an ordinary frame pays
+        nothing.
+
+        The search places the whole offered frame on the previous frame's
+        retained cloud from local shape alone, so unlike every refinement here
+        it cannot inherit the adjacent solve's basin. Its best placement is acted
+        on only when it is elsewhere (beyond the agreement gate), the tracker's
+        placement fits :data:`ADJACENT_CHECK_MARGIN` times worse on the search's
+        measure, and the adjacent refinement started there clears the fit's own
+        gates - a search answer that does not survive refinement is not
+        evidence. Returns the record and the candidates to decide from: the
+        same ones unless it acted.
+
+        Deterministic, as the tracker is: the search's random draws come from a
+        fixed seed (:data:`scanner3d.feature_search.RANSAC_SEED`).
+
+        At most :attr:`TrackingPolicy.max_check_solves` ICP solves: the one
+        refinement, then the keyframe and model references formed again.
+        """
+        adjacent = next((c for c in candidates if c.origin == ADJACENT_ORIGIN and c.accepted), None)
+        reference = previous.cloud
+        if adjacent is None or reference is None:
+            return None
+        gate = AGREEMENT_RESIDUAL_MULTIPLE * NOISE_FLOOR
+        survivors = [c for c in candidates if c.accepted]
+        if len(survivors) > 1 and not _disagreements(survivors, source, gate):
+            return None
+
+        identity = Rigid.identity()
+        segment = view_cloud([points], [identity])
+        model = view_cloud([reference], [identity])
+        found = feature_search(segment, model)
+        tracker_misfit = search_misfit(
+            segment, model, previous.pose.inverse().compose(adjacent.pose)
+        )
+        best = found.placements[0] if found.placements else None
+        if best is None:
+            return (
+                AdjacentCheck(index, CHECK_INDECISIVE, None, tracker_misfit, None, None),
+                candidates,
+            )
+        apart = _disagreement(previous.pose.compose(best.transform), adjacent.pose, source)
+        degrees = math.degrees(best.transform.rotation_angle)
+
+        def record(
+            verdict: str, refit: TrackCandidate | None = None, refusals: Refusals = ()
+        ) -> AdjacentCheck:
+            return AdjacentCheck(
+                frame=index,
+                verdict=verdict,
+                apart=apart,
+                tracker_misfit=tracker_misfit,
+                search_misfit=best.misfit,
+                search_degrees=degrees,
+                failed_gates=() if refit is None else refit.failed_gates,
+                refusals=refusals if refit is None else refit.refusals,
+            )
+
+        if apart <= gate:
+            return record(CHECK_AGREES), candidates
+        if tracker_misfit < ADJACENT_CHECK_MARGIN * best.misfit:
+            return record(CHECK_INDECISIVE), candidates
+
+        # The check's own unformed solve is not one of this frame's candidates,
+        # so it must not reach the refusal that names them.
+        unformed = len(self._unformed)
+        fit = self._fit(source, reference, best.transform)
+        if fit is None:
+            reasons = tuple(self._unformed[unformed:])
+            del self._unformed[unformed:]
+            return record(CHECK_NOT_CREDIBLE, refusals=reasons), candidates
+        refit = self._judge(
+            index,
+            origin=ADJACENT_ORIGIN,
+            fit=fit,
+            source=source,
+            reference=reference,
+            reference_frames=(previous.index,),
+            pose=previous.pose.compose(fit.transform),
+            previous=previous,
+            seed=FEATURE_SEED,
+        )
+        # Edge refusals - matched, used, residual - are not in failed_gates, so
+        # "only travel failed" has to be read off the edge as well. A refinement
+        # that slid back to the adjacent answer says nothing new either.
+        credible = (
+            refit.edge.accepted
+            and set(refit.failed_gates) <= {TRAVEL_GATE}
+            and _disagreement(refit.pose, adjacent.pose, source) > gate
+        )
+        if not credible:
+            return record(CHECK_NOT_CREDIBLE, refit), candidates
+        if refit.accepted:
+            return record(CHECK_REPLACED, refit), (
+                refit,
+                *self._references(index, source, previous, refit.pose),
+            )
+        # Placed decisively elsewhere, and that placement is a jump: the frame
+        # has no adjacent answer to stand behind. The other references are
+        # formed again from the motion prediction rather than from the adjacent
+        # answer they were seeded from.
+        prior = self._offer_prior
+        predicted = previous.pose if prior is None else previous.pose.compose(prior)
+        refused = replace(
+            adjacent,
+            accepted=False,
+            refusals=(
+                f"a pairwise feature search of this frame and the previous one places it "
+                f"{apart:.3f} from the adjacent placement and fits "
+                f"{tracker_misfit / best.misfit:.2f}x better there, past the "
+                f"{ADJACENT_CHECK_MARGIN:g}x margin; the adjacent refinement started from it "
+                f"was refused only by travel, so the previous frame cannot place this one.",
+            ),
+            failed_gates=(*adjacent.failed_gates, ADJACENT_CHECK_GATE),
+        )
+        return record(CHECK_REFUSED, refit), (
+            refused,
+            *self._references(index, source, previous, predicted),
+        )
 
     def _motion_prior(self, source: tuple[Point, ...]) -> Rigid | None:
         """Where the last accepted motion says this frame is, or ``None``.
@@ -4279,6 +4579,10 @@ def adjacent_only(policy: TrackingPolicy = DEFAULT_POLICY) -> TrackingPolicy:
     Named rather than constructed inline so the one caller that needs it - the
     tentative segment of a relocalization, which has no accepted model to refer
     to - is visibly running the same gates as everything else with two reference
-    sources absent, not a second looser policy.
+    sources absent, not a second looser policy. The adjacent check is off too:
+    every decision there is the adjacent answer alone, so it would search every
+    frame.
     """
-    return replace(policy, use_keyframes=False, use_model=False, recovery_enabled=False)
+    return replace(
+        policy, use_keyframes=False, use_model=False, recovery_enabled=False, adjacent_check=False
+    )

@@ -117,7 +117,11 @@ def test_capture_publishes_only_current_results_and_closes_helper(
     published = [
         cast(ModelSnapshot, snapshot).aligned for (snapshot,) in window.worker.coverage.emitted
     ]
-    expected = {"normal": [3, 7, 16], "stop": [3], "loss": [3], "error": [3, 9, 13]}
+    # A loss ends the piece, not the scan (since 2026-09-30): the picture of
+    # piece 1 still being built when it was lost (7 frames) is never shown,
+    # and the new piece is shown on its own from its first picture (3 of its
+    # frames) to the capture's last (4).
+    expected = {"normal": [3, 7, 16], "stop": [3], "loss": [3, 3, 4], "error": [3, 9, 13]}
     assert published == expected[ending]
     assert builder.closed and executor.shutdowns == [(False, True)]
 

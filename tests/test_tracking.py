@@ -26,6 +26,7 @@ under conditions where both are given exactly the same data.
 
 from __future__ import annotations
 
+import dataclasses
 import functools
 import json
 import math
@@ -2404,3 +2405,257 @@ def test_a_prediction_is_formed_past_one_gate_but_not_past_three() -> None:
     tracker._offers_since_accepted = 3
     assert tracker._motion_prior(_grid(offset=0.5)) is None
     assert tracking_module.MAX_PRIOR_TRAVEL_MULTIPLE * gate < 3 * 30.0
+
+
+# --- 11. the adjacent check: a contested adjacent answer, searched without a seed ------------
+
+#: Where the adjacent fit handed in puts the frame, relative to the previous one.
+_CHECKED_STEP = _translation(3.0)
+
+
+def _stub_search(monkeypatch: pytest.MonkeyPatch) -> SimpleNamespace:
+    """A feature search whose answer each test states, rather than persuading RANSAC.
+
+    The search itself is :mod:`scanner3d.feature_search`'s to test; what is
+    tested here is what the tracker does with its answer. Set ``best`` (``None``
+    is a search that found no placement, which changes nothing - the answer
+    while a fixture is being built), ``search`` (its misfit) and ``tracker``
+    (the misfit of the tracker's own placement on the same measure). ``runs``
+    counts searches.
+    """
+    answer = SimpleNamespace(best=None, search=1.0, tracker=1.0, runs=0)
+
+    def found(segment: object, model: object) -> object:
+        answer.runs += 1
+        best = answer.best
+        placements = (
+            () if best is None else (SimpleNamespace(transform=best, misfit=answer.search),)
+        )
+        return SimpleNamespace(placements=placements)
+
+    monkeypatch.setattr(tracking_module, "view_cloud", lambda clouds, poses: None)
+    monkeypatch.setattr(tracking_module, "feature_search", found)
+    monkeypatch.setattr(tracking_module, "search_misfit", lambda *args: answer.tracker)
+    return answer
+
+
+def _checked_pair(
+    monkeypatch: pytest.MonkeyPatch, best: Rigid | None, *, search: float, tracker: float
+) -> tuple[IncrementalTracker, SimpleNamespace]:
+    """Two accepted frames a step apart, then the search's answer for the third.
+
+    Adjacent-only with the check switched back on, on the backend the search
+    runs on, so every accepted adjacent answer is the lone survivor and
+    therefore contested.
+    """
+    answer = _stub_search(monkeypatch)
+    checked = IncrementalTracker(backend="scipy", policy=_adjacent_only(adjacent_check=True))
+    assert checked.offer(_grid()).accepted
+    assert checked.offer(_grid(offset=0.5), adjacent_fit=_fit(transform=_CHECKED_STEP)).accepted
+    answer.best, answer.search, answer.tracker, answer.runs = best, search, tracker, 0
+    return checked, answer
+
+
+def test_a_search_that_agrees_with_the_adjacent_answer_changes_nothing(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    tracker, _ = _checked_pair(monkeypatch, _translation(4.0), search=1.0, tracker=9.0)
+    seeds = _recording_solver(monkeypatch, lambda initial: _fit(transform=initial))
+
+    decision = tracker.offer(_grid(offset=1.0), adjacent_fit=_fit(transform=_CHECKED_STEP))
+
+    assert decision.accepted, decision.message()
+    assert decision.pose == _CHECKED_STEP.compose(_CHECKED_STEP)
+    assert decision.adjacent_check is not None
+    assert decision.adjacent_check.verdict == tracking_module.CHECK_AGREES
+    assert decision.adjacent_check.apart == pytest.approx(1.0, abs=1e-6)
+    assert seeds == [], "an answer in the same place is not refined again"
+
+
+def test_a_search_elsewhere_but_not_decisively_better_changes_nothing(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Under :data:`ADJACENT_CHECK_MARGIN` the tracker's answer stands, unrefined."""
+    ratio = tracking_module.ADJACENT_CHECK_MARGIN * 0.9
+    tracker, _ = _checked_pair(monkeypatch, _translation(10.0), search=1.0, tracker=ratio)
+    seeds = _recording_solver(monkeypatch, lambda initial: _fit(transform=initial))
+
+    decision = tracker.offer(_grid(offset=1.0), adjacent_fit=_fit(transform=_CHECKED_STEP))
+
+    assert decision.accepted, decision.message()
+    assert decision.pose == _CHECKED_STEP.compose(_CHECKED_STEP)
+    assert decision.adjacent_check is not None
+    assert decision.adjacent_check.verdict == tracking_module.CHECK_INDECISIVE
+    assert seeds == []
+
+
+@pytest.mark.parametrize(
+    "refit",
+    [
+        pytest.param(_fit(transform=_translation(10.0), rmse=99.0), id="refit-fails-residual"),
+        pytest.param(
+            _fit(transform=_translation(10.0), matched_fraction=0.1), id="refit-unmatched"
+        ),
+        pytest.param(_fit(transform=_CHECKED_STEP), id="refit-slides-back"),
+    ],
+)
+def test_a_decisive_search_answer_that_does_not_survive_refinement_changes_nothing(
+    monkeypatch: pytest.MonkeyPatch, refit: LocalFit
+) -> None:
+    """A search answer the adjacent refinement cannot hold is not evidence against it.
+
+    Including an edge refusal that names no failed gate, which is why
+    credibility is read off the edge as well as off ``failed_gates``.
+    """
+    tracker, _ = _checked_pair(monkeypatch, _translation(10.0), search=1.0, tracker=3.0)
+    seeds = _recording_solver(monkeypatch, lambda initial: refit)
+
+    decision = tracker.offer(_grid(offset=1.0), adjacent_fit=_fit(transform=_CHECKED_STEP))
+
+    assert decision.accepted, decision.message()
+    assert decision.pose == _CHECKED_STEP.compose(_CHECKED_STEP)
+    assert decision.adjacent_check is not None
+    assert decision.adjacent_check.verdict == tracking_module.CHECK_NOT_CREDIBLE
+    assert not decision.adjacent_check.acted
+    assert seeds == [_translation(10.0)]
+
+
+def test_a_decisive_search_answer_that_refines_and_clears_every_gate_replaces_the_adjacent(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The 2026-09-28 delivery 172 failure, as arithmetic: the right minimum, reached."""
+    tracker, _ = _checked_pair(monkeypatch, _translation(10.0), search=1.0, tracker=3.0)
+    seeds = _recording_solver(monkeypatch, lambda initial: _fit(transform=initial))
+
+    decision = tracker.offer(_grid(offset=1.0), adjacent_fit=_fit(transform=_CHECKED_STEP))
+
+    assert decision.accepted, decision.message()
+    assert decision.pose == _CHECKED_STEP.compose(_translation(10.0))
+    assert decision.origin == ADJACENT_ORIGIN
+    assert decision.best is not None
+    assert decision.best.seed == tracking_module.FEATURE_SEED
+    assert decision.adjacent_check is not None
+    assert decision.adjacent_check.verdict == tracking_module.CHECK_REPLACED
+    assert seeds == [_translation(10.0)]
+    record = decision.as_dict()
+    assert record["adjacent_check"]["verdict"] == "replaced"  # type: ignore[index]
+    json.dumps(record, allow_nan=False)
+
+
+def test_a_decisive_search_answer_that_only_travel_refuses_refuses_the_adjacent(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Placed decisively elsewhere, and that is a jump: the frame is thrown out."""
+    tracker, _ = _checked_pair(monkeypatch, _translation(30.0), search=1.0, tracker=3.0)
+    before = _state(tracker)
+    _recording_solver(monkeypatch, lambda initial: _fit(transform=initial))
+
+    decision = tracker.offer(_grid(offset=1.0), adjacent_fit=_fit(transform=_CHECKED_STEP))
+
+    assert not decision.accepted
+    assert _state(tracker) == before
+    (adjacent,) = [c for c in decision.candidates if c.origin == ADJACENT_ORIGIN]
+    assert adjacent.pose == _CHECKED_STEP.compose(_CHECKED_STEP), "the refused answer is named"
+    assert tracking_module.ADJACENT_CHECK_GATE in adjacent.failed_gates
+    assert any("feature search" in refusal for refusal in decision.refusals)
+    assert decision.adjacent_check is not None
+    assert decision.adjacent_check.verdict == tracking_module.CHECK_REFUSED
+    assert decision.adjacent_check.failed_gates == (TRAVEL_GATE,)
+
+
+def test_a_search_with_no_placement_at_all_changes_nothing(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    tracker, _ = _checked_pair(monkeypatch, None, search=1.0, tracker=3.0)
+
+    decision = tracker.offer(_grid(offset=1.0), adjacent_fit=_fit(transform=_CHECKED_STEP))
+
+    assert decision.accepted, decision.message()
+    assert decision.adjacent_check is not None
+    assert decision.adjacent_check.verdict == tracking_module.CHECK_INDECISIVE
+    assert decision.adjacent_check.apart is None
+    json.dumps(decision.as_dict(), allow_nan=False)
+
+
+def test_only_a_contested_decision_is_searched(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Survivors that agree are not searched; survivors that disagree, or one alone, are."""
+    tracker, answer = _checked_pair(monkeypatch, _translation(1.0), search=1.0, tracker=1.0)
+    previous = tracker._accepted[-1]
+    source = _grid(offset=1.0)
+    near = previous.pose.compose(_translation(1.0))
+    far = previous.pose.compose(_translation(10.0))
+
+    agreeing = (_candidate_at(ADJACENT_ORIGIN, near), _candidate_at(MODEL_ORIGIN, near))
+    assert tracker._check_adjacent(2, source, source, previous, agreeing) is None
+    assert answer.runs == 0
+
+    disagreeing = (_candidate_at(ADJACENT_ORIGIN, near), _candidate_at(MODEL_ORIGIN, far))
+    assert tracker._check_adjacent(2, source, source, previous, disagreeing) is not None
+    alone = (_candidate_at(ADJACENT_ORIGIN, near),)
+    assert tracker._check_adjacent(2, source, source, previous, alone) is not None
+    assert answer.runs == 2
+
+    refused = (
+        dataclasses.replace(_candidate_at(ADJACENT_ORIGIN, near), accepted=False),
+        _candidate_at(MODEL_ORIGIN, far),
+    )
+    assert tracker._check_adjacent(2, source, source, previous, refused) is None
+
+
+def test_the_check_never_runs_where_the_search_cannot_or_the_policy_says_not(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The pure-python backend, and the adjacent-only policy the tentative chain runs."""
+
+    def never(*args: object) -> object:
+        raise AssertionError("the feature search ran")
+
+    monkeypatch.setattr(tracking_module, "feature_search", never)
+    for tracker in (
+        IncrementalTracker(policy=_adjacent_only(adjacent_check=True)),
+        IncrementalTracker(backend="scipy", policy=ADJACENT_ONLY_POLICY),
+    ):
+        assert tracker.offer(_grid()).accepted
+        decision = tracker.offer(_grid(offset=0.5), adjacent_fit=_fit())
+        assert decision.accepted
+        assert decision.adjacent_check is None
+        assert "adjacent_check" not in decision.as_dict()
+
+
+def test_the_check_is_inside_the_policy_bound_on_solves() -> None:
+    """One refinement and the references formed again: the ordinary references once more."""
+    policy = TrackingPolicy()
+    assert policy.max_check_solves == policy.ordinary_candidates
+    assert policy.max_candidates == (2 * policy.ordinary_candidates + int(policy.motion_prior))
+    assert ADJACENT_ONLY_POLICY.max_check_solves == 0
+    assert policy.as_dict()["adjacent_check"] == {
+        "enabled": True,
+        "margin": tracking_module.ADJACENT_CHECK_MARGIN,
+        "max_solves": policy.ordinary_candidates,
+    }
+
+
+def test_a_replacement_with_every_reference_formed_again_stays_inside_the_bound(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Counted, not argued, on the full policy: keyframe and model refused at the
+    adjacent answer, the search places it elsewhere, and everything is re-formed."""
+    answer = _stub_search(monkeypatch)
+    tracker = IncrementalTracker(backend="scipy")
+    assert tracker.offer(_grid()).accepted
+    for offset in (0.5, 1.0, 1.5):
+        assert tracker.offer(_grid(offset=offset), adjacent_fit=_fit()).accepted
+    elsewhere = _translation(10.0)
+    answer.best, answer.tracker = elsewhere, 3.0
+    seeds = _recording_solver(
+        monkeypatch,
+        lambda initial: _fit(transform=initial) if initial == elsewhere else _fit(rmse=99.0),
+    )
+
+    decision = tracker.offer(_grid(offset=2.0), adjacent_fit=_fit())
+
+    assert decision.adjacent_check is not None
+    assert decision.adjacent_check.verdict == tracking_module.CHECK_REPLACED
+    assert decision.accepted, decision.message()
+    assert len(seeds) <= tracker.policy.max_candidates
+    assert seeds.count(elsewhere) > 1, "the references were formed again from the new answer"

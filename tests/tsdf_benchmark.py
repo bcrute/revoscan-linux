@@ -536,6 +536,9 @@ def real_capture(directory: Path, *, stride: int, backend: str, workers: int) ->
     )
     registration_seconds = time.perf_counter() - started
     poses = list(registration.poses)
+    # The frames the poses belong to: a frame the registration left out has none.
+    clouds = [clouds[index] for index in registration.positions]
+    raw_frames = [raw_frames[index] for index in registration.positions]
 
     # The volume is derived from the registered cloud's own extent, in the
     # poses' own frame - not the presentation frame the export rotates into,

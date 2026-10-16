@@ -398,8 +398,9 @@ def fuse(
     *,
     deprojection: tuple[IntrinsicsRecord, float],
     no_turntable: bool = False,
-) -> tuple[np.ndarray, list[bytes], list[Rigid]]:
-    """Register the capture: its points in one frame, its raw frames, its poses. READ-ONLY.
+    no_joint_refinement: bool = False,
+) -> tuple[np.ndarray, list[bytes], list[Rigid], list[int]]:
+    """Register the capture: its points in one frame, raw frames, poses, positions. READ-ONLY.
 
     ``band`` is the :class:`scanner3d.preparation.DepthBand` the preparation
     clips to, and ``deprojection`` the intrinsics and depth scale every point
@@ -408,6 +409,11 @@ def fuse(
     beside the cloud because the coherence check needs the images and the
     placement seed needs the orbit; both were thrown away before, and the
     numbers were wrong.
+
+    Only the frames the registration PLACED come back - their raw frames,
+    their poses, and their positions in the capture - and only they are
+    fused. A frame the frame-by-frame registration could not place has no
+    pose and is used by nothing here.
     """
     _src()
     from scanner3d.pipeline import reconstruct_sweep
@@ -450,11 +456,25 @@ def fuse(
         else:
             print(turntable.statement(), file=sys.stderr)
             poses = list(turntable.poses)
+    positions = list(range(len(frames)))
     if poses is None:
-        result = reconstruct_sweep(clouds, workers=workers, backend="auto")
+        result = reconstruct_sweep(
+            clouds,
+            workers=workers,
+            backend="auto",
+            joint_refinement=not no_joint_refinement,
+            on_progress=lambda line: print(line, file=sys.stderr),
+        )
         poses = list(result.poses)
+        positions = list(result.positions)
+        if result.dropped:
+            print(result.placement_statement(), file=sys.stderr)
+        if result.joint_refinement is not None:
+            print(result.joint_refinement.statement(), file=sys.stderr)
+    clouds = [clouds[index] for index in positions]
+    raws = [raws[index] for index in positions]
     scan = np.array([p for c, t in zip(clouds, poses, strict=True) for p in t.apply_all(c)])
-    return scan, raws, poses
+    return scan, raws, poses, positions
 
 
 def _frame_about(up: np.ndarray) -> np.ndarray:
@@ -676,6 +696,13 @@ def main(argv: list[str] | None = None) -> int:
         help="register frame by frame even when the frames prove a full turn",
     )
     parser.add_argument(
+        "--no-joint-refinement",
+        action="store_true",
+        help="leave a frame-by-frame registration as its pose graph returns it, without the "
+        "joint refinement of every pose (scanner3d.joint_refinement) the product applies by "
+        "default. Run both to see what the refinement is worth on the CAD",
+    )
+    parser.add_argument(
         "--no-metric-correction",
         action="store_true",
         help="deproject with the factory intrinsics and depth scale unmodified, without "
@@ -744,11 +771,16 @@ def main(argv: list[str] | None = None) -> int:
         scan = np.load(args.cache)
         print(f"fused cloud from {args.cache} ({len(scan)} points)", file=sys.stderr)
         if pose_cache is not None and pose_cache.exists():
+            entries = json.loads(pose_cache.read_text())
             poses = [
-                Rigid.of(tuple(map(tuple, p["rotation"])), tuple(p["translation"]))
-                for p in json.loads(pose_cache.read_text())
+                Rigid.of(tuple(map(tuple, p["rotation"])), tuple(p["translation"])) for p in entries
             ]
             raws = [f.read_bytes() for f in sorted(args.capture.glob("frame_*.raw"))]
+            # Each pose names its frame, so a frame the registration left out
+            # cannot shift the others; a cache written before that holds one
+            # pose per frame, in order.
+            if all("frame" in p and 0 <= p["frame"] < len(raws) for p in entries):
+                raws = [raws[p["frame"]] for p in entries]
             if len(raws) != len(poses):
                 print(f"{pose_cache} does not match the capture's frames; ignored", file=sys.stderr)
                 raws = poses = None
@@ -759,16 +791,22 @@ def main(argv: list[str] | None = None) -> int:
                 file=sys.stderr,
             )
     else:
-        scan, raws, poses = fuse(
+        scan, raws, poses, positions = fuse(
             args.capture,
             args.workers,
             band,
             deprojection=(intrinsics, depth_scale),
             no_turntable=args.no_turntable,
+            no_joint_refinement=args.no_joint_refinement,
         )
         if args.cache is not None and pose_cache is not None:
             np.save(args.cache, scan)
-            pose_cache.write_text(json.dumps([p.as_dict() for p in poses]) + "\n")
+            pose_cache.write_text(
+                json.dumps(
+                    [{"frame": i, **p.as_dict()} for i, p in zip(positions, poses, strict=True)]
+                )
+                + "\n"
+            )
 
     coherence = None
     if raws is not None and poses is not None:

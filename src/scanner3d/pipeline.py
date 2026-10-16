@@ -40,6 +40,22 @@ viewpoint it already occupied, there is nothing to correct the chain against and
 this reports that plainly rather than pretending. Coming back around to where
 you started is a capture decision, not something software can supply.
 
+Frames that cannot be placed are left out
+-----------------------------------------
+A frame the tracker refuses - its references disagree, none could be formed,
+it carries no usable geometry - is DROPPED, as the live capture drops it: no
+pose is estimated, interpolated or copied for it, and nothing downstream sees
+it. The following frames are still offered, and each is placed only if the
+tracker's own gates accept it against the adjacent placed frame, a keyframe or
+the accepted model. The result names every dropped frame with the tracker's
+refusal and its full evidence (:class:`DroppedFrame`), carries the positions of
+the frames its poses belong to (:attr:`SweepReconstruction.placed`), and a
+sweep is refused only when fewer than :data:`MIN_PLACED_FRAMES` frames could be
+placed at all. On the hand-carried capture that prompted this (2026-08-28
+10:59), frame 34, whose references put it 5.9 mm apart, used to refuse the whole
+sweep; the sweep now places 129 of its 176 frames and leaves out 47 - 17
+scattered through it, and the last 30, after the scanner lost the scene.
+
 No physical unit is implied. Distances are in whatever the depth scale produced.
 """
 
@@ -47,7 +63,7 @@ from __future__ import annotations
 
 import math
 from collections import Counter
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Final
 
@@ -65,6 +81,7 @@ if TYPE_CHECKING:  # pragma: no cover - imported for types only
     # they import it and this module cannot import them back at module scope.
     # The one runtime use is a local import inside :func:`reconstruct_sweep`;
     # everything else here is a type.
+    from scanner3d.joint_refinement import JointRefinement
     from scanner3d.relocalize import LocalFit
 
 SCHEMA_VERSION: Final = 1
@@ -87,6 +104,20 @@ MIN_CLOSURES_TO_SPLIT: Final = 4
 #: expressed as a multiple of it, because that is the quantity that makes them
 #: portable to another scanner rather than to this one alone.
 NOISE_FLOOR: Final = 0.65
+
+#: Fewest placed frames a sweep is reconstructed from. Frames the tracker
+#: refuses are left out; below this, nothing usable is left and the sweep is
+#: refused (:class:`SweepFrameUnplaceable`).
+MIN_PLACED_FRAMES: Final = 3
+
+#: Dropped frames named individually in a sentence; the record lists them all.
+DROPPED_NAMED: Final = 20
+
+#: The failure type of a frame at a relocalization bridge whose predecessor was
+#: itself dropped. The bridge's recorded transform relates the two frames, so
+#: with no pose for the first it places nothing, and the pair is never fitted
+#: across a reposition.
+BRIDGE_PREDECESSOR_DROPPED_TYPE: Final = "bridge_predecessor_not_placed"
 
 #: How often the pairwise alignment reports its count: every this many pairs
 #: and at the last one, on both the serial and the parallel path, so that a
@@ -176,24 +207,58 @@ class PipelineNotAllowed(ScannerError):
     status = DoctorStatus.UNSUPPORTED_MODE
 
 
-class SweepFrameUnplaceable(PipelineNotAllowed):
-    """One frame of the sweep could not be placed, so the sweep is refused.
+@dataclass(frozen=True, slots=True)
+class DroppedFrame:
+    """A frame the tracker could not place, and why. It is left out, never estimated.
 
-    A missing pose cannot be quietly skipped and must not be manufactured. A
-    skipped frame silently renumbers everything after it, and a manufactured one
-    - the previous pose repeated, an interpolation between neighbours - produces
-    a chain that looks complete and is wrong exactly where the evidence ran out.
-    So the reconstruction refuses, naming the frame and carrying the complete
-    placement evidence for it in :attr:`decision`.
+    A missing pose must not be manufactured - the previous pose repeated, an
+    interpolation between neighbours - because that produces a chain that looks
+    complete and is wrong exactly where the evidence ran out. So the frame is
+    dropped, and this is the record of it: its position in the sweep as
+    offered, the tracker's failure type and one-line refusal, and ``decision``,
+    the full :meth:`~scanner3d.tracking.TrackDecision.as_dict` record - every
+    candidate tried, every gate and every measurement, the evidence the old
+    whole-sweep refusal carried. ``decision`` is None only for a frame at a
+    relocalization bridge whose predecessor was dropped: no placement was
+    attempted for it (see :data:`BRIDGE_PREDECESSOR_DROPPED_TYPE`).
     """
 
-    def __init__(self, frame: int, decision: object, message: str) -> None:
+    frame: int
+    failure_type: str
+    message: str
+    decision: Mapping[str, object] | None = None
+
+    def as_dict(self) -> dict[str, object]:
+        return {
+            "frame": self.frame,
+            "failure_type": self.failure_type,
+            "message": self.message,
+            "decision": None if self.decision is None else dict(self.decision),
+        }
+
+
+class SweepFrameUnplaceable(PipelineNotAllowed):
+    """Too few of the sweep's frames could be placed to reconstruct anything.
+
+    Frames the tracker refuses are dropped (:class:`DroppedFrame`) and the rest
+    are reconstructed; this is raised only when fewer than
+    :data:`MIN_PLACED_FRAMES` frames are left, which includes a sweep where no
+    frame could even anchor it. :attr:`dropped` carries every refusal with its
+    evidence; :attr:`frame` and :attr:`decision` are the first one's.
+    """
+
+    def __init__(
+        self, dropped: Sequence[DroppedFrame], placed: Sequence[int], message: str
+    ) -> None:
         super().__init__(message)
-        #: Position in the sweep of the frame that could not be placed.
-        self.frame = frame
-        #: The full :meth:`~scanner3d.tracking.TrackDecision.as_dict` record for
-        #: it: every candidate tried, every gate, and every measurement.
-        self.decision = decision
+        #: Every frame that could not be placed, in sweep order.
+        self.dropped = tuple(dropped)
+        #: Positions in the sweep of the frames that were placed.
+        self.placed = tuple(placed)
+        #: Position of the first frame that could not be placed, and its
+        #: tracker record: every candidate tried, every gate and measurement.
+        self.frame = self.dropped[0].frame if self.dropped else None
+        self.decision = self.dropped[0].decision if self.dropped else None
 
 
 @dataclass(frozen=True, slots=True)
@@ -226,7 +291,14 @@ class ClosureScore:
 
 @dataclass(frozen=True, slots=True)
 class SweepReconstruction:
-    """Poses for one sweep, and what the evidence says about them."""
+    """Poses for one sweep, and what the evidence says about them.
+
+    ``poses`` are for the PLACED frames only, one each, in sweep order;
+    :attr:`positions` says which frame of the sweep each belongs to, and
+    ``frames`` counts every frame offered. A consumer pairing poses with
+    clouds or raw frames takes the placed subset through :attr:`positions`,
+    never by assuming one pose per frame.
+    """
 
     poses: tuple[Rigid, ...]
     frames: int
@@ -248,6 +320,43 @@ class SweepReconstruction:
     #: the live capture and this path share that policy and a reader comparing
     #: the two has to be able to see it rather than assume it.
     tracking: Mapping[str, object] | None = None
+    #: Positions in the sweep of the frames ``poses`` place, ascending, one per
+    #: pose. None means every frame, in order - what a registration that places
+    #: every frame, like the turntable model, need not spell out.
+    placed: tuple[int, ...] | None = None
+    #: The frames the tracker could not place, which nothing here uses.
+    dropped: tuple[DroppedFrame, ...] = ()
+    #: What the last stage (:mod:`scanner3d.joint_refinement`) did, or why not.
+    #: None for a registration made without it.
+    joint_refinement: JointRefinement | None = None
+    #: For a capture scanned in pieces (:mod:`scanner3d.pieces`), what became
+    #: of each piece: the anchor, joined live, joined offline, or left out, with
+    #: its evidence. Empty for a sweep, and then absent from :meth:`as_dict`.
+    pieces: tuple[Mapping[str, object], ...] = ()
+
+    @property
+    def positions(self) -> tuple[int, ...]:
+        """The position in the sweep of each pose's frame, one per pose."""
+        return self.placed if self.placed is not None else tuple(range(len(self.poses)))
+
+    @property
+    def placed_frames(self) -> int:
+        return len(self.poses)
+
+    def placement_statement(self) -> str:
+        """How many frames were placed, and which were left out."""
+        if not self.dropped:
+            return f"placed all {self.frames} frames"
+        named = ", ".join(str(item.frame) for item in self.dropped[:DROPPED_NAMED])
+        more = (
+            f" and {len(self.dropped) - DROPPED_NAMED} more"
+            if len(self.dropped) > DROPPED_NAMED
+            else ""
+        )
+        return (
+            f"placed {self.placed_frames} of {self.frames} frames; {len(self.dropped)} could not "
+            f"be placed and were left out: {named}{more}"
+        )
 
     @property
     def improvement_factor(self) -> float | None:
@@ -275,6 +384,15 @@ class SweepReconstruction:
             payload["relocalization_bridges"] = list(self.bridges)
         if self.tracking is not None:
             payload["tracking"] = dict(self.tracking)
+        if self.dropped:
+            # Only when a frame was left out, so a sweep that placed every
+            # frame produces the record it always did.
+            payload["placed_frames"] = list(self.positions)
+            payload["dropped_frames"] = [item.as_dict() for item in self.dropped]
+        if self.joint_refinement is not None:
+            payload["joint_refinement"] = self.joint_refinement.as_dict()
+        if self.pieces:
+            payload["pieces"] = [dict(piece) for piece in self.pieces]
         return payload
 
 
@@ -323,6 +441,10 @@ def _fit_pair(job: tuple[_PairSettings, Sequence[Point], Sequence[Point]]) -> Lo
     from scanner3d.tracking import convergence_tolerance
 
     settings, source, target = job
+    if not source or not target:
+        # A frame with no usable points - the object out of view, an empty
+        # depth frame - has no pair to fit, and the tracker refuses it anyway.
+        return None
     tolerance = convergence_tolerance(target, fraction=settings.convergence_noise_fraction)
     try:
         if settings.point_to_plane:
@@ -406,6 +528,45 @@ def _bridge_limitations(boundaries: dict[int, BridgeBoundary]) -> tuple[str, ...
     return tuple(limitations)
 
 
+def _dropped_limitations(dropped: Sequence[DroppedFrame], frames: int) -> tuple[str, ...]:
+    """What a reader has to be told about frames that were left out.
+
+    First in the list, with the bridges, because it changes what every number
+    after it describes: fewer frames than were captured.
+    """
+    if not dropped:
+        return ()
+    named = "; ".join(f"{item.frame} ({item.failure_type})" for item in dropped[:DROPPED_NAMED]) + (
+        f"; and {len(dropped) - DROPPED_NAMED} more" if len(dropped) > DROPPED_NAMED else ""
+    )
+    return (
+        f"LEFT OUT {len(dropped)} of {frames} frames, which the tracker could not place: "
+        f"{named}. No pose was estimated, interpolated or copied for them, and everything "
+        f"here - revisits, the pose graph, the joint refinement, and whatever fuses or "
+        f"exports these poses - uses the {frames - len(dropped)} placed frames only. Frame "
+        "numbers are positions in the sweep as offered; each refusal and its evidence is "
+        "in the record.",
+    )
+
+
+def _refine_jointly(
+    clouds: Sequence[Sequence[Point]],
+    poses: Sequence[Rigid],
+    *,
+    enabled: bool,
+    backend: str,
+    report: Callable[[str], None],
+) -> tuple[tuple[Rigid, ...], JointRefinement]:
+    """The last stage: every pose refined together, adopted only on held-out evidence."""
+    from scanner3d.joint_refinement import refine_poses, skipped
+
+    if not enabled:
+        reason = "it was not requested"
+        report(f"joint refinement not run: {reason}")
+        return tuple(poses), skipped(reason, len(clouds))
+    return refine_poses(clouds, poses, backend=backend, on_progress=report)
+
+
 def _score(poses: Sequence[Rigid], held: Sequence[PoseEdge], used: int) -> ClosureScore:
     errors = sorted(r.rotation_error_radians for r in edge_residuals(poses, held))
     return ClosureScore(
@@ -430,6 +591,7 @@ def reconstruct_sweep(
     max_candidates: int = 60,
     iterations: int = 400,
     bridges: Sequence[BridgeBoundary] | None = None,
+    joint_refinement: bool = True,
     on_progress: object = None,
 ) -> SweepReconstruction:
     """Register one sweep, and score it against evidence it was not given.
@@ -461,6 +623,25 @@ def reconstruct_sweep(
     poses they compose into are not. Neither changes the answer, and both are
     reported rather than assumed - a run whose speed cannot be attributed to a
     setting is a run whose timing means nothing.
+
+    A frame the tracker refuses is left out and recorded (:class:`DroppedFrame`),
+    and the frames after it are still offered; everything after placement -
+    revisits, the pose graph, the joint refinement - works on the placed frames
+    only, in sweep order. A frame at a bridge whose predecessor was dropped is
+    dropped too: the recorded transform relates it to a frame with no pose, and
+    the pair is never fitted across a reposition. Raises
+    :class:`SweepFrameUnplaceable` only when fewer than
+    :data:`MIN_PLACED_FRAMES` frames could be placed. ``min_index_gap`` counts
+    placed frames; its default is a function of how many were placed. So do the
+    joint refinement's neighbour lags and revisit gap: two frames either side of
+    a dropped one are neighbours there, one apart.
+
+    The last stage refines every pose together from point-to-plane residuals
+    over neighbouring and revisiting pairs (:mod:`scanner3d.joint_refinement`),
+    and returns the refined poses only when revisit pairs it withheld agree
+    with them better. ``joint_refinement=False`` skips it; so does the
+    pure-python backend, which it cannot run on. What it did, or why it did not,
+    is in :attr:`SweepReconstruction.joint_refinement` and the limitations.
     """
     if len(clouds) < 3:
         raise PipelineNotAllowed(f"a sweep needs at least three frames, got {len(clouds)}")
@@ -471,8 +652,6 @@ def reconstruct_sweep(
     def report(message: str) -> None:
         if callable(on_progress):
             on_progress(message)
-
-    gap = min_index_gap if min_index_gap is not None else max(8, len(clouds) // 8)
 
     matcher = "point-to-plane" if point_to_plane else "point-to-point"
     report(f"aligning {len(clouds)} frames ({matcher}, backend={backend}, workers={workers})")
@@ -553,12 +732,44 @@ def reconstruct_sweep(
         voxel_size=voxel_size,
         keep_fraction=keep_fraction,
     )
+    from scanner3d.tracking import TRACK_NO_CANDIDATE_TYPE, TrackDecision
+
     report(f"placing {len(clouds)} frames against keyframes and the accepted model")
-    decisions = []
+    decisions: list[TrackDecision] = []
+    # Positions in the sweep of the frames placed, and of those left out. Every
+    # index below this loop counts PLACED frames; ``placed`` maps it back.
+    placed: list[int] = []
+    dropped: list[DroppedFrame] = []
+    used_bridges: dict[int, BridgeBoundary] = {}
+    # What each adjacent check concluded, and the frames it changed the
+    # candidates of; see :meth:`scanner3d.tracking.IncrementalTracker._check_adjacent`.
+    checks: Counter[str] = Counter()
+    checks_acted: list[dict[str, object]] = []
     for index in range(len(clouds)):
-        if index == 0:
-            decision = tracker.offer(clouds[0])
-        elif index in boundaries:
+        # Whether the frame before this one was placed: the pre-fit is of this
+        # frame onto that one, which is the tracker's previous accepted frame
+        # only then. After a dropped frame the tracker fits against its own last
+        # placed frame instead, exactly as the live capture does.
+        follows = bool(placed) and placed[-1] == index - 1
+        if index in boundaries and placed:
+            if not follows:
+                # The recorded transform relates this frame to one that has no
+                # pose, so it places nothing; and the pair across a reposition
+                # is never fitted, so there is nothing else to place it by.
+                dropped.append(
+                    DroppedFrame(
+                        index,
+                        BRIDGE_PREDECESSOR_DROPPED_TYPE,
+                        f"the relocalization bridge {boundaries[index].source} places this "
+                        f"frame relative to frame {index - 1}, which was not placed, so the "
+                        "recorded transform places nothing and the pair across the "
+                        "reposition is not fitted",
+                    )
+                )
+                report(
+                    f"  frame {index} could not be placed and is left out: {dropped[-1].message}"
+                )
+                continue
             # The pair is NOT fitted. The two frames are not a small step apart,
             # and the transform recorded live is what places this one; the
             # tracker continues from there against the same accepted model.
@@ -566,24 +777,55 @@ def reconstruct_sweep(
                 clouds[index], tracker.poses[-1].compose(boundaries[index].transform)
             )
         else:
-            decision = tracker.offer(clouds[index], adjacent_fit=fitted_at[index])
-        if not decision.accepted:
-            # Refused HERE rather than after the loop, so the frame index in the
-            # refusal is the sweep position: a refusal accepts nothing, so the
-            # tracker's own numbering has not moved past it, and every frame
-            # before it was placed.
-            raise SweepFrameUnplaceable(
-                index,
-                decision.as_dict(),
-                f"frame {index} of this {len(clouds)}-frame sweep could not be placed: "
-                f"{decision.message()} A sweep with an unplaceable frame is refused rather "
-                "than reconstructed with that frame skipped or its pose manufactured.",
+            decision = tracker.offer(
+                clouds[index], adjacent_fit=fitted_at.get(index) if follows else None
             )
+            check = decision.adjacent_check
+            if check is not None:
+                checks[check.verdict] += 1
+                if check.acted:
+                    checks_acted.append({"frame": index, "verdict": check.verdict})
+        if not decision.accepted or decision.pose is None:
+            # Left out, as the live capture leaves it out: a refusal mutates
+            # nothing in the tracker, so the next frame is offered against the
+            # same accepted model, keyframes and last placed frame.
+            dropped.append(
+                DroppedFrame(
+                    index,
+                    decision.failure_type or TRACK_NO_CANDIDATE_TYPE,
+                    decision.message(),
+                    decision.as_dict(),
+                )
+            )
+            report(f"  frame {index} could not be placed and is left out: {decision.message()}")
+            continue
+        if index in boundaries and placed:
+            used_bridges[index] = boundaries[index]
         decisions.append(decision)
+        placed.append(index)
         if index and index % 25 == 0:
             report(f"  placed {index}/{len(clouds) - 1}")
 
+    if len(placed) < MIN_PLACED_FRAMES:
+        first = (
+            f" The first refusal, frame {dropped[0].frame}: {dropped[0].message}" if dropped else ""
+        )
+        raise SweepFrameUnplaceable(
+            dropped,
+            placed,
+            f"only {len(placed)} of the {len(clouds)} frames could be placed, fewer than the "
+            f"{MIN_PLACED_FRAMES} a sweep is reconstructed from; the other {len(dropped)} were "
+            f"refused by the tracker.{first}",
+        )
+    if dropped:
+        report(
+            f"  placed {len(placed)} of {len(clouds)} frames; {len(dropped)} could not be placed "
+            "and are left out"
+        )
+
     poses: list[Rigid] = [decision.pose for decision in decisions if decision.pose is not None]
+    # Everything from here on sees the placed frames only, in sweep order.
+    kept: list[Sequence[Point]] = [clouds[index] for index in placed]
     edges: list[PoseEdge] = [
         PoseEdge(index - 1, index, poses[index - 1].inverse().compose(poses[index]), 1.0)
         for index in range(1, len(poses))
@@ -610,6 +852,9 @@ def reconstruct_sweep(
         # the same decisions, and an aggregate count cannot tell the difference
         # - which is exactly what the backend-equivalence test needs to assert
         # and what round 1 could only assert around.
+        #
+        # ``frame`` is the position in the sweep; the dropped frames are listed
+        # apart, with their refusals, in :attr:`SweepReconstruction.dropped`.
         "placements": [
             {
                 "frame": position,
@@ -618,34 +863,62 @@ def reconstruct_sweep(
                 "recovered": decision.recovery is not None and decision.recovery.accepted,
                 "keyframes": list(decision.keyframes),
             }
-            for position, decision in enumerate(decisions)
+            for position, decision in zip(placed, decisions, strict=True)
         ],
     }
+    if dropped:
+        tracking["dropped"] = [item.frame for item in dropped]
+    # Only where a check ran, so a sweep that never reached one produces the
+    # record it always did.
+    if checks:
+        tracking["adjacent_checks"] = dict(checks)
+        tracking["adjacent_checks_acted"] = checks_acted
 
+    gap = min_index_gap if min_index_gap is not None else max(8, len(kept) // 8)
     report("looking for revisited viewpoints")
-    revisits = detect_revisits(clouds, min_index_gap=gap, max_candidates=max_candidates)
-    closures = list(revisits.pose_edges())
+    if gap < len(kept):
+        revisits = detect_revisits(kept, min_index_gap=gap, max_candidates=max_candidates)
+        closures = list(revisits.pose_edges())
+    else:
+        # No two of the placed frames are ``gap`` apart, so no pair could be a
+        # revisit; asking would be refused, and so would the whole sweep.
+        closures = []
     report(f"  {len(closures)} verified revisits")
 
-    limitations: list[str] = list(_bridge_limitations(boundaries))
+    limitations: list[str] = [
+        *_dropped_limitations(dropped, len(clouds)),
+        *_bridge_limitations(used_bridges),
+    ]
     if len(closures) < MIN_CLOSURES_TO_SPLIT:
+        final, refinement = _refine_jointly(
+            kept, poses, enabled=joint_refinement, backend=backend, report=report
+        )
         limitations.append(
             f"Only {len(closures)} revisits were found, fewer than the {MIN_CLOSURES_TO_SPLIT} "
             "needed to withhold any. The chain was NOT corrected and NOT scored: with no "
             "revisited viewpoint there is nothing a drifting trajectory can be caught against. "
             "Capture a path that returns to where it started."
+            if not refinement.adopted
+            else f"Only {len(closures)} revisits were verified, fewer than the "
+            f"{MIN_CLOSURES_TO_SPLIT} needed to withhold any, so the pose graph did not run and "
+            "there is NO held-out closure score. The joint refinement below corrected the chain "
+            "against revisits it found by overlap, and judged itself on ones it withheld."
         )
+        limitations.append(refinement.statement())
         return SweepReconstruction(
-            poses=tuple(poses),
-            frames=len(clouds),
+            poses=final,
             revisits_found=len(closures),
             chained_score=None,
             optimised_score=None,
             optimised=False,
             converged=False,
             limitations=tuple(limitations),
-            bridges=_bridge_names(boundaries),
+            joint_refinement=refinement,
+            frames=len(clouds),
+            bridges=_bridge_names(used_bridges),
             tracking=tracking,
+            placed=tuple(placed),
+            dropped=tuple(dropped),
         )
 
     # Half the closures are withheld. Scoring against constraints the optimiser
@@ -707,15 +980,26 @@ def reconstruct_sweep(
             "rejection - two views a failed alignment claimed were the same. The chain is "
             "not thereby good; it is only the better of two measured options.",
         )
+    final, refinement = _refine_jointly(
+        kept,
+        list(result.poses) if optimisation_helped else poses,
+        enabled=joint_refinement,
+        backend=backend,
+        report=report,
+    )
+    limitations.append(refinement.statement())
     return SweepReconstruction(
-        poses=tuple(result.poses) if optimisation_helped else tuple(poses),
-        frames=len(clouds),
+        poses=final,
         revisits_found=len(closures),
         chained_score=before,
         optimised_score=after,
         optimised=optimisation_helped,
         converged=result.converged,
         limitations=tuple(limitations),
-        bridges=_bridge_names(boundaries),
+        joint_refinement=refinement,
+        frames=len(clouds),
+        bridges=_bridge_names(used_bridges),
         tracking=tracking,
+        placed=tuple(placed),
+        dropped=tuple(dropped),
     )

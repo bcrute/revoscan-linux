@@ -43,6 +43,7 @@ from __future__ import annotations
 import json
 import math
 import os
+import random
 import struct
 from collections.abc import Iterator, Sequence
 from dataclasses import FrozenInstanceError
@@ -55,6 +56,8 @@ from scanner3d.geometry import (
     IDENTITY_MATRIX,
     MIN_VECTOR_NORM,
     ORTHONORMAL_TOLERANCE,
+    ROTATION_ROUNDOFF_LIMIT,
+    ROTATION_ROUNDOFF_TRIGGER,
     SCHEMA_VERSION,
     CorrespondenceUnusable,
     DegenerateVector,
@@ -1495,3 +1498,65 @@ def test_a_real_cloud_survives_a_full_turntable_revolution_without_drifting():
     assert closed.rotation_angle < 1e-12
     for point in cloud:
         assert distance(closed.apply(point), point) < 1e-9 * max(extent, 1.0)
+
+
+# --- the sums behind every pose, unchanged by 2026-09-29's tuples ------------------
+
+
+def _ensure_rotation_as_it_was(m, *, repair_roundoff=False):
+    """ensure_rotation before 2026-09-29, generators and all: the reference."""
+    ensure_finite((value for row in m for value in row), "rotation matrix")
+    defect = 0.0
+    for i in range(3):
+        for j in range(i, 3):
+            expected = 1.0 if i == j else 0.0
+            actual = math.fsum(m[k][i] * m[k][j] for k in range(3))
+            defect = max(defect, abs(actual - expected))
+            if abs(actual - expected) > ORTHONORMAL_TOLERANCE:
+                raise NotARotation("columns")
+    det = determinant(m)
+    if abs(det - 1.0) > ORTHONORMAL_TOLERANCE:
+        raise NotARotation("determinant")
+    if repair_roundoff and ROTATION_ROUNDOFF_TRIGGER < defect <= ROTATION_ROUNDOFF_LIMIT:
+        gram = tuple(
+            tuple(math.fsum(m[k][i] * m[k][j] for k in range(3)) for j in range(3))
+            for i in range(3)
+        )
+        corrected = tuple(
+            tuple(
+                0.5 * math.fsum(m[i][k] * ((3.0 if k == j else 0.0) - gram[k][j]) for k in range(3))
+                for j in range(3)
+            )
+            for i in range(3)
+        )
+        return _ensure_rotation_as_it_was(corrected)
+    return m
+
+
+def test_validation_and_composition_give_the_numbers_they_always_gave() -> None:
+    """Tuples instead of generators: the same products, in the same order, to fsum."""
+    generator = random.Random(11)
+    for _ in range(3000):
+        axis = (generator.uniform(-1, 1), generator.uniform(-1, 1), generator.uniform(-1, 1))
+        a = rotation_about_axis(axis, generator.uniform(-4.0, 4.0), through=(1.0, -2.0, 30.0))
+        b = rotation_about_axis((axis[2], axis[0], axis[1]), generator.uniform(-4.0, 4.0))
+        composed = a.compose(b)
+        ra, rb = a.rotation, b.rotation
+        expected = tuple(
+            tuple(math.fsum(ra[i][k] * rb[k][j] for k in range(3)) for j in range(3))
+            for i in range(3)
+        )
+        assert composed.rotation == _ensure_rotation_as_it_was(expected, repair_roundoff=True)
+        noisy = tuple(
+            tuple(value + generator.uniform(-2e-11, 2e-11) for value in row)
+            for row in composed.rotation
+        )
+        try:
+            got = ensure_rotation(noisy, repair_roundoff=True)
+        except NotARotation:
+            got = None
+        try:
+            reference = _ensure_rotation_as_it_was(noisy, repair_roundoff=True)
+        except NotARotation:
+            reference = None
+        assert got == reference

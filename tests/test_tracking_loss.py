@@ -266,8 +266,15 @@ def test_a_publication_the_reader_would_refuse_is_refused_before_anything_is_wri
 # --- the reader refuses a lost capture -----------------------------------------
 
 
-def test_a_capture_with_a_loss_record_is_refused_as_one_sequence(tmp_path: Path) -> None:
-    """The whole directory, not the frames after the loss. There is no valid whole."""
+def test_a_capture_with_frames_after_its_loss_is_refused_as_one_sequence(tmp_path: Path) -> None:
+    """The whole directory, not the frames after the loss. There is no valid whole.
+
+    Twelve frames, a loss after frame 2 and a streak of 3, 4 and 5 - so frames
+    6 to 11 were written after the loss, which the capture never does. Since
+    2026-09-24 a capture that simply ENDED in its loss is handed over as far as
+    frame 2 (``test_tracking_recovery.py``); one with frames the record does not
+    account for is still refused whole, with the same refusal.
+    """
     lost_capture(tmp_path, frames=12, last_aligned=2)
 
     with pytest.raises(TrackingLossUnresolved) as caught:
@@ -793,7 +800,10 @@ def test_a_long_failure_type_is_truncated_the_way_a_long_message_is(tmp_path: Pa
 def test_the_cli_reconstruct_refuses_a_lost_capture_through_the_one_reader(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    """``scanner3d reconstruct`` on a lost folder exits non-zero and says why.
+    """``scanner3d reconstruct`` on a lost folder it cannot hand over exits non-zero.
+
+    Ten frames after a loss at frame 2 - more than the streak - which is a
+    folder the reader refuses whole.
 
     It carries no tracking-loss check of its own - it catches
     :class:`CaptureSequenceUnreadable` around the single reader, exactly as it
