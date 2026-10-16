@@ -207,7 +207,37 @@ guide and status page updated; tag `working-v1`.
 
 ## Status log
 
-- 2026-10-15: Phase 0 done. Phase 1.1: format green (`a37173b`); lint green.
-  Phase 1.2: tkinter lazy import, the six new mypy errors and the one
-  tree-only test failure in progress; the 3.14.4 versus 3.14.7 hypothesis
-  queued on the fleet. Phase 1.3: inventories in progress.
+- 2026-10-15: Phase 0 done. Phase 1.1: format and lint green on the whole
+  tree (`a37173b`, then every commit below); mypy 289 errors in 41 files down
+  to 41 in 11 after the prune, cleanup in progress.
+- 2026-10-15, Phase 1.2 done: tkinter imported only when a Tk window opens
+  and CPython pinned at 3.14.7 for uv, the workflow and the fleet
+  (`15128b8`); the six new mypy errors and the recovery test's patch
+  (`667b15e`); the packaging and export tests state their host assumptions
+  (`4dae434`). The USB-ownership family's 196 fleet failures were the fakes
+  returning the literal descriptor 7, which `identity_drift` fstats: the
+  fakes now open the stand-in node (`5d9abb7`). The 3.14.4 hypothesis held
+  for test_geometry only.
+- 2026-10-15, Phase 1.3 decisions, all under tag
+  `backup/20261015-pre-baseline`: deleted rgb_project, coverage_view,
+  support, keyframe, texture and the orphans they left (`fa6a665`); the
+  September campaign's 58 test modules, 84 tools, posegraph_lm and the
+  tests of the rejected return-health profile, GPU offload and cadence
+  probe (`1fe85fd`, 147 files, 28,939 lines); the quality-harness job, the
+  depth-completeness and shell-discriminant families with depth_completion,
+  depth_temporal, tsdf_input and the weighted TSDF path (`92e0d4a`, 48
+  files, 56,236 lines). Kept on purpose: quality and validation (the
+  measurement instruments for Phase 2), usbmon_evidence (evidence decoder),
+  the surface-oracle CI job (the one harness that regression-tests
+  production code; its report is byte-identical), the frozen-revisits audit
+  with its loader, target_gate, sphere_reference, the hardware, exposure and
+  thermal probes and their analyses, and every CLI command README documents.
+  CI is now three jobs: static, tests, surface-oracle.
+- 2026-10-15, Phase 1.4 landed: item 1 pieces (`72a01c3`), item 2 joint
+  refinement seams (`6ecae4e`), item 5 `--frames` and the error-path record
+  (`3910695`), item 6 readiness (`f0a3030`: the review's "one open loss
+  anywhere" was a misreading; the real defect was piece-closed losses not
+  counted, which refused honest hand-held captures). In progress: item 3
+  turntable convergence and observability, item 4 and the latch and Stop
+  wait in the GUI. Not started: the executor and dead handlers (item 6
+  remainder), item 7 (deferred to Phase 3 by design).
