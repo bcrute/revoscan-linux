@@ -247,6 +247,9 @@ def test_the_record_is_json() -> None:
     assert payload["passes"] == PASSES
     assert payload["held_out_after_mm"] == pytest.approx(record.held_out_after_mm)
     assert payload["reselected_revisit_pairs"] == list(record.reselected_revisit_pairs)
+    # Every frame solved, and all of them in the one piece a single sweep is.
+    assert payload["keyframes"] == record.keyframes == FRAMES
+    assert payload["pieces_with_keyframes"] == record.pieces_with_keyframes == 1
 
 
 def test_the_answer_repeats_exactly_on_any_number_of_threads() -> None:
@@ -356,6 +359,11 @@ def test_clouds_and_poses_must_pair_up() -> None:
         refine_poses([[(0.0, 0.0, 0.0)]] * 3, [Rigid.identity()] * 2)
 
 
+def test_clouds_and_piece_numbers_must_pair_up() -> None:
+    with pytest.raises(ValueError, match="3 clouds and 2 piece numbers"):
+        refine_poses([[(0.0, 0.0, 0.0)]] * 3, [Rigid.identity()] * 3, pieces=[1, 1])
+
+
 # --- long sweeps: keyframes ----------------------------------------------------------
 
 
@@ -380,6 +388,8 @@ def test_a_long_sweep_is_solved_on_keyframes_and_the_rest_moved_with_them() -> N
     assert record.adopted, record.statement()
     assert record.stride == 2
     assert record.solved_frames == len(range(0, len(truth), 2))
+    assert record.keyframes == record.solved_frames
+    assert record.pieces_with_keyframes == 1
     assert "every 2nd of the" in record.statement()
     before = _error(clouds, offered, truth)
     after = _error(clouds, poses, truth)
@@ -387,6 +397,212 @@ def test_a_long_sweep_is_solved_on_keyframes_and_the_rest_moved_with_them() -> N
     assert np.median(after[0::2]) < 0.1
     assert np.median(after[1::2]) < 0.15
     assert after.max() < 0.4
+
+
+# --- long sweeps in pieces: keyframes of each piece --------------------------------------
+
+#: The 60 frames cut into pieces, with the frame bound that sets each layout's stride: a
+#: seam on the stride, a seam off it, a piece shorter than the stride, a piece of one frame.
+PIECE_LAYOUTS: Final = (
+    pytest.param((30, 30), 30, id="seam-on-the-stride"),
+    pytest.param((31, 29), 30, id="seam-off-the-stride"),
+    pytest.param((21, 3, 36), 15, id="piece-shorter-than-the-stride"),
+    pytest.param((40, 1, 19), 20, id="piece-of-one-frame"),
+)
+
+
+def _pieces_of(layout: Sequence[int]) -> list[int]:
+    """The piece of every frame: 1 for the first ``layout[0]`` frames, 2 for the next, and so on."""
+    return [number for number, length in enumerate(layout, start=1) for _ in range(length)]
+
+
+def _taken(layout: Sequence[int], stride: int) -> list[int]:
+    """The keyframes the rule asks for: in each piece every ``stride``-th frame, and its last."""
+    taken: set[int] = set()
+    first = 0
+    for length in layout:
+        taken.update(range(first, first + length, stride))
+        taken.add(first + length - 1)
+        first += length
+    return sorted(taken)
+
+
+def _moves(layout: Sequence[int], *twists: Sequence[float]) -> list[Any]:
+    """A rigid correction from each twist for every piece but the last, and none for the last."""
+    return [*(exp_se3(np.array(twist)) for twist in twists[: len(layout) - 1]), np.eye(4)]
+
+
+def test_keyframes_are_taken_piece_by_piece_and_each_piece_ends_on_one() -> None:
+    """Without pieces, every n-th frame as it always was - the last only if it falls there.
+    With them, in each piece: its first frame, every n-th after it, and always its last."""
+    assert joint._keyframes(10, 3) == [0, 3, 6, 9]
+    assert joint._keyframes(11, 3) == [0, 3, 6, 9]
+    pieces = [0] * 7 + [1] * 2 + [2] + [3] * 5
+    assert joint._keyframes(15, 3, pieces) == [0, 3, 6, 7, 8, 9, 10, 13, 14]
+    assert joint._keyframes(15, 1, pieces) == list(range(15))
+    # A stride past every piece: each keeps its first and last frame, a lone frame once.
+    assert joint._keyframes(15, 100, pieces) == [0, 6, 7, 8, 9, 10, 14]
+
+
+@pytest.mark.parametrize(("layout", "max_frames"), PIECE_LAYOUTS)
+def test_a_frame_between_keyframes_is_moved_only_by_those_of_its_own_piece(
+    layout: tuple[int, ...], max_frames: int
+) -> None:
+    """Every piece but the last is moved by a correction of its own, the last by none: each
+    frame carries exactly its piece's - the ones beside a seam, a short piece and a lone frame
+    included. A correction blended across a seam would leave them part-way between two."""
+    pieces = _pieces_of(layout)
+    stride = math.ceil(len(pieces) / max_frames)
+    rng = np.random.default_rng(21)
+    given = [
+        exp_se3(np.concatenate([rng.normal(0.0, 0.3, 3), rng.normal(0.0, 40.0, 3)])) for _ in pieces
+    ]
+    moves = _moves(
+        layout, [0.02, -0.03, 0.04, 3.0, -2.0, 5.0], [-0.04, 0.01, -0.02, -4.0, 6.0, 1.0]
+    )
+    keyframes = _taken(layout, stride)
+    assert stride > 1 and keyframes[0] == 0
+    refined = [moves[pieces[k] - 1] @ given[k] for k in keyframes]
+
+    placed = joint._between(given, keyframes, refined, pieces)
+
+    for frame, pose in enumerate(placed):
+        np.testing.assert_allclose(
+            pose, moves[pieces[frame] - 1] @ given[frame], atol=1e-9, err_msg=f"frame {frame}"
+        )
+
+
+def test_a_piece_without_keyframes_of_its_own_is_refused_not_moved_by_another() -> None:
+    """A frame is moved by the keyframes of its own piece or not at all: never across a seam."""
+    given = [np.eye(4)] * 4
+    refined = [np.eye(4)] * 2
+    with pytest.raises(ValueError, match="no keyframe of its own piece"):
+        joint._between(given, [0, 1], refined, [1, 1, 2, 2])  # piece 2 has none
+    with pytest.raises(ValueError, match="no keyframe of its own piece"):
+        joint._between(given, [0, 3], refined, [1, 2, 2, 2])  # piece 2's only one is after frame 1
+
+
+def test_without_pieces_the_interpolation_is_what_it_always_was() -> None:
+    """Keyframes 0, 3 and 4 of seven frames: the ones between blended by their position
+    (rotation along the geodesic, translation linearly), the last keyframe's correction
+    whole for itself and the two frames past it. About one axis the geodesic is linear in
+    the angle, so every number can be written down."""
+
+    def move(degrees: float, shift: tuple[float, float, float]) -> Any:
+        out = np.eye(4)
+        out[:3, :3] = _yaw(degrees)
+        out[:3, 3] = shift
+        return out
+
+    rng = np.random.default_rng(4)
+    given = [
+        exp_se3(np.concatenate([rng.normal(0.0, 0.2, 3), rng.normal(0.0, 30.0, 3)]))
+        for _ in range(7)
+    ]
+    asked = {
+        0: move(0.0, (0.0, 0.0, 0.0)),
+        3: move(30.0, (6.0, 0.0, 0.0)),
+        4: move(60.0, (6.0, 3.0, 0.0)),
+    }
+    refined = [asked[k] @ given[k] for k in (0, 3, 4)]
+
+    placed = joint._between(given, [0, 3, 4], refined)
+
+    wanted = {
+        0: asked[0],
+        1: move(10.0, (2.0, 0.0, 0.0)),  # a third of the way from keyframe 0 to 3
+        2: move(20.0, (4.0, 0.0, 0.0)),  # two thirds of the way
+        3: asked[3],
+        4: asked[4],
+        5: asked[4],  # past the last keyframe: its correction whole
+        6: asked[4],
+    }
+    for frame, correction in wanted.items():
+        np.testing.assert_allclose(
+            placed[frame], correction @ given[frame], atol=1e-12, err_msg=f"frame {frame}"
+        )
+
+
+@pytest.mark.parametrize(("layout", "max_frames"), PIECE_LAYOUTS)
+def test_the_solve_on_keyframes_moves_each_piece_by_its_own_correction(
+    layout: tuple[int, ...], max_frames: int, monkeypatch
+) -> None:
+    """The solve, stood in for, moves every piece but the last by a correction of its own
+    that brings it to the truth. Every frame of every piece must come out where the truth
+    is, the last piece untouched - the frames beside a seam and the short piece included -
+    and the record must say what was solved: every piece's keyframes, not the whole list's."""
+    clouds, truth, _offered = _scene()
+    pieces = _pieces_of(layout)
+    stride = math.ceil(len(pieces) / max_frames)
+    moves = _moves(
+        layout, [0.004, -0.003, 0.005, 1.2, -0.8, 0.6], [-0.005, 0.004, -0.002, -1.0, 0.9, -0.7]
+    )
+    offered = tuple(
+        _rigid(np.linalg.inv(moves[p - 1]) @ t) for p, t in zip(pieces, truth, strict=True)
+    )
+    frame_of = {joint._matrix(pose).tobytes(): frame for frame, pose in enumerate(offered)}
+
+    def solve(frames, start, pairs, gates, pool, report, label):
+        placed = []
+        for pose in start:
+            frame = frame_of.get(pose.tobytes())  # None once a pass has moved it
+            placed.append(pose if frame is None else moves[pieces[frame] - 1] @ pose)
+        return placed, [joint._Iteration(0.8, 1, 0.01, 0.0)]
+
+    monkeypatch.setattr(joint, "_solve", solve)
+    poses, record = refine_poses(
+        _as_points(clouds),
+        offered,
+        backend="scipy",
+        max_frames=max_frames,
+        threads=1,
+        pieces=pieces,
+    )
+
+    assert record.adopted, record.statement()
+    for frame, pose in enumerate(poses):
+        wanted = joint._matrix(offered[frame]) if pieces[frame] == len(layout) else truth[frame]
+        np.testing.assert_allclose(
+            joint._matrix(pose),
+            wanted,
+            atol=1e-8,
+            err_msg=f"frame {frame}, piece {pieces[frame]}",
+        )
+    assert record.stride == stride
+    taken = _taken(layout, stride)
+    assert record.keyframes == record.solved_frames == len(taken)
+    assert record.pieces_with_keyframes == len(layout)
+    assert record.as_dict()["keyframes"] == len(taken)
+    assert record.as_dict()["pieces_with_keyframes"] == len(layout)
+    statement = record.statement()
+    assert f"each of its {len(layout)} pieces" in statement
+    assert "no correction crossed a seam" in statement
+
+
+def test_a_sweep_in_two_pieces_is_solved_on_keyframes_of_each_and_the_seam_holds() -> None:
+    """The second piece offered a few millimetres out, the first right, and a solve of every
+    other frame: the frames either side of the seam, which a correction blended across it
+    would leave part-way between the two, come out as right as the rest."""
+    clouds, truth, _offered = _scene()
+    layout = (31, 29)
+    pieces = _pieces_of(layout)
+    out = exp_se3(np.array([0.003, -0.012, 0.01, 2.0, -1.5, 1.0]))
+    offered = tuple(_rigid(t if p == 1 else out @ t) for p, t in zip(pieces, truth, strict=True))
+
+    poses, record = refine_poses(
+        _as_points(clouds), offered, backend="scipy", max_frames=30, threads=4, pieces=pieces
+    )
+
+    assert record.adopted, record.statement()
+    before = _error(clouds, offered, truth)
+    after = _error(clouds, poses, truth)
+    assert np.median(before[31:]) > 2.0 and before[:31].max() < 1e-9
+    # Blended across the seam, frame 31 - the second piece's first - came out 1.4 mm off.
+    assert after.max() < 0.3
+    assert after[28:34].max() < 0.2
+    assert record.stride == 2
+    assert record.keyframes == len(_taken(layout, 2))
+    assert record.pieces_with_keyframes == 2
 
 
 # --- when it cannot run -------------------------------------------------------------

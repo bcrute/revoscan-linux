@@ -105,6 +105,20 @@ keyframes came out 0.33 mm (median) from the truth against the keyframes' 0.23:
 the interpolation costs about 0.1 mm there, and a sparser solve is otherwise
 what limits it.
 
+A capture in pieces (``pieces=``) takes its keyframes piece by piece: within
+each piece, in frame order, every n-th frame from the piece's first and always
+its last, so a piece shorter than n keeps its first and last frame (or its only
+frame) and the solve may take up to two frames per piece beyond the bound. A
+frame between keyframes is moved only by the nearest keyframes OF ITS OWN PIECE,
+one at or before it and one after, and never by a correction from another piece:
+every piece's last frame is a keyframe, so none is left to take a correction
+whole. The solve is what moves one piece against another. A frame beside a seam
+that took part of the neighbouring piece's correction was moved by part of the
+very motion the solve had made between them, and a piece with no keyframe of its
+own was moved entirely by other pieces' corrections, while the record still said
+"adopted" (docs/code-review-20261015.md, item 3). Without pieces the keyframes
+are every n-th frame from the first, exactly as before.
+
 numpy and scipy do the work, imported inside the functions that need them, so
 importing this module - and :mod:`scanner3d.pipeline` - stays free of them. On
 the pure-python backend, or without them, nothing is refined and the record says
@@ -205,6 +219,8 @@ CONVERGENCE_WINDOW: Final = 3
 
 #: Most frames one solve takes; past this, keyframes (see the module docstring).
 #: 1000 keeps a 2703-frame capture at every third frame, the validated case.
+#: A capture in pieces takes up to two frames more per piece: the last frame of
+#: each piece is always a keyframe.
 MAX_FRAMES: Final = 1000
 
 #: Threads the pairs are spread over. Each pair's terms are computed alone and
@@ -244,6 +260,12 @@ class JointRefinement:
     #: Frames the solve took: all of them, or every ``stride``-th.
     solved_frames: int = 0
     stride: int = 1
+    #: Keyframes the solve took, in all (the same frames as ``solved_frames``), and
+    #: how many pieces have one: a capture that is one sweep is one piece, and in a
+    #: capture in pieces every piece does, its first and last frames always being
+    #: keyframes.
+    keyframes: int = 0
+    pieces_with_keyframes: int = 0
     neighbour_pairs: int = 0
     #: Revisit pairs fitted in the first pass, and in each later one, chosen again.
     revisit_pairs: int = 0
@@ -274,15 +296,22 @@ class JointRefinement:
         """One paragraph a report can carry: what was done, and what the evidence says."""
         if not self.ran:
             return f"Joint refinement NOT run: {self.reason}. The poses are the ones it was given."
-        solved = (
-            f"all {self.frames} frames"
-            if self.stride == 1
-            else (
+        if self.stride == 1:
+            solved = f"all {self.frames} frames"
+        elif self.pieces_with_keyframes > 1:
+            solved = (
+                f"every {_ordinal(self.stride)} frame of each of its {self.pieces_with_keyframes} "
+                f"pieces and the last frame of each ({self.keyframes} of the {self.frames} "
+                "frames; the frames between them were moved by the correction of the keyframes "
+                "either side of them in their own piece, interpolated, so no correction crossed "
+                "a seam)"
+            )
+        else:
+            solved = (
                 f"every {_ordinal(self.stride)} of the {self.frames} frames "
                 f"({self.solved_frames}; the frames between them were moved by the correction of "
                 "the keyframes either side, interpolated)"
             )
-        )
         held = (
             f"{self.held_out_pairs} revisit pairs withheld from every pass agree to "
             f"{_mm(self.held_out_before_mm)} under the poses it was given and "
@@ -327,6 +356,8 @@ class JointRefinement:
             "frames": self.frames,
             "solved_frames": self.solved_frames,
             "stride": self.stride,
+            "keyframes": self.keyframes,
+            "pieces_with_keyframes": self.pieces_with_keyframes,
             "neighbour_pairs": self.neighbour_pairs,
             "revisit_pairs": self.revisit_pairs,
             "reselected_revisit_pairs": list(self.reselected_revisit_pairs),
@@ -738,10 +769,33 @@ def _displacement(
 # --- keyframes ---------------------------------------------------------------------
 
 
+def _keyframes(count: int, stride: int, pieces: Sequence[int] | None = None) -> list[int]:
+    """The frames one solve takes, in frame order.
+
+    Without ``pieces``, every ``stride``-th frame from the first - the last one
+    only if it falls there. With them, piece by piece: each piece's first frame,
+    every ``stride``-th frame after it, and always its last, so a piece shorter
+    than ``stride`` keeps its first and last frames (or its only frame) and every
+    piece has keyframes of its own to be moved by. Frame 0, which the solve
+    holds, is always the first.
+    """
+    if pieces is None:
+        return list(range(0, count, stride))
+    members: dict[int, list[int]] = {}
+    for frame, piece in enumerate(pieces):
+        members.setdefault(piece, []).append(frame)
+    chosen: set[int] = set()
+    for frames in members.values():
+        chosen.update(frames[::stride])
+        chosen.add(frames[-1])
+    return sorted(chosen)
+
+
 def _between(
     given: Sequence[NDArray[np.float64]],
     keyframes: Sequence[int],
     refined: Sequence[NDArray[np.float64]],
+    pieces: Sequence[int] | None = None,
 ) -> list[NDArray[np.float64]]:
     """Every frame moved by its keyframes' corrections, interpolated by position.
 
@@ -750,6 +804,14 @@ def _between(
     turned toward C_b along the geodesic and shifted linearly, in proportion to
     how far it sits from a. A frame after the last keyframe takes its
     correction whole.
+
+    With ``pieces`` - the piece each frame belongs to - a and b are the nearest
+    keyframes of the frame's OWN piece, a at or before it and b after it: the
+    solve is what moved one piece against another, and a correction that came
+    across a seam would undo part of that. Every piece's last frame being a
+    keyframe (:func:`_keyframes`), each frame has such a pair, or is a keyframe
+    itself; a piece with no keyframe at or before one of its frames is refused
+    rather than moved by another piece's.
     """
     import numpy as np
     from scipy.spatial.transform import Rotation
@@ -757,16 +819,30 @@ def _between(
     corrections = [
         refined[position] @ np.linalg.inv(given[frame]) for position, frame in enumerate(keyframes)
     ]
+    # Each piece's keyframes and their corrections, in frame order; without
+    # pieces, every keyframe is in one.
+    own: dict[int, tuple[list[int], list[NDArray[np.float64]]]] = {}
+    for key, move in zip(keyframes, corrections, strict=True):
+        at, moves = own.setdefault(0 if pieces is None else pieces[key], ([], []))
+        at.append(key)
+        moves.append(move)
     out: list[NDArray[np.float64]] = []
     for frame, pose in enumerate(given):
-        position = min(int(np.searchsorted(keyframes, frame, side="right")) - 1, len(keyframes) - 1)
-        a = keyframes[position]
-        if frame == a or position == len(keyframes) - 1:
-            correction = corrections[position]
+        piece = 0 if pieces is None else pieces[frame]
+        if piece not in own or own[piece][0][0] > frame:
+            raise ValueError(
+                f"frame {frame} has no keyframe of its own piece at or before it, and a "
+                "correction from another piece would cross a seam"
+            )
+        at, moves = own[piece]
+        position = int(np.searchsorted(at, frame, side="right")) - 1
+        a = at[position]
+        if frame == a or position == len(at) - 1:
+            correction = moves[position]
         else:
-            b = keyframes[position + 1]
+            b = at[position + 1]
             share = (frame - a) / (b - a)
-            ca, cb = corrections[position], corrections[position + 1]
+            ca, cb = moves[position], moves[position + 1]
             turn = Rotation.from_matrix(ca[:3, :3].T @ cb[:3, :3]).as_rotvec()
             correction = np.eye(4)
             correction[:3, :3] = ca[:3, :3] @ Rotation.from_rotvec(share * turn).as_matrix()
@@ -820,7 +896,10 @@ def refine_poses(
     ``pieces``, for a capture joined from pieces, names the piece each frame
     belongs to: neighbour pairs stay inside a piece, and frames of two pieces
     that overlap are revisits wherever they sit in the list, so the seams are
-    what the revisits tighten. ``None`` - every capture that is one sweep - is
+    what the revisits tighten. Past ``max_frames`` the solve takes keyframes
+    (see the module docstring): chosen within each piece, each piece's last frame
+    among them, and a frame between two is moved only by its own piece's, so no
+    correction crosses a seam. ``None`` - every capture that is one sweep - is
     exactly the refinement it always was.
     Returns the poses - refined, or the ones given - and the record of what
     was done. Nothing is refined, and the record says why, on the pure-python
@@ -837,6 +916,8 @@ def refine_poses(
     given = tuple(poses)
     if len(given) != count:
         raise ValueError(f"{count} clouds and {len(given)} poses")
+    if pieces is not None and len(pieces) != count:
+        raise ValueError(f"{count} clouds and {len(pieces)} piece numbers")
     unavailable, resolved = refinement_unavailable(backend)
     if unavailable is not None:
         report(f"joint refinement not run: {unavailable}")
@@ -853,16 +934,21 @@ def refine_poses(
 
     began = time.monotonic()
     stride = max(1, math.ceil(count / max(1, max_frames)))
-    keyframes = list(range(0, count, stride))
+    keyframes = _keyframes(count, stride, pieces)
     matrices = [_matrix(pose) for pose in given]
+    every = f"every {_ordinal(stride)}" + (
+        " of each piece and the last of each" if pieces is not None else ""
+    )
     report(
         f"joint refinement: {len(keyframes)} of {count} frames"
-        + (f" (every {_ordinal(stride)})" if stride > 1 else "")
+        + (f" ({every})" if stride > 1 else "")
         + f", {threads} thread(s)"
     )
     frames = [_frame(clouds[index]) for index in keyframes]
     start = [matrices[index] for index in keyframes]
     groups = None if pieces is None else [pieces[index] for index in keyframes]
+    # A capture that is one sweep is one piece, whole.
+    solved_pieces = 1 if groups is None else len(set(groups))
 
     def revisits_under(placed: list[Any]) -> list[tuple[int, int]]:
         # One sweep asks exactly what it always asked; pieces add their groups.
@@ -883,6 +969,8 @@ def refine_poses(
             frames=count,
             solved_frames=len(keyframes),
             stride=stride,
+            keyframes=len(keyframes),
+            pieces_with_keyframes=solved_pieces,
             neighbour_pairs=len(neighbours),
             revisit_pairs=len(fitted),
             held_out_pairs=len(held),
@@ -990,7 +1078,7 @@ def refine_poses(
             f"({_mm(before, 3)} -> {_mm(after, 3)})",
             **outcome,
         )
-    placed = refined if stride == 1 else _between(matrices, keyframes, refined)
+    placed = refined if stride == 1 else _between(matrices, keyframes, refined, pieces)
     changes = np.array(
         [
             _displacement(np.asarray(clouds[i], dtype=np.float64).reshape(-1, 3), placed[i], m)
@@ -1006,6 +1094,8 @@ def refine_poses(
         frames=count,
         solved_frames=len(keyframes),
         stride=stride,
+        keyframes=len(keyframes),
+        pieces_with_keyframes=solved_pieces,
         neighbour_pairs=len(neighbours),
         revisit_pairs=len(fitted),
         held_out_pairs=len(held),
