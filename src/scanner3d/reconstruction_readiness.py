@@ -739,13 +739,25 @@ def _fraction(count: int, total: int) -> float:
 
 @dataclass(frozen=True, slots=True)
 class TrackingEvidence:
-    """What the capture's own authority says about tracking loss."""
+    """What the capture's own authority says about tracking loss.
+
+    Every loss record in a capture the reader hands over ends one of three ways,
+    and the reader accounts for each exactly once: a validated recovery segment
+    closed it, a new piece followed it (since 2026-09-30 how a loss normally
+    ends - the scan carries on in the piece), or it is the one loss the capture
+    ENDED in, which nothing follows. The first two are counted together in
+    :attr:`recovered_episodes`; what :attr:`records_found` has left over is the
+    losses nothing follows, which is none or one.
+    """
 
     #: How many ``tracking-loss.json`` records this capture holds, across the
     #: root sweep and every segment.
     records_found: int
-    #: How many of them the authority accepted as closed by a validated
-    #: recovery segment. A recovered episode is HISTORY, not a refusal.
+    #: How many of them the authority accepted as closed: by a validated
+    #: recovery segment, or because a new piece followed and bound the loss. A
+    #: closed episode is HISTORY, not a refusal. The name is the schema's; a
+    #: piece is not a relocalization, but to this gate it is the same fact -
+    #: something follows the loss and the reader accepted what does.
     recovered_episodes: int
     #: True when at least one loss is not closed, or when the capture holding
     #: one could not be read at all.
@@ -774,16 +786,28 @@ class TrackingEvidence:
         # every combination of those two counts.
         #
         # :func:`tracking_evidence` reaches "resolved" only by handing the
-        # whole capture to the capture reader, which refuses any loss that is
-        # followed by something a validated recovery segment does not close -
-        # so a resolved record has closed every loss it found except, at most,
+        # whole capture to the capture reader, which refuses any loss that
+        # something follows and nothing closes. What closes a loss is a
+        # validated recovery segment or, since 2026-09-30, a new piece that
+        # binds it, and both are counted in ``recovered_episodes``: a hand-held
+        # scan whose every loss started a new piece is the ordinary case and
+        # holds as many as it likes. What is NOT counted there is a loss
+        # nothing follows, and only the last thing in a capture can be that -
         # the ONE the capture ended in (since 2026-09-24 a capture stopped
         # while it was still looking for the object is handed over as far as
-        # its last aligned frame; see capture_sequence.EndedLoss). It reaches
-        # "unresolved" only by returning before that answer exists or without
-        # one at all, so an unresolved or unreadable record has closed none. A
-        # record between the two is claiming a recovery state its own verdict
-        # says was never reached.
+        # its last aligned frame; see capture_sequence.EndedLoss). So a
+        # resolved record holds one such loss or none, and never two, because
+        # two cannot both be last. It reaches "unresolved" only by returning
+        # before that answer exists or without one at all, so an unresolved or
+        # unreadable record has closed none. A record between the two is
+        # claiming a recovery state its own verdict says was never reached.
+        #
+        # What a record cannot say is WHICH loss the open one is: it carries
+        # counts and no positions. That it sits last was established by the
+        # reader and re-checked by :func:`tracking_evidence` before it wrote
+        # "resolved", so this is the count half of the statement and cannot be
+        # the position half. A record that named the position would be a new
+        # schema version, not a stricter reading of this one.
         unresolved = _boolean(record, "unresolved", what)
         if unresolved and recovered:
             raise ReadinessRecordUnusable(
@@ -791,12 +815,14 @@ class TrackingEvidence:
                 "recovered episode(s); the capture reader is what validates a recovery, and a "
                 "record that never got an answer out of it has validated none"
             )
-        if not unresolved and found - recovered not in (0, 1):
+        open_losses = found - recovered
+        if not unresolved and open_losses not in (0, 1):
             raise ReadinessRecordUnusable(
-                f"{what} states a resolved tracking state with {recovered} of {found} loss "
-                "record(s) recovered; the capture reader refuses any loss that something follows "
-                "and no validated recovery segment closed, so a resolved capture has closed all "
-                "of them but, at most, the one it ended in"
+                f"{what} states a resolved tracking state with {open_losses} of its {found} loss "
+                f"record(s) neither recovered nor followed by a new piece ({recovered} closed); "
+                "the capture reader refuses any loss that something follows and nothing closes, "
+                "so a resolved capture holds at most the one loss it ended in, and a capture "
+                "ends once"
             )
         return cls(
             records_found=found,
@@ -1768,28 +1794,57 @@ def tracking_evidence(frames_dir: Path) -> tuple[TrackingEvidence, tuple[Readine
     except CaptureSequenceUnreadable as exc:
         evidence = TrackingEvidence(found, 0, unresolved=True, detail=_bounded(str(exc)))
         return evidence, (_failure(TRACKING_LOST, str(exc)),)
-    recovered = len(sequence.recoveries)
-    detail = (
-        f"{recovered} tracking-loss episode(s) in this capture were closed by a recovery segment "
-        f"the capture reader validated; {len(sequence.excluded)} frame(s) are on disk as the "
-        "evidence for those losses and are not part of the scan"
-    )
-    if sequence.piece_losses:
-        # Since 2026-09-30 a loss starts a new piece rather than waiting for a
-        # recovery: the run it ended is handed over to its last aligned frame,
-        # and the piece after it is joined by evidence or left out.
-        detail += (
-            f"; {len(sequence.piece_losses)} loss(es) were followed by a new piece, which "
-            "Reconstruct joins by evidence or leaves out"
-        )
+    recoveries = len(sequence.recoveries)
+    pieced = len(sequence.piece_losses)
     ended = sequence.ended_in_loss
+    ended_count = 0 if ended is None else 1
+    # Every loss record ends one of three ways and the reader accounts for each
+    # exactly once: a validated recovery segment closed it; a new piece followed
+    # it (since 2026-09-30 how a loss normally ends - the run it ended is handed
+    # over to its last aligned frame and the scan carries on in the piece, which
+    # Reconstruct joins by evidence or leaves out); or it is the one loss the
+    # capture ended in. The first two are the closed losses and are counted
+    # together, so what is left of ``found`` is exactly the losses nothing follows.
+    #
+    # That is asked of the reader's answer rather than assumed of it. A loss the
+    # answer leaves unexplained is open in a capture the reader has handed over,
+    # the contradiction :meth:`TrackingEvidence.from_dict` can count but cannot
+    # place, and it is refused here with the numbers instead of being written
+    # down as "resolved" in a record that would not read back. No rule about
+    # what closes a loss is applied - this is arithmetic on the authority's own
+    # answer - and no capture the reader accepts today reaches it.
+    accounted = recoveries + pieced + ended_count
+    if accounted != found:
+        unexplained = (
+            f"this capture holds {found} tracking-loss record(s) and the capture reader "
+            f"accounts for {accounted} of them ({recoveries} closed by a recovery segment, "
+            f"{pieced} followed by a new piece, {ended_count} that the capture ended in); a "
+            "loss it does not account for is still open, and what came after it is related to "
+            "what came before by nothing"
+        )
+        evidence = TrackingEvidence(found, 0, unresolved=True, detail=_bounded(unexplained))
+        return evidence, (_failure(TRACKING_LOST, unexplained),)
+    closed = recoveries + pieced
+    # Short enough to survive the bound whole, and ordered by what matters: how
+    # the losses ended, then where the scan ends, then what was left out. The
+    # counts are in the record's own fields; this says what they do not.
+    how: list[str] = []
+    if recoveries:
+        how.append(f"{recoveries} by a recovery segment the capture reader validated")
+    if pieced:
+        how.append(
+            f"{pieced} by a new piece (Reconstruct joins a piece by evidence or leaves it out)"
+        )
+    detail = f"{closed} of {found} tracking-loss record(s) were closed"
+    if how:
+        detail += f": {', '.join(how)}"
     if ended is not None:
         detail += (
-            f"; the capture ended while tracking was lost ({ended.location}), so the scan ends "
-            f"at frame {ended.loss.last_aligned_frame_index}, the last frame that aligned, and "
-            "the frames written as it was lost are among those left out"
+            f". The capture ended while tracking was lost ({ended.location}), so the scan ends "
+            f"at frame {ended.loss.last_aligned_frame_index}, the last frame that aligned"
         )
-    return TrackingEvidence(found, recovered, unresolved=False, detail=_bounded(detail)), ()
+    detail += f"; {len(sequence.excluded)} failed frame(s) stay on disk and out of the scan"
+    return TrackingEvidence(found, closed, unresolved=False, detail=_bounded(detail)), ()
 
 
 # -- gate 2: does this trajectory describe a scan? --------------------------

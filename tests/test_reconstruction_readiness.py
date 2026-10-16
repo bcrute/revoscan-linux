@@ -47,8 +47,12 @@ from scanner3d.capture_sequence import (
     FRAME_TEMPLATE,
     TRACKING_LOSS_STREAK,
     AlignmentFailure,
+    CaptureSequence,
+    CaptureSequenceUnreadable,
+    publish_piece,
     publish_recovery_segment,
     publish_tracking_loss,
+    read_capture_sequence,
     read_tracking_loss,
 )
 from scanner3d.coverage import coverage_map
@@ -61,6 +65,7 @@ from scanner3d.reconstruction_readiness import (
     COVERAGE_NOT_MEASURABLE,
     COVERAGE_UNSUPPORTED,
     DEFAULT_POLICY,
+    DETAIL_LIMIT,
     KIND,
     LIMITATIONS,
     POSE_EXCURSION_INSUFFICIENT,
@@ -869,6 +874,290 @@ def test_a_tampered_recovery_is_still_refused_by_the_authority(tmp_path: Path) -
     _, failures = tracking_evidence(capture)
 
     assert [failure.reason for failure in failures] == [TRACKING_LOST]
+
+
+# -- a scan in pieces, and the loss nothing follows -------------------------
+#
+# Since 2026-09-30 a tracking loss does not wait for a recovery: it starts a new
+# piece, the run it ended is handed over as far as its last aligned frame, and
+# the scan carries on. That is how a hand-held scan survives a loss (the owner's
+# rule is that a loss never ends a scan), so it has to read as CLOSED here,
+# exactly as a recovered one does. What a resolved record may still leave over
+# is the ONE loss the capture ended in. The record holds counts and not
+# positions, so which loss that was is never the record's to say: the reader
+# establishes it and ``tracking_evidence`` re-checks the reader's arithmetic.
+#
+# Item 12 of docs/code-review-20261015.md asked whether an open loss with placed
+# frames after it could pass. The authority refuses that capture outright; the
+# fixtures below are real folders so that this is shown and not assumed.
+
+
+def scan_in_pieces(capture: Path, *, losses: int, ended: bool) -> int:
+    """A capture that lost tracking ``losses`` times and carried on in a new piece each time.
+
+    Written by the publishers that own the records, in the order a scan writes
+    them: six aligned frames, the failed frames of the streak, the loss record,
+    then the piece that loss starts. With ``ended`` the last piece loses
+    tracking once more and the capture stops there. Returns the last frame
+    that aligned, which is where the scan ends.
+    """
+    index = 0
+    last_aligned = -1
+    previous = capture
+    for number in range(1, losses + 2):
+        run = capture
+        if number > 1:
+            run = publish_piece(
+                capture,
+                number=number,
+                start_index=index,
+                started_by="tracking_loss",
+                loss_dir=previous,
+            ).directory
+        write_frames(run, range(index, index + 6))
+        last_aligned = index + 5
+        index += 6
+        if number <= losses or ended:
+            write_frames(run, range(index, index + TRACKING_LOSS_STREAK))
+            publish_tracking_loss(
+                run, last_aligned_frame_index=last_aligned, failures=failures_from(index)
+            )
+            index += TRACKING_LOSS_STREAK
+        previous = run
+    return last_aligned
+
+
+def loss_then_a_resume(capture: Path) -> Path:
+    """A loss at frames 3-5 and a Resume piece holding frames 6-11 that does not bind it.
+
+    The one shape in which a loss has placed frames after it and nothing closes
+    it: a Resume starts a piece, but a piece after a Resume names no loss.
+    """
+    write_frames(capture, range(6))
+    publish_tracking_loss(capture, last_aligned_frame_index=2, failures=failures_from(3))
+    piece = publish_piece(capture, number=2, start_index=6, started_by="resume")
+    write_frames(piece.directory, range(6, 12))
+    return piece.directory
+
+
+def authoritys_refusal(capture: Path) -> str:
+    """The sentence the capture reader refuses ``capture`` with, whole and unbounded.
+
+    The readiness detail is that sentence cut at :data:`DETAIL_LIMIT` characters,
+    and the capture's path is the first thing in it, so how much of the sentence
+    survives depends on where the capture lives. What the authority NAMES is
+    therefore asserted on this, and the gate is only asked to return it.
+    """
+    with pytest.raises(CaptureSequenceUnreadable) as refusal:
+        read_capture_sequence(capture)
+    return str(refusal.value)
+
+
+def test_a_loss_followed_by_a_piece_that_binds_it_is_closed(tmp_path: Path) -> None:
+    """The ordinary hand-held loss: the scan went on, so the loss is history.
+
+    Only a recovery segment used to be counted as closing a loss, so this read
+    as ``1 record, 0 recovered`` - a capture that ENDED in its loss, with
+    frames after it. The reader's own account is the authority: a piece that
+    names the loss closes it.
+    """
+    capture = tmp_path / "capture"
+    capture.mkdir()
+    scan_in_pieces(capture, losses=1, ended=False)
+
+    evidence, failures = tracking_evidence(capture)
+
+    assert failures == ()
+    assert evidence.records_found == 1
+    assert evidence.recovered_episodes == 1
+    assert evidence.unresolved is False
+    assert "new piece" in evidence.detail
+    assert "ended while tracking was lost" not in evidence.detail
+    assert TrackingEvidence.from_dict(evidence.as_dict(), what="tracking") == evidence
+
+
+@pytest.mark.parametrize(
+    ("losses", "ended"),
+    [(2, False), (1, True), (2, True), (3, False)],
+    ids=["two-pieces", "piece-then-ended", "two-pieces-then-ended", "three-pieces"],
+)
+def test_a_scan_in_pieces_is_resolved_and_its_record_reads_back(
+    tmp_path: Path, losses: int, ended: bool
+) -> None:
+    """Every shape a hand-held scan leaves behind has to be a record that reads back.
+
+    Counted by recovery segments alone, two losses answered by pieces were
+    ``2 records, 0 recovered`` - the very record that two open losses make, and
+    the one :meth:`TrackingEvidence.from_dict` refuses - so an honest scan was
+    unreadable the moment its readiness record was read back. Here the losses
+    a piece followed are all counted closed and the loss the capture ended in,
+    if any, is the only one left over and is placed by the reader.
+    """
+    capture = tmp_path / "capture"
+    capture.mkdir()
+    last_aligned = scan_in_pieces(capture, losses=losses, ended=ended)
+
+    evidence, failures = tracking_evidence(capture)
+
+    assert failures == ()
+    assert evidence.records_found == losses + int(ended)
+    assert evidence.recovered_episodes == losses
+    assert evidence.unresolved is False
+    if ended:
+        assert "ended while tracking was lost" in evidence.detail
+        assert f"ends at frame {last_aligned}" in evidence.detail
+    else:
+        assert "ended while tracking was lost" not in evidence.detail
+    assert TrackingEvidence.from_dict(evidence.as_dict(), what="tracking") == evidence
+
+
+def test_a_scan_in_pieces_gets_a_readiness_verdict_that_reads_back(tmp_path: Path) -> None:
+    """The whole verdict, not only the tracking record, survives the strict reader."""
+    capture = tmp_path / "capture"
+    capture.mkdir()
+    scan_in_pieces(capture, losses=2, ended=True)
+    clouds, poses = orbit(16)
+
+    readiness = evaluate_readiness(capture, clouds, poses)
+
+    assert readiness.ready is True
+    assert readiness.tracking.records_found == 3
+    assert readiness.tracking.recovered_episodes == 2
+    assert (
+        ReconstructionReadiness.from_dict(
+            json.loads(json.dumps(readiness.as_dict(), allow_nan=False))
+        )
+        == readiness
+    )
+
+
+def test_a_recovered_loss_and_a_loss_the_capture_ended_in_read_as_they_did(
+    tmp_path: Path,
+) -> None:
+    """20260924-144314's shape as real files, and the control for what changed.
+
+    The first loss is closed by a validated recovery segment, the second is the
+    last thing in the capture. Pieces are not involved, so the counts must be
+    exactly what they were before pieces were counted: two records, one closed.
+    """
+    from tests.test_capture_sequence import accepted_evidence, transform
+
+    capture = tmp_path / "capture"
+    capture.mkdir()
+    write_frames(capture, range(6))
+    record = publish_tracking_loss(capture, last_aligned_frame_index=2, failures=failures_from(3))
+    loss = read_tracking_loss(capture)
+    assert loss is not None
+    segment = publish_recovery_segment(
+        capture,
+        loss_dir=record.parent,
+        loss=loss,
+        frames=[(6, b"a" * 70), (7, b"b" * 71), (8, b"c" * 72)],
+        transform=transform(0.25),
+        evidence=accepted_evidence(3),
+    ).directory
+    # The recovered run aligns frames 9-11 and loses the object again at 12-14.
+    write_frames(segment, range(9, 15))
+    publish_tracking_loss(segment, last_aligned_frame_index=11, failures=failures_from(12))
+
+    evidence, failures = tracking_evidence(capture)
+
+    assert failures == ()
+    assert evidence.records_found == 2
+    assert evidence.recovered_episodes == 1
+    assert evidence.unresolved is False
+    assert "1 by a recovery segment" in evidence.detail
+    assert "new piece" not in evidence.detail
+    assert "ends at frame 11" in evidence.detail
+    assert TrackingEvidence.from_dict(evidence.as_dict(), what="tracking") == evidence
+
+
+def test_a_loss_with_placed_frames_after_it_that_nothing_closes_is_refused_and_named(
+    tmp_path: Path,
+) -> None:
+    """An open loss in the MIDDLE of a capture does not pass, and the refusal says where.
+
+    Frames 6-11 follow the loss at 3-5 and are related to the frames before it
+    by nothing: a Resume piece names no loss and no recovery closed it. The
+    capture reader refuses that, and its sentence names the loss, the frames
+    that failed, the last frame that aligned and the record that holds them.
+    """
+    capture = tmp_path / "capture"
+    capture.mkdir()
+    loss_then_a_resume(capture)
+
+    evidence, failures = tracking_evidence(capture)
+
+    assert [failure.reason for failure in failures] == [TRACKING_LOST]
+    assert evidence.unresolved is True
+    assert (evidence.records_found, evidence.recovered_episodes) == (1, 0)
+    said = authoritys_refusal(capture)
+    assert "frames 3 through 5" in said
+    assert "frame 2" in said
+    assert "tracking-loss.json" in said
+    # The gate returns that sentence and not a paraphrase of it, cut at the bound.
+    assert failures[0].detail.startswith(said[:DETAIL_LIMIT])
+    assert evidence.detail == failures[0].detail
+    assert TrackingEvidence.from_dict(evidence.as_dict(), what="tracking") == evidence
+
+
+def test_two_losses_that_nothing_closes_are_refused_and_the_first_is_named(
+    tmp_path: Path,
+) -> None:
+    """More than one open loss is no more acceptable than one, and none is counted closed.
+
+    The resumed piece loses tracking again, so the capture holds two records
+    and neither is closed or the one the capture ended in. The authority stops
+    at the first and names it; the record states the unresolved state with
+    nothing recovered, which is the only combination the strict reader accepts.
+    """
+    capture = tmp_path / "capture"
+    capture.mkdir()
+    resumed = loss_then_a_resume(capture)
+    publish_tracking_loss(resumed, last_aligned_frame_index=8, failures=failures_from(9))
+
+    evidence, failures = tracking_evidence(capture)
+
+    assert [failure.reason for failure in failures] == [TRACKING_LOST]
+    assert evidence.unresolved is True
+    assert (evidence.records_found, evidence.recovered_episodes) == (2, 0)
+    said = authoritys_refusal(capture)
+    assert "frames 3 through 5" in said
+    assert failures[0].detail.startswith(said[:DETAIL_LIMIT])
+    assert TrackingEvidence.from_dict(evidence.as_dict(), what="tracking") == evidence
+
+
+def test_a_loss_the_reader_does_not_account_for_is_refused_with_the_numbers(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The reader's answer is checked and not trusted: a loss it leaves out is open.
+
+    No capture the reader hands over today reaches this, because it accounts
+    for every loss record exactly once - which the shapes above exercise - so
+    the reader is made to answer as a future one with a hole in it might: the
+    loss a piece closed goes missing from its answer. The gate must not write
+    "resolved" into a record that the strict reader would then refuse.
+    """
+    import scanner3d.capture_sequence as authority
+
+    capture = tmp_path / "capture"
+    capture.mkdir()
+    scan_in_pieces(capture, losses=1, ended=False)
+    real = authority.read_capture_sequence
+
+    def forgetful(directory: Path) -> CaptureSequence:
+        return replace(real(directory), piece_losses=())
+
+    monkeypatch.setattr(authority, "read_capture_sequence", forgetful)
+
+    evidence, failures = tracking_evidence(capture)
+
+    assert [failure.reason for failure in failures] == [TRACKING_LOST]
+    assert evidence.unresolved is True
+    assert (evidence.records_found, evidence.recovered_episodes) == (1, 0)
+    assert "accounts for 0 of them" in evidence.detail
+    assert "accounts for 0 of them" in failures[0].detail
+    assert TrackingEvidence.from_dict(evidence.as_dict(), what="tracking") == evidence
 
 
 # -- everything at once -----------------------------------------------------
@@ -1874,16 +2163,38 @@ def test_a_policy_value_outside_its_domain_is_refused(name: str, value: object) 
 def test_a_resolved_tracking_state_with_two_open_losses_is_refused() -> None:
     """Codex's first reproduction, as the capture reader now draws the line.
 
-    The reader refuses any loss that something follows and no validated
-    recovery closed, and since 2026-09-24 hands over a capture that simply
-    ENDED in its loss - so a resolved capture can hold at most ONE loss nothing
-    closed, the last one. Two open losses beside "resolved" is a record
-    asserting that the authority passed a capture it refuses.
+    The reader refuses any loss that something follows and nothing closes - a
+    validated recovery or, since 2026-09-30, a new piece that binds it - and
+    since 2026-09-24 hands over a capture that simply ENDED in its loss, so a
+    resolved capture can hold at most ONE loss nothing closed, the last one.
+    Two open losses beside "resolved" is a record asserting that the authority
+    passed a capture it refuses.
     """
     record = full_record()
     record["tracking"].update(records_found=2, recovered_episodes=0, unresolved=False)
 
     with pytest.raises(ReadinessRecordUnusable, match="resolved tracking state"):
+        ReconstructionReadiness.from_dict(record)
+
+
+@pytest.mark.parametrize(
+    ("found", "recovered"),
+    [(2, 0), (3, 1), (4, 0), (5, 2)],
+)
+def test_a_resolved_tracking_state_names_how_many_losses_nothing_closed(
+    found: int, recovered: int
+) -> None:
+    """The refusal counts: the closed losses are subtracted, and the rest are open.
+
+    Losses a piece followed are closed and are counted with the recovered ones,
+    so a resolved record is refused only for what is left over, and the message
+    says how much that is. Two left over cannot both have been last.
+    """
+    record = full_record()
+    record["tracking"].update(records_found=found, recovered_episodes=recovered, unresolved=False)
+    open_losses = found - recovered
+
+    with pytest.raises(ReadinessRecordUnusable, match=rf"{open_losses} of its {found} loss record"):
         ReconstructionReadiness.from_dict(record)
 
 
@@ -1911,7 +2222,10 @@ def test_an_unresolved_tracking_state_cannot_claim_a_validated_recovery() -> Non
         (2, 2, False, ()),
         (1, 0, False, ()),
         (2, 1, False, ()),
+        (3, 3, False, ()),
+        (3, 2, False, ()),
         (1, 0, True, (TRACKING_LOST,)),
+        (2, 0, True, (TRACKING_LOST,)),
         (0, 0, True, (TRACKING_LOSS_UNREADABLE,)),
     ],
 )
@@ -1922,10 +2236,12 @@ def test_every_tracking_state_the_authority_can_leave_behind_reads_back(
 
     A healthy capture, a capture whose losses were all validly recovered, a
     capture that ended in its only loss, one that recovered once and ended in
-    its second (20260924-144314), a capture the authority refused, and a
-    capture that could not be listed or read at all. All of them must still
-    read back, because a rule that refused any of them would make an honest
-    record unreadable.
+    its second (20260924-144314), a hand-held scan whose three losses each
+    started a new piece, one whose first two did and which ended in its third,
+    a capture the authority refused for one loss or for two that nothing
+    closed, and a capture that could not be listed or read at all. All of them
+    must still read back, because a rule that refused any of them would make an
+    honest record unreadable.
     """
     record = full_record()
     record["tracking"].update(
