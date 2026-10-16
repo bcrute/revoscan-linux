@@ -10,7 +10,7 @@ from typing import Any
 from unittest.mock import patch
 
 from scanner_candidate_audit import pose, projection
-from scanner_motion_replay import load_inputs
+from scanner_replay_inputs import load_inputs
 
 from scanner3d import coherence
 from scanner3d.cli import DEPTH_SCALE_METRES
