@@ -50,9 +50,6 @@ from scanner3d.capture_sequence import (
     read_tracking_loss,
 )
 from scanner3d.geometry import rotation_about_axis
-from scanner3d.gui import (
-    TRACKING_RECOVERED_STATE,
-)
 from scanner3d.relocalize import (
     MAX_ATTEMPTS,
     MAX_TENTATIVE_FRAMES,
@@ -414,7 +411,7 @@ def test_the_piece_after_a_loss_is_written_whole_and_joined_live_when_two_search
     assert [frame.index for frame in piece.frames] == list(range(15, 24))
     assert piece.join is not None
     assert (piece.join.anchor_index, piece.join.reference_index) == (15, LAST_ALIGNED)
-    assert TRACKING_RECOVERED_STATE not in states(window)
+    assert set(states(window)) <= {"running", "paused"}
     assert "was recognised and joined" in details(window)
 
 

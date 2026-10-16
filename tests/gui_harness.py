@@ -702,6 +702,9 @@ class CaptureWindow:
         self._static_regions = StaticRegionTracker()
         self._said_plausibility = ""
         self._plausibility_label = FakeLabel()
+        #: The distance line, which the run boundaries clear with the other two.
+        self._said_distance = ""
+        self._distance_label = FakeLabel()
         #: The real run identity, so a capture that ends without moving it on
         #: - and therefore leaves the last run's frames able to reach this
         #: one's panel - fails here rather than passing quietly.
@@ -732,12 +735,10 @@ class CaptureWindow:
         #: The running capture's pause request, made by the real
         #: :meth:`ScannerWindow._start_capture` and dropped when it ends.
         self._pause: gui.PauseControl | None = None
-        #: What the capture said when it lost tracking, or ``None``. The window
-        #: owns this and several of its slots read it, so a stand-in without it
-        #: would fail on the first frame rather than answer the question.
-        self._tracking_loss: str | None = None
-        #: What the capture said when it lost tracking and could NOT record it.
-        #: A separate field for a separate claim; see
+        #: What the capture said when it lost tracking and could NOT record it,
+        #: or ``None``. The window owns this and several of its slots read it,
+        #: so a stand-in without it would fail on the first frame rather than
+        #: answer the question; see
         #: :data:`~scanner3d.gui.TRACKING_LOSS_UNRECORDED_STATE`.
         self._tracking_loss_unrecorded: str | None = None
         self._aligned_frames = 0
@@ -798,12 +799,8 @@ class CaptureWindow:
     def _write_project(self, target: Path, capture: dict[str, object]) -> Path | None:
         return ScannerWindow._write_project(cast(ScannerWindow, self), target, capture)
 
-    def _finish_project(
-        self, *, frames: int | None, stopped: bool, tracking_lost: bool = False
-    ) -> None:
-        ScannerWindow._finish_project(
-            cast(ScannerWindow, self), frames=frames, stopped=stopped, tracking_lost=tracking_lost
-        )
+    def _finish_project(self, *, frames: int | None, stopped: bool) -> None:
+        ScannerWindow._finish_project(cast(ScannerWindow, self), frames=frames, stopped=stopped)
 
     def _load_depth_band(self) -> None:
         ScannerWindow._load_depth_band(cast(ScannerWindow, self))
@@ -988,17 +985,8 @@ class CaptureWindow:
         self.pause_states.append(cast(gui.PauseState, state))
         ScannerWindow._show_pause_state(cast(ScannerWindow, self), cast(gui.PauseState, state))
 
-    def _show_tracking_lost(self, detail: str) -> None:
-        ScannerWindow._show_tracking_lost(cast(ScannerWindow, self), detail)
-
     def _show_tracking_loss_unrecorded(self, detail: str) -> None:
         ScannerWindow._show_tracking_loss_unrecorded(cast(ScannerWindow, self), detail)
-
-    def _show_recovering_tracking(self, detail: str, summary: str = "") -> None:
-        ScannerWindow._show_recovering_tracking(cast(ScannerWindow, self), detail, summary)
-
-    def _show_tracking_recovered(self, detail: str) -> None:
-        ScannerWindow._show_tracking_recovered(cast(ScannerWindow, self), detail)
 
     @property
     def _lost_tracking(self) -> bool:
@@ -1137,6 +1125,9 @@ class PreviewWindow:
         self._static_regions = StaticRegionTracker()
         self._said_plausibility = ""
         self._plausibility_label = FakeLabel()
+        #: The distance line. See :class:`CaptureWindow`.
+        self._said_distance = ""
+        self._distance_label = FakeLabel()
         #: The real run identity. See :class:`CaptureWindow`.
         self._depth_run = 0
         #: What a real window would have to wait for. ``None`` is "no previous

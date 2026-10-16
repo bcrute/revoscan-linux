@@ -850,12 +850,14 @@ def test_the_pause_state_the_capture_publishes_is_what_the_toolbar_follows() -> 
 
 
 def test_the_action_says_resume_only_while_the_capture_says_it_is_paused() -> None:
-    """The words follow the published STATE, through every state there is.
+    """The words follow the published STATE, through every state the capture publishes.
 
-    ``relocalizing`` is the one worth spelling out: the operator has pressed
-    resume, frames are being collected, and pressing the control again would
-    pause - so it says Pause, even though the capture is not committing
-    anything at that moment.
+    ``running`` straight after ``paused`` is the one worth spelling out: the
+    operator has pressed Resume, frames are being collected into the next piece,
+    and pressing the control again would pause - so it says Pause, even though
+    the capture is not yet joined to anything. (A ``relocalizing`` state used to
+    stand for this step; the capture publishes none now, so the window no
+    longer draws one.)
     """
     window = CaptureWindow(frames=1)
     assert window._pause_action.text == gui.PAUSE_TITLE
@@ -863,7 +865,7 @@ def test_the_action_says_resume_only_while_the_capture_says_it_is_paused() -> No
     window._show_pause_state(PauseState(state="paused", detail="PAUSED after 9", paused=True))
     assert window._pause_action.text == gui.RESUME_TITLE
 
-    window._show_pause_state(PauseState(state="relocalizing", detail="Placing", paused=False))
+    window._show_pause_state(PauseState(state="running", detail="Piece 2", paused=False))
     assert window._pause_action.text == gui.PAUSE_TITLE
 
     window._show_pause_state(PauseState(state="paused", detail="PAUSED again", paused=True))

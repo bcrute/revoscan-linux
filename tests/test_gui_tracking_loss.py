@@ -62,7 +62,6 @@ from scanner3d.gui import (
     PAUSE_TOOLTIP,
     TRACKING_LOSS_UNRECORDED_STATE,
     TRACKING_LOST_PAUSE_TITLE,
-    TRACKING_LOST_STATE,
 )
 from scanner3d.tracking import TRACK_NO_CANDIDATE_TYPE
 from tests.fake_v4l2 import stream_kernel, stream_node, whole_frame
@@ -168,8 +167,8 @@ def test_two_consecutive_failures_are_a_dropout_and_not_a_loss(
 
     run(window, stream_kernel, 6)
 
-    assert window._tracking_loss is None
-    assert TRACKING_LOST_STATE not in states(window)
+    assert not window._lost_tracking
+    assert TRACKING_LOSS_UNRECORDED_STATE not in states(window)
     assert read_tracking_loss(capture_of(window)) is None
     assert len(window.raw_frames_on_disk()) == 6
     assert saved(window) == [1, 2, 3, 4, 5, 6]
@@ -238,7 +237,7 @@ def test_one_alignment_that_works_resets_the_streak(stream_kernel, capture_dir: 
 
     run(window, stream_kernel, 8)
 
-    assert window._tracking_loss is None
+    assert not window._lost_tracking
     assert read_tracking_loss(capture_of(window)) is None
     assert len(window.raw_frames_on_disk()) == 8
     assert saved(window) == [1, 2, 3, 4, 5, 6, 7, 8]
@@ -305,7 +304,7 @@ def test_two_frames_that_deproject_to_nothing_are_a_dropout_and_not_a_loss(
 
     run(window, stream_kernel, 6)
 
-    assert window._tracking_loss is None
+    assert not window._lost_tracking
     assert read_tracking_loss(capture_of(window)) is None
     assert len(window.raw_frames_on_disk()) == 6
 
@@ -359,7 +358,7 @@ def test_one_usable_frame_resets_a_streak_of_unusable_ones(
 
     run(window, stream_kernel, 8)
 
-    assert window._tracking_loss is None
+    assert not window._lost_tracking
     assert read_tracking_loss(capture_of(window)) is None
     assert len(window.raw_frames_on_disk()) == 8
 
@@ -401,9 +400,9 @@ def test_a_stop_landing_inside_a_frame_is_not_the_third_failure(
 
     run(window, stream_kernel, 12)
 
-    assert window._tracking_loss is None
     assert window._tracking_loss_unrecorded is None
-    assert TRACKING_LOST_STATE not in states(window)
+    assert not window._lost_tracking
+    assert TRACKING_LOSS_UNRECORDED_STATE not in states(window)
     assert read_tracking_loss(capture_of(window)) is None
     assert window.stopped == 1
 
@@ -439,14 +438,14 @@ def test_a_loss_that_cannot_be_recorded_fails_the_capture_instead_of_continuing(
     assert len(window.raw_frames_on_disk()) == 4
     assert not (capture_of(window) / TRACKING_LOSS_RECORD_NAME).exists()
     assert "could NOT be written" in details(window)
-    # The formal loss is never CLAIMED, because the thing it claims - a record
-    # on disk - is not there. The state published says so in as many words, and
-    # the window's recorded-loss field stays empty so no closing sentence sends
-    # the operator to a file that does not exist.
-    assert TRACKING_LOST_STATE not in states(window)
+    # The loss is never CLAIMED as recorded, because the thing that would make
+    # it so - a record on disk - is not there. The one state published says so
+    # in as many words, so nothing sends the operator to a file that does not
+    # exist.
     assert states(window).count(TRACKING_LOSS_UNRECORDED_STATE) == 1
-    assert window._tracking_loss is None
+    assert set(states(window)) <= {"running", "paused", TRACKING_LOSS_UNRECORDED_STATE}
     assert window._tracking_loss_unrecorded is not None
+    assert window._lost_tracking
     assert f"NO {TRACKING_LOSS_RECORD_NAME}" in details(window)
     # Pause is still taken away. Containment happened whatever the disk did.
     assert window._pause_action.text == TRACKING_LOST_PAUSE_TITLE
@@ -516,8 +515,8 @@ def test_each_loss_is_recorded_once_in_the_piece_it_happened_in(
     each piece is one frame and a loss. Each loss is recorded once, in the
     directory of the piece that lost tracking, and each starts the next piece -
     the last of them with nothing in it, because the capture ended - so the
-    capture never stops writing, and the formal lost state (which ends a scan)
-    is never published.
+    capture never stops writing, and no loss state (which would end a scan) is
+    ever published: the window is only ever told that it is running.
     """
     window = CaptureWindow(frames=24)
     live(failed_alignments=set(range(1, 25)))
@@ -526,7 +525,7 @@ def test_each_loss_is_recorded_once_in_the_piece_it_happened_in(
 
     records = sorted(capture_of(window).rglob(TRACKING_LOSS_RECORD_NAME))
     assert len(records) == 6
-    assert TRACKING_LOST_STATE not in states(window)
+    assert set(states(window)) <= {"running", "paused"}
     assert window.report.count("TRACKING LOST") == 6
     sequence = read_capture_sequence(capture_of(window))
     assert [len(piece.frames) for piece in sequence.pieces] == [1, 1, 1, 1, 1, 1, 0]
@@ -553,7 +552,6 @@ def test_stopping_after_a_loss_says_the_scan_is_in_pieces_and_offers_reconstruct
     report = window.report
     assert "scanned in 2 pieces" in report
     assert "joins them by evidence" in report
-    assert "lost track of where the object was" not in report
     assert "written while tracking was lost" in report
 
 

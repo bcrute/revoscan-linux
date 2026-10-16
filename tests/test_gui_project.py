@@ -133,7 +133,7 @@ def test_stopping_a_reconstruction_writes_no_capture_ending_into_any_project(
     before_a, before_b = project_a.read_bytes(), project_b.read_bytes()
     assert read_project(project_a).capture["stopped_early"] is False
     # What the last capture leaves in the window, and a Stop that is not its own.
-    window._tracking_loss = "tracking was lost at frame 3"
+    window._tracking_loss_unrecorded = "tracking was lost at frame 3"
     window.worker.cancel()
     mark = len(window.logged)
 
