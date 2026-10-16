@@ -97,7 +97,7 @@ import enum
 import importlib
 import math
 import sys
-from collections.abc import Iterable, Iterator, Mapping, Sequence
+from collections.abc import Iterable, Iterator, Sequence
 from dataclasses import dataclass
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Final
@@ -111,13 +111,6 @@ from scanner3d.depth_metric import (
 )
 from scanner3d.errors import DoctorStatus, ScannerError
 from scanner3d.geometry import Point, Rigid
-from scanner3d.tsdf_input import (
-    MEASURED_WEIGHT,
-    PROVENANCE_MEASURED,
-    PROVENANCE_NAMES,
-    PROVENANCE_TEMPORALLY_RECONSTRUCTED,
-    WeightedDepthFrame,
-)
 
 # Imported across the module boundary for the same reason
 # :mod:`scanner3d.depth_metric` does it: the one depth mode this repository
@@ -138,7 +131,6 @@ if TYPE_CHECKING:  # pragma: no cover - typing only, never imported at runtime
     FloatArray = NDArray[numpy.float64]
     BoolArray = NDArray[numpy.bool_]
     IndexArray = NDArray[numpy.int64]
-    ProvenanceArray = NDArray[numpy.uint8]
 
 #: Every top-level report this module emits stamps this.
 SCHEMA_VERSION: Final = 1
@@ -344,18 +336,6 @@ class ZeroLevelCeilingExceeded(TsdfNotAllowed):
 
 class VolumeEmpty(TsdfNotAllowed):
     """A bounding box was asked for around no points at all."""
-
-
-class WeightedInputUnusable(TsdfNotAllowed):
-    """Something offered to :meth:`TsdfVolume.integrate_weighted` is not a weighted frame.
-
-    Raised before a single voxel is touched, like every other refusal here.
-    The frames themselves are :class:`~scanner3d.tsdf_input.WeightedDepthFrame`
-    instances, which have already bound their own provenance to their own raw
-    bytes and to the accepted completion result behind them - so this refusal
-    is about what the CALL was handed, and never about re-litigating a frame
-    that type already validated.
-    """
 
 
 # --- the configuration --------------------------------------------------------
@@ -855,141 +835,6 @@ class TsdfEvidence:
 
 
 @dataclass(frozen=True, slots=True)
-class WeightedInputSummary:
-    """Every weighted SAMPLE offered to this field, by provenance.
-
-    Input counts, not voxel observations: these are what the frames carried,
-    summed over the frames, and they do not depend on where the volume is or
-    which voxels the camera could see. A partition of the samples offered.
-    """
-
-    measured: int
-    temporally_reconstructed: int
-    spatially_excluded: int
-    missing: int
-    #: The fusion weight the frames carried, before any geometry: the
-    #: :func:`math.fsum` of each frame's own correctly rounded total.
-    offered_weight: float
-
-    @property
-    def samples(self) -> int:
-        return (
-            self.measured + self.temporally_reconstructed + self.spatially_excluded + self.missing
-        )
-
-    def as_dict(self) -> dict[str, object]:
-        return {
-            "measured": self.measured,
-            "temporally_reconstructed": self.temporally_reconstructed,
-            "spatially_excluded": self.spatially_excluded,
-            "missing": self.missing,
-            "samples": self.samples,
-            "offered_weight": self.offered_weight,
-            "partitions": (
-                "measured plus temporally_reconstructed plus spatially_excluded plus missing "
-                "equals samples, which is frames_offered times the samples in one frame"
-            ),
-            "spatially_excluded_weight": 0.0,
-            "spatially_excluded_weight_is": (
-                "exactly zero, always: a single-frame estimate no independent view confirmed "
-                "offers a no-return code at weight zero, which integration treats as absence"
-            ),
-        }
-
-
-@dataclass(frozen=True, slots=True)
-class WeightedIntegrationEvidence:
-    """What :meth:`TsdfVolume.integrate_weighted` did, in numbers a reader can audit.
-
-    Immutable, and a snapshot, exactly as :class:`TsdfEvidence` is. It is
-    published BESIDE that record rather than instead of it: the base evidence
-    still partitions every ``(frame, voxel)`` pair this volume was offered,
-    including the weighted ones, and this record says what the provenance and
-    the weights added on top.
-
-    ``contribution`` is the total fusion weight that actually reached voxels -
-    the sum, over accepted voxel observations, of the geometric weight the
-    configured :class:`WeightPolicy` gives times the sample's own fusion
-    weight. It is accumulated as a compensated (Neumaier) sum over per-chunk
-    :func:`math.fsum` partials taken in flat-voxel-index order, which is a
-    fixed order both backends visit voxels in - so it is deterministic, and
-    identical on the reference and the accelerated path rather than merely
-    close. It is NOT claimed to be the exactly rounded sum of every individual
-    product.
-    """
-
-    config: TsdfConfig
-    backend: str
-    frames_offered: int
-    frames_integrated: int
-    inputs: WeightedInputSummary
-    voxel_updates: int
-    #: Voxel observations whose offered sample carried no weight at all -
-    #: spatially excluded, or missing. They took the same path a raw no-return
-    #: takes, so they are also counted under
-    #: :attr:`IgnoredReason.NO_RETURN` in the base accounting, and they are
-    #: named separately here because a zero weight and an absent return are the
-    #: same arithmetic reached for two different reasons.
-    zero_weight_observations: int
-    contribution: float
-    #: The same total, split by the provenance of the sample that produced each
-    #: accepted voxel observation. One entry per name in
-    #: :data:`~scanner3d.tsdf_input.PROVENANCE_NAMES`, always present, and the
-    #: four add back to :attr:`contribution`.
-    #:
-    #: The two excluded provenances are here to be MEASURED at zero rather than
-    #: asserted at zero. Nothing in this record states that an unconfirmed
-    #: single-frame estimate contributed nothing; the accumulator does, because
-    #: a weighting defect that let one through would land in this mapping and
-    #: nowhere else. Each entry is accumulated exactly as
-    #: :attr:`contribution` is, so it is deterministic and identical on both
-    #: backends.
-    contribution_by_provenance: Mapping[str, float]
-    #: Weighted calls this volume refused. A refused call changed no value, no
-    #: weight, no count and no frame total; it is recorded so that a run which
-    #: was offered a malformed frame does not look like a run that was not.
-    refusals: int
-    limitations: tuple[str, ...]
-
-    def as_dict(self) -> dict[str, object]:
-        return {
-            "schema_version": SCHEMA_VERSION,
-            "config": self.config.as_dict(),
-            "backend": self.backend,
-            "frames": {"offered": self.frames_offered, "integrated": self.frames_integrated},
-            "inputs": self.inputs.as_dict(),
-            "accounting": {
-                "voxel_updates": self.voxel_updates,
-                "zero_weight_observations": self.zero_weight_observations,
-                "contribution": self.contribution,
-                "contribution_is": (
-                    "the geometric weight times the sample's fusion weight, summed over accepted "
-                    "voxel observations as a Neumaier sum of per-chunk math.fsum partials in "
-                    "flat-voxel-index order: deterministic, and identical on both backends"
-                ),
-                "contribution_by_provenance": dict(self.contribution_by_provenance),
-                "contribution_by_provenance_is": (
-                    "the same total split by the provenance of the sample behind each accepted "
-                    "voxel observation, accumulated the same way. The excluded provenances are "
-                    "measured at zero here rather than asserted at zero anywhere"
-                ),
-                "refusals": self.refusals,
-            },
-            "weighting": {
-                "measured_weight": MEASURED_WEIGHT,
-                "excluded_provenances": ["spatially_excluded", "missing"],
-                "zero_weight_is": (
-                    "identical to absence: a zero-weight sample updates no voxel and cannot turn "
-                    "an unobserved voxel into an observed one"
-                ),
-            },
-            "dimensional_accuracy_claimed": False,
-            "physical_improvement_claimed": False,
-            "limitations": list(self.limitations),
-        }
-
-
-@dataclass(frozen=True, slots=True)
 class VoxelSample:
     """One voxel's stored value, for auditing the field directly."""
 
@@ -1127,25 +972,6 @@ def resolve_backend(name: str) -> str:
 # --- the field ----------------------------------------------------------------
 
 
-def _accumulate(total: float, error: float, value: float) -> tuple[float, float]:
-    """One Neumaier step: ``total + value``, carrying the lost low bits in ``error``.
-
-    A plain running float sum over a long capture loses exactly the small
-    addends it is being kept to count - a fusion weight of 0.3 added to a total
-    of ten million disappears - and a list of every addend would grow without
-    bound over a sweep. The compensated form is neither: constant memory, and
-    the compensation term makes the result independent of how large the running
-    total has become. It is deterministic for a given sequence of addends,
-    which is what lets both backends publish the identical number.
-    """
-    updated = total + value
-    if abs(total) >= abs(value):
-        error += (total - updated) + value
-    else:
-        error += (value - updated) + total
-    return updated, error
-
-
 class TsdfVolume:
     """A truncated signed-distance field, and the frames folded into it so far.
 
@@ -1164,23 +990,12 @@ class TsdfVolume:
     __slots__ = (
         "_backend",
         "_config",
-        "_contribution",
-        "_contribution_by",
-        "_contribution_error",
         "_frames_integrated",
         "_frames_offered",
         "_ignored",
-        "_offered_weight",
-        "_offered_weight_error",
         "_tsdf",
         "_updates",
         "_weight",
-        "_weighted_frames_integrated",
-        "_weighted_frames_offered",
-        "_weighted_inputs",
-        "_weighted_refusals",
-        "_weighted_updates",
-        "_zero_weight",
     )
 
     def __init__(self, config: TsdfConfig, *, backend: str = AUTO_BACKEND) -> None:
@@ -1213,36 +1028,6 @@ class TsdfVolume:
         self._frames_integrated = 0
         self._updates = 0
         self._ignored: dict[IgnoredReason, int] = dict.fromkeys(IgnoredReason, 0)
-        # The weighted accounting, kept beside the base one rather than folded
-        # into it: the base counters partition every (frame, voxel) pair this
-        # volume was ever offered, weighted or not, and these say what the
-        # provenance and the weights added on top of that.
-        self._weighted_frames_offered = 0
-        self._weighted_frames_integrated = 0
-        self._weighted_updates = 0
-        self._weighted_refusals = 0
-        self._zero_weight = 0
-        self._weighted_inputs: dict[str, int] = {
-            "measured": 0,
-            "temporally_reconstructed": 0,
-            "spatially_excluded": 0,
-            "missing": 0,
-        }
-        # Two Neumaier accumulators. A running float sum of a long capture's
-        # weights loses the small addends it is meant to be counting; a list of
-        # every addend would grow without bound. The compensated form is
-        # neither, and - because both backends add the same per-chunk partials
-        # in the same order - it produces the identical float on each.
-        self._contribution = 0.0
-        self._contribution_error = 0.0
-        # The same accumulator, once per provenance, so the split is measured
-        # in the fusion loop rather than reasoned about afterwards. Fixed at
-        # four entries, whatever a capture contains.
-        self._contribution_by: dict[str, tuple[float, float]] = dict.fromkeys(
-            PROVENANCE_NAMES, (0.0, 0.0)
-        )
-        self._offered_weight = 0.0
-        self._offered_weight_error = 0.0
 
     @property
     def config(self) -> TsdfConfig:
@@ -1354,103 +1139,6 @@ class TsdfVolume:
             if self._updates > before:
                 self._frames_integrated += 1
 
-    def integrate_weighted(
-        self,
-        frames: Sequence[WeightedDepthFrame],
-        poses: Sequence[Rigid],
-        *,
-        intrinsics: IntrinsicsRecord,
-        depth_scale: float,
-    ) -> None:
-        """Fold provenance-weighted ``frames`` into the field at ``poses``.
-
-        The same projective arithmetic :meth:`integrate` does, with one change
-        and only one: the geometric weight the configured
-        :class:`WeightPolicy` gives an accepted voxel observation is multiplied
-        by the sample's own
-        :meth:`~scanner3d.tsdf_input.WeightedDepthFrame.weight_at`. A measured
-        sample weighs :data:`~scanner3d.tsdf_input.MEASURED_WEIGHT`, so
-
-            ``volume.integrate_weighted([weighted_raw_frame(raw)], poses, ...)``
-
-        produces byte-for-byte the field that
-
-            ``volume.integrate([raw], poses, ...)``
-
-        produces - the equivalence is not approximate, it is multiplication by
-        one, and :mod:`tests.test_tsdf` compares the buffers directly.
-
-        A sample carrying weight zero - a single-frame spatial estimate no
-        independent view confirmed, or a sample nothing recovered at all -
-        takes the SAME path a raw no-return takes: it updates no voxel, it is
-        counted under :attr:`IgnoredReason.NO_RETURN` in the base accounting
-        and under
-        :attr:`WeightedIntegrationEvidence.zero_weight_observations` here, and
-        it cannot turn an unobserved voxel into an observed one. Absence and
-        zero weight are the same thing, deliberately.
-
-        Poses run in the same direction :meth:`integrate` documents: each maps
-        ITS FRAME'S camera coordinates into the model frame.
-
-        Validated whole, before the field is touched. A frame that is not a
-        :class:`~scanner3d.tsdf_input.WeightedDepthFrame`, a pose count that
-        does not match, or more frames than the per-call ceiling leaves every
-        value, every weight, every evidence count and every frame total exactly
-        as it found them - and increments only the refusal counter, so a run
-        that was offered something malformed does not look like a run that was
-        not.
-        """
-        try:
-            for position, frame in enumerate(frames):
-                if not isinstance(frame, WeightedDepthFrame):
-                    raise WeightedInputUnusable(
-                        f"frame {position} is {frame!r}, and weighted integration takes a "
-                        "scanner3d.tsdf_input.WeightedDepthFrame - the type that has bound its "
-                        "own provenance to its own raw bytes and to the accepted completion "
-                        "result behind it. Raw bytes carry no provenance and go through "
-                        "integrate()"
-                    )
-            if len(frames) != len(poses):
-                raise PoseCountMismatch(
-                    f"{len(frames)} weighted frames were offered with {len(poses)} poses. "
-                    "Nothing was integrated, for the same reason integrate() refuses it: a "
-                    "silently mispaired fusion is not a partial scan but a wrong one"
-                )
-            if len(frames) > MAX_FRAMES_PER_CALL:
-                raise FrameCountExceeded(
-                    f"{len(frames)} weighted frames in one call is past the "
-                    f"{MAX_FRAMES_PER_CALL} ceiling; nothing was integrated. Split the sequence "
-                    "across several calls rather than widening the ceiling"
-                )
-            fx, fy, cx, cy = ensure_intrinsics_usable(intrinsics)
-            scale = ensure_scale_usable(depth_scale)
-        except ScannerError:
-            # Every refusal, including the intrinsics and depth-scale gates
-            # scanner3d.depth_metric owns. A refused call is still a call this
-            # volume was offered, and a run that was handed something malformed
-            # should not read like a run that was not.
-            self._weighted_refusals += 1
-            raise
-
-        for frame, pose in zip(frames, poses, strict=True):
-            before = self._updates
-            self._integrate_one(
-                frame.codes, pose, fx=fx, fy=fy, cx=cx, cy=cy, scale=scale, weighted=frame
-            )
-            self._frames_offered += 1
-            self._weighted_frames_offered += 1
-            summary = frame.summary
-            self._weighted_inputs["measured"] += summary.measured
-            self._weighted_inputs["temporally_reconstructed"] += summary.temporally_reconstructed
-            self._weighted_inputs["spatially_excluded"] += summary.spatially_excluded
-            self._weighted_inputs["missing"] += summary.missing
-            self._offered_weight, self._offered_weight_error = _accumulate(
-                self._offered_weight, self._offered_weight_error, summary.total_weight
-            )
-            if self._updates > before:
-                self._frames_integrated += 1
-                self._weighted_frames_integrated += 1
-
     def _integrate_one(
         self,
         frame: bytes,
@@ -1461,45 +1149,16 @@ class TsdfVolume:
         cx: float,
         cy: float,
         scale: float,
-        weighted: WeightedDepthFrame | None = None,
     ) -> None:
-        """One frame, at one pose, through the selected backend.
-
-        ``weighted`` is the provenance behind ``frame``'s codes, or ``None``
-        for the raw path. It is threaded rather than branched on here so that
-        both paths run the identical arithmetic: the raw path is the weighted
-        one with every fusion weight equal to
-        :data:`~scanner3d.tsdf_input.MEASURED_WEIGHT`, and a multiplication by
-        one is exact.
-        """
+        """One frame, at one pose, through the selected backend."""
         # The single most consequential line in this module: a pose places
         # CAMERA points into the MODEL frame, and a voxel is a model point, so
         # projecting it needs the other direction.
         to_camera = pose.inverse()
         if self._backend == "numpy":
-            self._integrate_numpy(
-                frame, to_camera, fx=fx, fy=fy, cx=cx, cy=cy, scale=scale, weighted=weighted
-            )
+            self._integrate_numpy(frame, to_camera, fx=fx, fy=fy, cx=cx, cy=cy, scale=scale)
         else:
-            self._integrate_python(
-                frame, to_camera, fx=fx, fy=fy, cx=cx, cy=cy, scale=scale, weighted=weighted
-            )
-
-    def _accumulate_by_provenance(self, applied: Sequence[Sequence[float]]) -> None:
-        """Fold one chunk's applied weights into the per-provenance accumulators.
-
-        ``applied`` is indexed by provenance byte, and each entry is that
-        chunk's applied weights in flat-voxel-index order - the same order and
-        the same per-chunk :func:`math.fsum` partials the total uses, which is
-        what makes the split identical on both backends rather than merely
-        close.
-        """
-        for code, values in enumerate(applied):
-            if not values:
-                continue
-            name = PROVENANCE_NAMES[code]
-            total, error = self._contribution_by[name]
-            self._contribution_by[name] = _accumulate(total, error, math.fsum(values))
+            self._integrate_python(frame, to_camera, fx=fx, fy=fy, cx=cx, cy=cy, scale=scale)
 
     def _integrate_python(
         self,
@@ -1511,7 +1170,6 @@ class TsdfVolume:
         cx: float,
         cy: float,
         scale: float,
-        weighted: WeightedDepthFrame | None = None,
     ) -> None:
         """The reference arithmetic, one voxel at a time and nothing hidden."""
         config = self._config
@@ -1540,27 +1198,15 @@ class TsdfVolume:
         origin_y = config.bounds.min_y + 0.5 * voxel
         origin_z = config.bounds.min_z + 0.5 * voxel
         updates = 0
-        # The provenance behind this frame's codes, or nothing at all. Read
-        # once into locals so the inner loop is a byte index and a dict lookup
-        # rather than two attribute walks per voxel.
-        provenance = None if weighted is None else weighted.provenance
-        reconstructed = {} if weighted is None else weighted.weights
-        zero_weight = 0
 
         # This path builds no temporary arrays at all - it holds one voxel's
         # arithmetic in locals and writes it back before moving on - so the
-        # chunking below bounds nothing about memory. It exists so that the
-        # weight accounting adds up the SAME per-chunk partials, in the same
-        # flat-index order, that :meth:`_integrate_numpy` does, which is what
-        # makes the published contribution identical on both backends rather
-        # than merely close.
+        # chunking below bounds nothing about memory. It walks the flat index
+        # in the same CHUNK_VOXELS runs as :meth:`_integrate_numpy`, so the two
+        # backends visit the voxels in the same order.
         cells = nx * ny * nz
         for start in range(0, cells, CHUNK_VOXELS):
             stop = min(start + CHUNK_VOXELS, cells)
-            applied: list[float] = []
-            # One bucket per provenance byte, in the same flat order, so the
-            # split is the loop's own arithmetic rather than a claim about it.
-            applied_by: tuple[list[float], ...] = ([], [], [], [])
             for flat in range(start, stop):
                 i, remainder = divmod(flat, ny * nz)
                 j, k = divmod(remainder, nz)
@@ -1583,23 +1229,8 @@ class TsdfVolume:
                     continue
                 pixel = v_index * FRAME_WIDTH + u_index
                 code = codes[pixel]
-                fusion = MEASURED_WEIGHT
-                state = PROVENANCE_MEASURED
-                if provenance is not None:
-                    state = provenance[pixel]
-                    if state == PROVENANCE_MEASURED:
-                        fusion = MEASURED_WEIGHT
-                    elif state == PROVENANCE_TEMPORALLY_RECONSTRUCTED:
-                        fusion = reconstructed[pixel]
-                    else:
-                        fusion = 0.0
-                if code == NO_RETURN_SAMPLE or fusion == 0.0:
-                    # One branch for both, because they are one fact. A
-                    # weighted frame offers a no-return code exactly where it
-                    # offers no weight, and neither can update a voxel.
+                if code == NO_RETURN_SAMPLE:
                     ignored[IgnoredReason.NO_RETURN] += 1
-                    if provenance is not None:
-                        zero_weight += 1
                     continue
                 distance = code * scale
                 if not math.isfinite(distance):  # pragma: no cover - unreachable, counted anyway
@@ -1615,26 +1246,15 @@ class TsdfVolume:
                 normalised = signed / truncation
                 if normalised > 1.0:
                     normalised = 1.0
-                sample_weight = fusion
+                sample_weight = 1.0
                 if ramped and normalised < 0.0:
-                    sample_weight = fusion * (1.0 + normalised)
+                    sample_weight = 1.0 + normalised
                 old_weight = weight[flat]
                 total = old_weight + sample_weight
                 tsdf[flat] = (tsdf[flat] * old_weight + normalised * sample_weight) / total
                 weight[flat] = total if total < max_weight else max_weight
                 updates += 1
-                if provenance is not None:
-                    applied.append(sample_weight)
-                    applied_by[state].append(sample_weight)
-            if applied:
-                self._contribution, self._contribution_error = _accumulate(
-                    self._contribution, self._contribution_error, math.fsum(applied)
-                )
-                self._accumulate_by_provenance(applied_by)
         self._updates += updates
-        if provenance is not None:
-            self._weighted_updates += updates
-            self._zero_weight += zero_weight
 
     def _integrate_numpy(
         self,
@@ -1646,7 +1266,6 @@ class TsdfVolume:
         cx: float,
         cy: float,
         scale: float,
-        weighted: WeightedDepthFrame | None = None,
     ) -> None:
         """The same arithmetic, a bounded chunk of voxels at a time.
 
@@ -1677,24 +1296,6 @@ class TsdfVolume:
         ignored = self._ignored
         plane = ny * nz
         updates = 0
-        zero_weight = 0
-        # One dense fusion weight per SAMPLE - not per voxel - built once for
-        # the whole frame from the provenance bytes and the sparse
-        # reconstruction weights. That is 2 MiB for a 640x400 frame, a fixed
-        # cost beside the volume rather than a fraction of it, and it is what
-        # lets the per-chunk arithmetic below stay a single indexed multiply.
-        fusion_of_sample: FloatArray | None = None
-        states_of_sample: ProvenanceArray | None = None
-        if weighted is not None:
-            states = np.frombuffer(weighted.provenance, dtype=np.uint8)
-            states_of_sample = states
-            fusion_of_sample = (states == PROVENANCE_MEASURED).astype(np.float64)
-            fusion_of_sample *= MEASURED_WEIGHT
-            if weighted.weights:
-                count = len(weighted.weights)
-                fusion_of_sample[
-                    np.fromiter(weighted.weights.keys(), dtype=np.int64, count=count)
-                ] = np.fromiter(weighted.weights.values(), dtype=np.float64, count=count)
 
         for start in range(0, cells, CHUNK_VOXELS):
             stop = min(start + CHUNK_VOXELS, cells)
@@ -1731,15 +1332,7 @@ class TsdfVolume:
             pixel = np.where(inside, v_index * FRAME_WIDTH + u_index, 0)
             code = codes[pixel]
             returned = inside & (code != NO_RETURN_SAMPLE)
-            if fusion_of_sample is not None:
-                # One branch for a no-return code and a zero weight, because
-                # they are one fact: a weighted frame offers a no-return
-                # exactly where it offers no weight.
-                returned &= fusion_of_sample[pixel] > 0.0
-            excluded = int(np.count_nonzero(inside & ~returned))
-            ignored[IgnoredReason.NO_RETURN] += excluded
-            if fusion_of_sample is not None:
-                zero_weight += excluded
+            ignored[IgnoredReason.NO_RETURN] += int(np.count_nonzero(inside & ~returned))
 
             distance = code.astype(np.float64) * scale
             finite = returned & np.isfinite(distance)
@@ -1755,37 +1348,17 @@ class TsdfVolume:
 
             indices = flat[accepted]
             normalised = np.minimum(signed[accepted] / truncation, 1.0)
-            if fusion_of_sample is None:
-                fusion = MEASURED_WEIGHT
-            else:
-                fusion = fusion_of_sample[pixel[accepted]]
             if ramped:
-                sample_weight = fusion * np.where(normalised < 0.0, 1.0 + normalised, 1.0)
+                sample_weight = np.where(normalised < 0.0, 1.0 + normalised, 1.0)
             else:
-                sample_weight = fusion * np.ones_like(normalised)
+                sample_weight = np.ones_like(normalised)
             old_weight = weight[indices].astype(np.float64)
             total = old_weight + sample_weight
             merged = tsdf[indices].astype(np.float64) * old_weight + normalised * sample_weight
             tsdf[indices] = merged / total
             weight[indices] = np.minimum(total, config.max_weight)
             updates += int(indices.size)
-            if states_of_sample is not None and indices.size:
-                self._contribution, self._contribution_error = _accumulate(
-                    self._contribution,
-                    self._contribution_error,
-                    math.fsum(sample_weight.tolist()),
-                )
-                chosen = states_of_sample[pixel[accepted]]
-                self._accumulate_by_provenance(
-                    tuple(
-                        sample_weight[chosen == code].tolist()
-                        for code in range(len(PROVENANCE_NAMES))
-                    )
-                )
         self._updates += updates
-        if fusion_of_sample is not None:
-            self._weighted_updates += updates
-            self._zero_weight += zero_weight
 
     # -- reading the field back out --------------------------------------------
 
@@ -1905,73 +1478,6 @@ class TsdfVolume:
             ),
             weights=weights,
             elapsed_seconds=elapsed_seconds,
-            limitations=tuple(limitations),
-        )
-
-    @property
-    def weighted_frames_offered(self) -> int:
-        """Frames offered to :meth:`integrate_weighted`. A subset of :attr:`frames_offered`."""
-        return self._weighted_frames_offered
-
-    @property
-    def weighted_refusals(self) -> int:
-        """Weighted calls this volume refused. A refusal changed nothing else."""
-        return self._weighted_refusals
-
-    def weighted_evidence(self) -> WeightedIntegrationEvidence:
-        """An immutable snapshot of what the provenance and the weights did here.
-
-        Published beside :meth:`evidence` rather than instead of it. It is
-        meaningful on a volume that has been offered no weighted frame at all -
-        every count is zero, and the limitations say so - so a caller can ask
-        without first knowing which path a field was built through.
-        """
-        inputs = WeightedInputSummary(
-            measured=self._weighted_inputs["measured"],
-            temporally_reconstructed=self._weighted_inputs["temporally_reconstructed"],
-            spatially_excluded=self._weighted_inputs["spatially_excluded"],
-            missing=self._weighted_inputs["missing"],
-            offered_weight=self._offered_weight + self._offered_weight_error,
-        )
-        limitations = [
-            "Synthetic and offline. No weighting here has been shown to improve a scan of a "
-            "real object on the attached device.",
-            "A fusion weight is evidence about PROVENANCE and not about accuracy: a "
-            "reconstruction at high confidence is still a reconstruction, and the field records "
-            "how much it was allowed to count for rather than claiming it was right.",
-        ]
-        if self._weighted_frames_offered == 0:
-            limitations.append(
-                "No weighted frame has been offered to this volume, so every count below is "
-                "zero. If the field holds anything it came through the raw integrate() path, "
-                "where every returned sample weighs the same."
-            )
-        if inputs.spatially_excluded:
-            limitations.append(
-                f"{inputs.spatially_excluded} sample(s) carried an accepted single-frame spatial "
-                "estimate that no independent view confirmed. Every one of them contributed "
-                "exactly zero: they are counted so the field's silence about them is visible, "
-                "and not because they were fused at a low weight."
-            )
-        if self._weighted_frames_offered and not inputs.temporally_reconstructed:
-            limitations.append(
-                "No sample offered here was temporally reconstructed, so this field is exactly "
-                "the field the same raw frames produce. The weighting changed nothing, which is "
-                "a result and not an error."
-            )
-        return WeightedIntegrationEvidence(
-            config=self._config,
-            backend=self._backend,
-            frames_offered=self._weighted_frames_offered,
-            frames_integrated=self._weighted_frames_integrated,
-            inputs=inputs,
-            voxel_updates=self._weighted_updates,
-            zero_weight_observations=self._zero_weight,
-            contribution=self._contribution + self._contribution_error,
-            contribution_by_provenance=MappingProxyType(
-                {name: total + error for name, (total, error) in self._contribution_by.items()}
-            ),
-            refusals=self._weighted_refusals,
             limitations=tuple(limitations),
         )
 

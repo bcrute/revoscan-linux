@@ -795,22 +795,6 @@ def test_the_raw_forms_take_no_cell() -> None:
         contract.candidate("raw_points_dropping_hard_samples", CELL)
 
 
-# --- task 032's negative result, preserved by construction ------------------------------------
-
-
-def test_no_completed_sample_is_ever_offered_to_a_volume() -> None:
-    """Task 032 proved re-fusing completed samples adds no coverage. Nothing here re-opens it.
-
-    The check is structural rather than a comment: this corpus's contract does
-    not import the weighted-input module at all, so there is no path by which a
-    reconstructed sample could reach a field here.
-    """
-    source = Path(str(contract.__file__)).read_text(encoding="utf-8")
-    assert "tsdf_input" not in source
-    assert "depth_completion" not in source
-    assert "depth_temporal" not in source
-
-
 # --- the physical replay, which has no truth and must not pretend otherwise --------------------
 
 

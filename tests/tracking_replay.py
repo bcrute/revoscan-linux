@@ -6,8 +6,7 @@ alignment - a travel distance or an ICP residual measured against one physical
 capture is not a bound that would mean anything against a different one, and
 asserting one in the suite would produce a test that fails on the next capture
 and tells nobody why. This is a harness that is run when a decision trace is
-wanted, in the same role :mod:`tests.quality_replay` plays for the quality
-module and :mod:`tests.tsdf_benchmark` plays for fusion cost.
+wanted, in the same role :mod:`tests.tsdf_benchmark` plays for fusion cost.
 
 Run it with::
 
@@ -78,7 +77,7 @@ What this replays
 ------------------
 Frames are discovered with ``sorted(directory.glob("frame_*.raw"))`` - the
 raw-frame layout a physical capture directory uses, not the ``*.bin`` layout
-:mod:`tests.quality_replay`'s shipped fixture uses. If that glob is empty this
+the committed turntable fixture uses. If that glob is empty this
 harness falls back to ``sorted(directory.glob("*.bin"))``, so it also runs
 against a ``.bin``-layout capture or fixture without a second code path to
 drift from this one.
@@ -107,9 +106,8 @@ can see what suppression removed before the tracker was ever asked to place
 what was left.
 
 A frame whose byte length does not match the device's own expected frame size
-is SET ASIDE with a reason, exactly as :func:`tests.quality_replay.run` sets
-one aside, rather than raising and losing every other frame's report to one
-bad file.
+is SET ASIDE with a reason, rather than raising and losing every other frame's
+report to one bad file.
 
 What happens at tracking loss
 ------------------------------
@@ -138,10 +136,9 @@ no random number (see its own docstring), so replaying the same frames in the
 same order on the same machine reaches the same decisions every time. Per-
 frame and total wall-clock seconds ARE printed, because how long a real run
 took is useful to know, but they are returned apart from the decision report -
-under this harness's own ``"timing"`` key, exactly where
-:mod:`tests.quality_replay` puts its own - so nothing about a decision is ever
-timing-dependent and no reader can mistake "how long this took" for "what was
-decided".
+under this harness's own ``"timing"`` key - so nothing about a decision is
+ever timing-dependent and no reader can mistake "how long this took" for "what
+was decided".
 
 Exit codes
 ----------
@@ -173,10 +170,10 @@ from scanner3d.tracking import DEFAULT_POLICY, IncrementalTracker, TrackDecision
 from scanner3d.v4l2_capture import EXPECTED_FRAME_BYTES
 
 #: Where this harness looks if ``--capture`` is not given: the physical
-#: capture directory named in the task that asked for this harness. Unlike
-#: tests/quality_replay.py's DEFAULT_CAPTURE this is not a fixture shipped
-#: with the repository - it is one machine's real scan directory, and a
-#: caller without that directory must pass ``--capture`` explicitly.
+#: capture directory named in the task that asked for this harness. It is not a
+#: fixture shipped with the repository - it is one machine's real scan
+#: directory, and a caller without that directory must pass ``--capture``
+#: explicitly.
 DEFAULT_CAPTURE: Final = Path("/home/ben/scans/scan/20260828-105933")
 
 #: Frames read by default when no ``--frames`` is given. Small enough that an
@@ -204,11 +201,10 @@ def discover_frames(directory: Path) -> list[Path]:
     """Every raw frame the capture directory holds, sorted by name.
 
     ``frame_*.raw`` is the layout a physical capture directory actually uses -
-    this is a raw-frame harness, not a rebuild of tests/quality_replay.py's
-    ``*.bin`` fixture reader. The ``*.bin`` glob is tried as a fallback, and
-    only when the ``.raw`` glob is empty, so this harness also runs against a
-    ``.bin``-layout capture or fixture without a second discovery function to
-    keep in step with this one.
+    this is a raw-frame harness, not a reader of the ``*.bin`` fixture layout.
+    The ``*.bin`` glob is tried as a fallback, and only when the ``.raw`` glob
+    is empty, so this harness also runs against a ``.bin``-layout capture or
+    fixture without a second discovery function to keep in step with this one.
     """
     raw_frames = sorted(directory.glob("frame_*.raw"))
     if raw_frames:
@@ -392,8 +388,7 @@ def run(
 
     # A wrong-sized frame cannot be deprojected - prepare_frame refuses it,
     # correctly - and letting that refusal escape would replace the whole
-    # report with a traceback over one bad file. Set aside and named instead,
-    # exactly as tests/quality_replay.py's run() does for the same reason.
+    # report with a traceback over one bad file. Set aside and named instead.
     frames: list[tuple[str, bytes]] = []
     set_aside: list[dict[str, object]] = []
     for name, raw in read:
@@ -655,9 +650,8 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     # Every refusal below is a statement about the INPUT - a directory that is
     # not one, or a frame this harness could not read - each already carrying
-    # a sentence saying what is wrong. Exit 2, same convention
-    # tests/quality_replay.py uses, because there is no pass/fail gate here to
-    # distinguish it from (see the module docstring's "Exit codes").
+    # a sentence saying what is wrong. Exit 2, because there is no pass/fail
+    # gate here to distinguish it from (see the module docstring's "Exit codes").
     try:
         report, timing = run(
             args.capture,
@@ -678,7 +672,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         # default json encoder emits NaN/Infinity for non-finite floats, which
         # are not valid JSON, and building the string first means a violation
         # refuses the document rather than truncating a half-written one on
-        # stdout. Same convention as tests/quality_replay.py's main().
+        # stdout.
         try:
             document = json.dumps(document_payload, indent=2, sort_keys=False, allow_nan=False)
         except ValueError as exc:  # pragma: no cover - every recorded value is checked

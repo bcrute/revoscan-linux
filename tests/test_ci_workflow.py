@@ -7,16 +7,15 @@ conventions, and every one of them is a single careless line away from being
 untrue. A reviewer would have to notice; these tests notice instead.
 
 The assertions are written generically over every job and every step rather
-than against the five jobs that exist today. A future job that quietly asks
+than against the three jobs that exist today. A future job that quietly asks
 for a self-hosted runner, a write permission or an unpinned action is exactly
-the change worth catching, and a test that only knew about `static`, `tests`,
-`harness`, `depth-completeness` and `surface-oracle` would let it through.
+the change worth catching, and a test that only knew about `static`, `tests`
+and `surface-oracle` would let it through.
 
-The three named correctness-oracle jobs are the exception, and deliberately so.
-Each one exists to run one exact command and keep one exact artifact, and
-`HARNESSES` below states all three pairs once. Generic assertions cannot notice a
-job that runs the wrong harness, uploads the other one's report, or quietly
-disappears.
+The named correctness-oracle job is the exception, and deliberately so. It
+exists to run one exact command and keep one exact artifact, and `HARNESSES`
+below states that pair once. Generic assertions cannot notice a job that runs
+the wrong harness, uploads some other report, or quietly disappears.
 
 There is no YAML library here and none may be added, so the parsing goes
 through `tests.workflow_yaml`, which refuses anything outside its subset rather
@@ -47,7 +46,6 @@ USES_LINE_RE = re.compile(r"^\s*(?:-\s+)?uses:\s*(?P<ref>\S+)\s*(?P<comment>#.*)
 # Tooling that needs a scanner, a capture on this developer's disk, or an
 # opt-in benchmark run. None of it belongs on a hosted runner.
 PHYSICAL_ONLY_TOKENS = (
-    "quality_replay",
     "readiness_replay",
     "preview_health_replay",
     "tsdf_benchmark",
@@ -94,44 +92,34 @@ PYTHON_VERSION = "3.14.7"
 PYTHON_VERSION_FILE = WORKFLOW_PATH.parents[2] / ".python-version"
 FROZEN_SYNC = "uv sync --frozen --extra dev"
 
-# The three CPU correctness oracles that run as their own named jobs: the job
-# key, the exact command README.md documents, and the artifact that command
-# writes. Stated once here and read back out of the workflow, so a job that
-# runs another harness, renames its report, or vanishes is a failure rather
-# than a silently narrower CI.
+# The CPU correctness oracle that runs as its own named job: the job key, the
+# exact command README.md documents, and the artifact that command writes.
+# Stated once here and read back out of the workflow, so a job that runs
+# another harness, renames its report, or vanishes is a failure rather than a
+# silently narrower CI.
 HARNESSES = {
-    "harness": (
-        ".venv/bin/python -m tests.quality_harness --out quality-harness-report.json",
-        "quality-harness-report.json",
-    ),
-    "depth-completeness": (
-        ".venv/bin/python -m tests.depth_completeness_harness --out depth-completeness-report.json",
-        "depth-completeness-report.json",
-    ),
     "surface-oracle": (
         ".venv/bin/python -m tests.surface_oracle_harness --out surface-oracle-report.json",
         "surface-oracle-report.json",
     ),
 }
 
-# A hosted runner has no GPU and the oracles do not want one. Every backend any
-# of them selects is a CPU implementation over committed synthetic truth: the
-# quality harness and the depth-completeness benchmark run the pure-Python
-# references throughout, and the surface oracle runs the pure-Python reference
-# for its six declared grid cells and the numpy CPU backend for the one
-# shipped-policy arm whose two-million-voxel field is past the pure-Python
-# ceiling. No accelerated implementation is selected or required anywhere, so a
-# label or a flag reaching for acceleration would add an execution path that
-# improves no correctness evidence, and would mean the job had stopped being
-# the reproduction of the README's offline gates that it claims to be. `lan`
-# and `heavy` are the owner's names for the machine this work must never move
-# to.
+# A hosted runner has no GPU and the oracle does not want one. Every backend it
+# selects is a CPU implementation over committed synthetic truth: the surface
+# oracle runs the pure-Python reference for its six declared grid cells and the
+# numpy CPU backend for the one shipped-policy arm whose two-million-voxel field
+# is past the pure-Python ceiling. No accelerated implementation is selected or
+# required anywhere, so a label or a flag reaching for acceleration would add
+# an execution path that improves no correctness evidence, and would mean the
+# job had stopped being the reproduction of the README's offline gates that it
+# claims to be. `lan` and `heavy` are the owner's names for the machine this
+# work must never move to.
 ACCELERATOR_TOKENS = ("gpu", "cuda", "nvidia", "opencl", "lan", "heavy")
 
 # Keys and step fields through which a workflow stops being read-only: a
 # deployment, a release, an environment with its own secrets, or a package
-# push. None of them belong in a workflow whose whole output is a log and three
-# JSON reports.
+# push. None of them belong in a workflow whose whole output is a log and a
+# JSON report.
 DEPLOYMENT_KEYS = ("environment", "deployments", "release", "publish", "deploy")
 
 
@@ -401,8 +389,8 @@ def test_each_harness_job_uploads_the_file_its_own_command_wrote() -> None:
     """The report is only evidence if the file the harness writes is the file that leaves the
     runner. The `--out` value is read back out of the run command rather than written here a
     second time, because a test that hard-codes the path agrees with itself while the workflow
-    uploads something that was never created. Crossing the artifacts - any one of the three jobs
-    uploading another's report - is the mistake this pairing exists to refuse.
+    uploads something that was never created. Uploading some other file than the one the
+    command wrote is the mistake this pairing exists to refuse.
     """
     uploads = dict(_upload_steps())
     assert len(uploads) == len(_upload_steps()), "a job uploads more than one artifact"
@@ -471,7 +459,7 @@ def test_the_harness_report_is_uploaded_even_when_the_harness_fails() -> None:
 def test_every_job_builds_its_environment_from_the_lockfile_on_one_interpreter() -> None:
     """A job that installed with a bare `uv sync`, or that let uv fetch its own CPython beside
     the one setup-python installed, would be reporting on an environment nobody pinned - and
-    the harnesses would then be oracles over whatever resolved that morning. Every job is held
+    the oracle would then be an oracle over whatever resolved that morning. Every job is held
     to the same interpreter and the same frozen sync, including any job added later.
     """
     assert WORKFLOW.get("env", {}).get("UV_PYTHON_PREFERENCE") == "only-system"
@@ -527,15 +515,14 @@ def test_every_job_pins_the_same_reviewed_action_revisions() -> None:
 
 
 def test_nothing_asks_for_an_accelerator_or_the_owners_heavy_machine() -> None:
-    """Every harness here is a correctness oracle over committed synthetic truth, and every
-    backend any of them selects is a CPU implementation: pure Python throughout for the quality
-    and depth-completeness corpora, and pure Python for the surface oracle's six declared cells
-    with the numpy CPU backend for its one shipped-policy arm, whose field is past the
-    pure-Python voxel ceiling. Nothing here selects or needs an accelerated implementation, so
-    an accelerator would add a different execution path without improving the correctness
-    evidence. The owner's decision is that this public work stays on free GitHub-hosted runners,
-    and a label, a container image or a flag reaching for the LAN or heavy machine is how that
-    decision would be reversed without anyone saying so.
+    """The harness here is a correctness oracle over committed synthetic truth, and every
+    backend it selects is a CPU implementation: pure Python for the surface oracle's six
+    declared cells with the numpy CPU backend for its one shipped-policy arm, whose field is
+    past the pure-Python voxel ceiling. Nothing here selects or needs an accelerated
+    implementation, so an accelerator would add a different execution path without improving
+    the correctness evidence. The owner's decision is that this public work stays on free
+    GitHub-hosted runners, and a label, a container image or a flag reaching for the LAN or
+    heavy machine is how that decision would be reversed without anyone saying so.
     """
     for text in WORKFLOW_VALUES:
         lowered = text.lower()
@@ -546,7 +533,7 @@ def test_nothing_asks_for_an_accelerator_or_the_owners_heavy_machine() -> None:
 
 
 def test_the_workflow_deploys_publishes_and_releases_nothing() -> None:
-    """Its entire output is a log and three JSON artifacts. An `environment:` would attach
+    """Its entire output is a log and one JSON artifact. An `environment:` would attach
     secrets and protection rules to a job that needs neither, and a release, deployment or
     package push from a workflow that fork pull requests can trigger is the failure mode the
     read-only token exists to prevent - but only while nothing here asks for one.
@@ -566,8 +553,8 @@ def test_the_workflow_deploys_publishes_and_releases_nothing() -> None:
 
 
 def test_the_ordinary_test_suite_still_runs() -> None:
-    """Each oracle is additional named evidence over a synthetic corpus, not a replacement for
-    the suite. Losing `.venv/bin/pytest` while the oracles kept passing would leave CI green
+    """The oracle is additional named evidence over a synthetic corpus, not a replacement for
+    the suite. Losing `.venv/bin/pytest` while the oracle kept passing would leave CI green
     over a fraction of what it used to check, and so would keeping it while narrowing it: `-k`,
     `-m`, `--ignore` or a path argument is how the surface tests - which run the oracle's corpus
     twice inside the ordinary suite - would be split away from it without the job disappearing.

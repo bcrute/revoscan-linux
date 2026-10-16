@@ -29,7 +29,7 @@ import pytest
 
 from tests import surface_oracle as contract
 from tests import surface_oracle_harness as harness
-from tests.quality_harness import FixtureUnusable, HarnessRefused, ReportUnusable
+from tests.harness_support import FixtureUnusable, HarnessRefused, ReportUnusable
 
 pytestmark = pytest.mark.filterwarnings("error")
 

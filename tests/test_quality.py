@@ -1,4 +1,4 @@
-"""The offline quality harness, proved load-bearing rather than merely serialisable.
+"""The offline quality module, proved load-bearing rather than merely serialisable.
 
 Every case here is a reconstruction whose truth is known exactly, built from
 the pose and surface idioms the registration, multiview and relocalization
@@ -1148,14 +1148,13 @@ def test_every_reported_quantile_is_a_value_that_was_actually_observed():
     assert agreement.observed_to_reference.coverage_fraction == pytest.approx(0.10)
 
 
-# --- the opt-in physical tier -------------------------------------------------------
+# --- a case that applied no gate ----------------------------------------------------
 
 
 def test_a_case_that_applied_no_gate_says_so_beside_its_verdict():
     """ "Nothing failed" and "nothing was asked" must not read the same.
 
-    The physical replay tier reports cases with no gates at all whenever the
-    caller supplied no limits, and those cases pass trivially. The count sits
+    A case reported with no gates at all passes trivially. The count sits
     beside the verdict so a reader skimming the JSON can tell which happened.
     """
     ungated = quality.CaseReport(name="reported-only", measurements=(), gates=())
@@ -1165,91 +1164,6 @@ def test_a_case_that_applied_no_gate_says_so_beside_its_verdict():
     assert (
         quality.SuiteReport(name="s", cases=(ungated, _mixed_case())).as_dict()["gate_count"] == 4
     )
-
-
-def test_the_physical_replay_tier_is_opt_in_and_reports_what_it_cannot_measure():
-    """The replay entry point runs, labels missing truth, and writes nothing.
-
-    Run against an empty directory so this stays a check on the harness rather
-    than on twelve megabytes of fixture bytes; ``tests/quality_replay.py`` is
-    deliberately not collected by pytest, and the tier it drives stays opt-in.
-    """
-    from tests import quality_replay
-
-    assert quality_replay.DEFAULT_CAPTURE.name == "turntable"
-
-    report, timing = quality_replay.run(
-        FIXTURES,
-        stride=32,
-        frame_count=0,
-        register=False,
-        coverage_tolerance=1.0,
-        plane_roi=None,
-        plane_name=None,
-        truth_path=None,
-        max_plane_p95=None,
-        max_dimension_error=None,
-        max_landmark_offset=None,
-        max_agreement_p95=None,
-        max_icp_rmse=None,
-        require_integrity=False,
-        require_bridge_pass=False,
-    )
-    suite = report["suite"]
-    assert isinstance(suite, dict)
-    assert suite["gate_count"] == 0
-    notes = [note for case in suite["cases"] for note in case["notes"]]
-    assert any("plane roughness: not measured" in note for note in notes)
-    assert any("landmark and dimension error: not measured" in note for note in notes)
-    assert any(
-        "110 x 95 x 24 mm" in note and "will not turn that sentence" in note for note in notes
-    )
-    # Timing is evidence about this machine, and it is kept out of the report
-    # the quality module serialises so that report stays reproducible.
-    assert "total_seconds" in timing
-    assert "timing" not in suite
-
-
-def test_the_replay_tier_refuses_the_recorded_bad_bridge_through_its_own_gate(tmp_path):
-    """End to end through the tool: a capture carrying the 2026-08-28 record fails.
-
-    The fixture is copied into a temporary directory rather than read in
-    place, so the committed evidence cannot be touched by a tool that scans a
-    capture root.
-    """
-    from tests import quality_replay
-
-    segment = tmp_path / "segment-0001"
-    segment.mkdir()
-    (segment / "bridge.json").write_bytes(_fixture_bytes())
-
-    assert quality_replay.main(["--capture", str(tmp_path), "--require-bridge-pass"]) == 1
-    assert quality_replay.main(["--capture", str(tmp_path)]) == 0
-    assert hashlib.sha256(_fixture_bytes()).hexdigest() == PHYSICAL_BRIDGE_SHA256
-
-
-def test_the_replay_tier_refuses_a_capture_directory_that_is_not_one(tmp_path):
-    """A missing capture is a sentence, not a traceback from deep inside a glob."""
-    from tests import quality_replay
-
-    with pytest.raises(ValueError, match="is not a directory"):
-        quality_replay.run(
-            tmp_path / "absent",
-            stride=32,
-            frame_count=0,
-            register=False,
-            coverage_tolerance=1.0,
-            plane_roi=None,
-            plane_name=None,
-            truth_path=None,
-            max_plane_p95=None,
-            max_dimension_error=None,
-            max_landmark_offset=None,
-            max_agreement_p95=None,
-            max_icp_rmse=None,
-            require_integrity=False,
-            require_bridge_pass=False,
-        )
 
 
 def _searched_record(

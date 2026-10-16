@@ -42,7 +42,6 @@ import json
 from collections.abc import Mapping, Sequence
 from typing import Final
 
-from tests import depth_completeness as completeness
 from tests import surface_oracle as contract
 from tests import surface_oracle_harness as harness
 
@@ -1193,12 +1192,12 @@ def _fill_digests(document: dict[str, object]) -> dict[str, object]:
         assert isinstance(view, dict)
         pose = harness._render_pose(dict(view["pose"]), what)
         rendered = harness._render(shapes, intrinsics=intrinsics, scale=DEPTH_SCALE, pose=pose)
-        truth_codes = completeness.codes_of(rendered, window)
-        truth_frame = completeness.frame_of_codes(truth_codes, window)
+        truth_codes = contract.codes_of(rendered, window)
+        truth_frame = contract.frame_of_codes(truth_codes, window)
         raw_codes = contract.perturb_codes(
             truth_codes, perturbation, window=window, view=index, seed=f"{seed}:view{index}"
         )
-        raw_frame = completeness.frame_of_codes(raw_codes, window)
+        raw_frame = contract.frame_of_codes(raw_codes, window)
         view["truth_sha256"] = hashlib.sha256(truth_frame).hexdigest()
         view["raw_sha256"] = hashlib.sha256(raw_frame).hexdigest()
         view["truth_returned"] = sum(1 for code in truth_codes if code != contract.NO_RETURN)

@@ -1,9 +1,8 @@
 """The raw-points versus raw-TSDF-surface oracle: what each arm must say, and what is measured.
 
-This is the contract half of a third deterministic corpus, beside
-:mod:`tests.quality_harness` and :mod:`tests.depth_completeness`. It exists to
-answer one question with evidence instead of by eye: **why is the fused surface
-lumpier and less complete than the measured dots?**
+This is the contract half of a deterministic corpus. It exists to answer one
+question with evidence instead of by eye: **why is the fused surface lumpier
+and less complete than the measured dots?**
 
 The method is a controlled comparison. One exact-truth multi-view scene is
 rendered once. A fixture then declares one *perturbation* of it - and only one,
@@ -111,11 +110,18 @@ from __future__ import annotations
 
 import hashlib
 import math
-from collections.abc import Callable, Mapping, Sequence
+import struct
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Final
 
 import scanner3d.quality as quality
+from scanner3d.depth_metric import (
+    NO_RETURN_SAMPLE,
+    DepthConversion,
+    DepthUnitAssumption,
+    deproject_depth_frame,
+)
 from scanner3d.errors import ScannerError
 from scanner3d.geometry import Point, Rigid, rotation_about_axis
 from scanner3d.intrinsics import IntrinsicsRecord
@@ -135,22 +141,14 @@ from scanner3d.tsdf import (
     WeightPolicy,
 )
 from scanner3d.tsdf_surface import NoSurfaceFound, extract_surface
-from tests.depth_completeness import (
-    MAX_CODE,
-    Window,
-    cloud_of,
-    codes_of,
-)
+from scanner3d.v4l2_capture import EXPECTED_FRAME_BYTES, FRAME_HEIGHT, FRAME_WIDTH
 
-#: Reused rather than re-derived. Every denominator, every window read and
-#: every synthetic frame in this corpus is the depth-completeness benchmark's
-#: own primitive, so there is one authority for what a window is and how its
-#: codes become a real 512000-byte frame.
 __all__ = [
     "APPLIANCE_CELL_ID",
     "ARMS",
     "CANDIDATE_FORMS",
     "CLAIMS",
+    "MAX_CODE",
     "PERTURBATIONS",
     "REFUSALS",
     "AppliancePolicy",
@@ -162,13 +160,18 @@ __all__ = [
     "Scene",
     "ScoringUnusable",
     "ViewEvidence",
+    "Window",
     "WorkClaim",
     "analytic_distance",
     "analytic_reference",
     "appliance_cell",
     "barycentric_lattice",
     "candidate",
+    "cloud_of",
+    "codes_of",
     "component_sizes",
+    "deproject",
+    "frame_of_codes",
     "measure",
     "score_surface",
     "surface_samples",
@@ -356,6 +359,139 @@ class CandidateRefused(ScannerError):
 
 class ScoringUnusable(ScannerError):
     """The scene or the request itself is unusable, and nothing was measured."""
+
+
+# --- the sampling window ------------------------------------------------------------
+
+#: The highest raw code a frame can carry.
+MAX_CODE: Final = 0xFFFF
+
+#: What the depth unit is, for scanner3d.depth_metric. Declined deliberately:
+#: nothing here measures a physical distance.
+SYNTHETIC_UNIT: Final = DepthUnitAssumption(
+    label="synthetic surface-oracle unit",
+    stated_by="tests/surface_oracle.py",
+    basis=(
+        "the constructed scene's own unit. It is exact for this oracle and measures nothing "
+        "physical; no scanner capture is read here"
+    ),
+)
+
+
+@dataclass(frozen=True, slots=True)
+class Window:
+    """The rectangle of one 640x400 frame a case is scored over.
+
+    A window rather than the whole frame for one reason that is not
+    convenience: every denominator in this oracle is the number of samples in
+    it. A metric whose denominator is "whatever the candidate looked at" can be
+    improved by looking at less, and no gate built on one is evidence.
+    """
+
+    u0: int
+    v0: int
+    width: int
+    height: int
+
+    def __post_init__(self) -> None:
+        if self.width <= 0 or self.height <= 0:
+            raise ScoringUnusable(f"a window spans nothing: {self.width}x{self.height}")
+        if self.u0 < 0 or self.v0 < 0:
+            raise ScoringUnusable(f"a window starts outside the frame at ({self.u0}, {self.v0})")
+        if self.u0 + self.width > FRAME_WIDTH or self.v0 + self.height > FRAME_HEIGHT:
+            raise ScoringUnusable(
+                f"a {self.width}x{self.height} window at ({self.u0}, {self.v0}) leaves the "
+                f"{FRAME_WIDTH}x{FRAME_HEIGHT} frame"
+            )
+
+    @property
+    def sample_count(self) -> int:
+        return self.width * self.height
+
+    def pixel_of(self, index: int) -> tuple[int, int]:
+        """The (u, v) of one window index, in frame coordinates."""
+        row, column = divmod(index, self.width)
+        return self.u0 + column, self.v0 + row
+
+    def index_of(self, u: int, v: int) -> int | None:
+        """The window index of a frame pixel, or ``None`` if it is outside."""
+        if not (self.u0 <= u < self.u0 + self.width and self.v0 <= v < self.v0 + self.height):
+            return None
+        return (v - self.v0) * self.width + (u - self.u0)
+
+    def rows(self) -> Iterator[tuple[int, tuple[int, ...]]]:
+        """Each window row, as its frame ``v`` and the indices along it."""
+        for row in range(self.height):
+            base = row * self.width
+            yield self.v0 + row, tuple(range(base, base + self.width))
+
+    def as_dict(self) -> dict[str, object]:
+        return {
+            "u0": self.u0,
+            "v0": self.v0,
+            "width": self.width,
+            "height": self.height,
+            "sample_count": self.sample_count,
+        }
+
+
+def codes_of(raw: bytes, window: Window) -> tuple[int, ...]:
+    """The raw codes of one window, row-major. Reads bytes, decides nothing."""
+    if len(raw) != EXPECTED_FRAME_BYTES:
+        raise ScoringUnusable(f"a frame is {EXPECTED_FRAME_BYTES} bytes, not {len(raw)}")
+    out: list[int] = []
+    for row in range(window.height):
+        offset = ((window.v0 + row) * FRAME_WIDTH + window.u0) * 2
+        out.extend(struct.unpack_from(f"<{window.width}H", raw, offset))
+    return tuple(out)
+
+
+def frame_of_codes(codes: Sequence[int], window: Window) -> bytes:
+    """One real 512000-byte frame carrying ``codes`` in ``window`` and zero elsewhere.
+
+    Zero elsewhere is not padding: it is
+    :data:`scanner3d.depth_metric.NO_RETURN_SAMPLE`, so everything outside the
+    window is *no measurement* to every reader downstream, exactly as an
+    unreturned sample is.
+    """
+    if len(codes) != window.sample_count:
+        raise ScoringUnusable(
+            f"{len(codes)} code(s) for a window of {window.sample_count} sample(s)"
+        )
+    buffer = bytearray(EXPECTED_FRAME_BYTES)
+    for index, code in enumerate(codes):
+        if code == NO_RETURN_SAMPLE:
+            continue
+        if not 0 <= code <= MAX_CODE:
+            raise ScoringUnusable(f"raw code {code!r} is not a uint16 sample")
+        u, v = window.pixel_of(index)
+        struct.pack_into("<H", buffer, (v * FRAME_WIDTH + u) * 2, code)
+    return bytes(buffer)
+
+
+def deproject(raw: bytes, *, intrinsics: IntrinsicsRecord, depth_scale: float) -> DepthConversion:
+    """Deproject through the production path, with zero left as no measurement."""
+    return deproject_depth_frame(
+        raw, intrinsics=intrinsics, depth_scale=depth_scale, unit=SYNTHETIC_UNIT
+    )
+
+
+def cloud_of(
+    codes: Sequence[int],
+    window: Window,
+    *,
+    intrinsics: IntrinsicsRecord,
+    depth_scale: float,
+    pose: Rigid | None = None,
+) -> tuple[Point, ...]:
+    """The points of a window's codes, through the real deprojection."""
+    conversion = deproject(
+        frame_of_codes(codes, window), intrinsics=intrinsics, depth_scale=depth_scale
+    )
+    points = tuple((point.x, point.y, point.z) for point in conversion.points)
+    if pose is None:
+        return points
+    return tuple(pose.apply(point) for point in points)
 
 
 # --- the perturbation, and the label it has to deserve --------------------------------
@@ -1069,9 +1205,9 @@ def _fusion_key(
     depth scale, the volume box and the cell's own truncation, minimum weight
     and weight policy outside it. Two fusions of the same frames at the same
     voxel size under different poses are different fields, so that key could
-    hand one caller the other one's surface and its weights - which is exactly
-    the identity :mod:`tests.shell_discriminant` binds its observable evidence
-    to. Every reconstruction input is in the key now.
+    hand one caller the other one's surface and its weights, which is exactly
+    the identity any evidence read off the field has to be bound to. Every
+    reconstruction input is in the key now.
     """
     return (
         scene.case_id,
@@ -1136,10 +1272,9 @@ def fuse_keeping_volume(
     :func:`fuse` is the arms' entry point and drops the field as soon as it has
     taken its bookkeeping, because a memo of whole volumes would be the largest
     thing in this process. Some evidence, though, is about the field itself
-    rather than about the surface: :mod:`tests.shell_discriminant` reads the
-    accumulated weight under each shell, and reading it out of a SECOND fusion
-    would be evidence about a different field than the one the surface came
-    from.
+    rather than about the surface - the accumulated weight under a shell, say -
+    and reading it out of a SECOND fusion would be evidence about a different
+    field than the one the surface came from.
 
     So the work lives here and :func:`fuse` delegates to it. The result is
     memoised exactly as before - same key, same value - and the volume itself

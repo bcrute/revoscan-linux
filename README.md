@@ -67,10 +67,7 @@ current state, the acceptance criteria, the scorecard and the next steps in orde
 
 Other known gaps: metal parts return about 2% of pixels under the blue light (chalk spray is the
 practical fix and has not been tried); the projector cannot be turned off from the host, so a
-closed stream is the only idle; there is no distance readout in the application yet; and the
-three offline depth-completion modules (`depth_completion`, `depth_temporal`, `tsdf_input`) are
-evidence only and are reached by no capture, tracking, fusion or export path
-([docs/depth-processing.md](docs/depth-processing.md)).
+closed stream is the only idle; and there is no distance readout in the application yet.
 
 ## Quick start
 
@@ -234,21 +231,21 @@ nine real frames under `tests/fixtures/frames/`, and never touches a device.
 | Lint | `.venv/bin/ruff check .` |
 | Types | `.venv/bin/mypy` |
 | Tests | `.venv/bin/pytest` |
-| Reconstruction quality harness | `.venv/bin/python -m tests.quality_harness --out quality-harness-report.json` |
-| Depth-completeness benchmark | `.venv/bin/python -m tests.depth_completeness_harness --out depth-completeness-report.json` |
 | Surface regression oracle | `.venv/bin/python -m tests.surface_oracle_harness --out surface-oracle-report.json` |
 
-`.github/workflows/ci.yml` runs those as five parallel jobs on CPython 3.14 (static quality,
-offline test suite, and the three named CPU oracles, each uploading its JSON report even when it
+`.github/workflows/ci.yml` runs those as three parallel jobs on CPython 3.14 (static quality, the
+offline test suite, and the surface regression oracle, which uploads its JSON report even when it
 fails). The full suite takes about 30 minutes; the owner's rule is targeted tests while
 developing and the full suite once when a feature is done, queued on the remote CI hosts rather
 than run on the development PC (see the repository's `AGENTS.md`). The harness, replay and
-fixture-builder modules without a `test_` prefix (`tests/quality_harness.py`,
-`tests/surface_oracle_replay.py`, `tests/build_*_fixtures.py`, `tests/tsdf_benchmark.py` and
-their siblings) are commands and libraries that pytest does not collect; each harness has a
-`test_*` companion that proves it fails when it should. What the three oracles prove, and the negative results of the
-depth-completion and shell-discriminant studies they gate, are in
-[docs/depth-processing.md](docs/depth-processing.md).
+fixture-builder modules without a `test_` prefix (`tests/surface_oracle_harness.py`,
+`tests/surface_oracle_replay.py`, `tests/build_surface_oracle_fixtures.py`,
+`tests/tsdf_benchmark.py` and their siblings) are commands and libraries that pytest does not
+collect; the oracle harness has a `test_*` companion that proves it fails when it should. What the
+surface oracle proves, and the conclusions of the depth-completion and shell-discriminant studies,
+are in [docs/depth-processing.md](docs/depth-processing.md). Those two studies and the
+reconstruction-quality harness job were removed from the tree on 2026-10-15; their code, fixtures
+and tests are kept in git under the tag `backup/20261015-pre-baseline`.
 
 ## Opt-in hardware probes
 
@@ -323,8 +320,7 @@ src/scanner3d/
   tsdf.py, tsdf_surface.py, fusion.py, mesh.py, texture.py, reconstruction_export.py,
   reconstruction_readiness.py, pointcloud.py, cloud_export.py
                                  fusion, meshing, the refusal gates, PLY/OBJ writing
-  quality.py, simulate.py, depth_completion.py, depth_temporal.py, tsdf_input.py
-                                 offline oracles and the depth-processing studies (not in the product path)
+  quality.py, simulate.py        offline oracles (not in the product path)
   cloud_viewer.py, gl_cloud_view.py, cloud_view.py, coverage*.py, preview_provenance.py
                                  the model view (OpenGL with software fallback) and coverage colouring
   compute.py, gpu_normals.py     python / numpy / scipy backends; optional GPU normals

@@ -3,7 +3,7 @@
 Deliberately NOT a ``test_`` module: pytest does not collect it. It is the
 harness :mod:`tests.test_preview_health_report` drives and that a handoff runs
 when the numbers are wanted, in the role :mod:`tests.tracking_replay` plays for
-the tracker and :mod:`tests.quality_replay` for the quality module.
+the tracker.
 
 Run it with::
 

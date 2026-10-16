@@ -35,9 +35,7 @@ reaches them.
 
 from __future__ import annotations
 
-import importlib
 import struct
-from collections.abc import Callable
 from pathlib import Path
 from typing import cast
 
@@ -49,7 +47,6 @@ pytest.importorskip("PySide6")
 from PySide6.QtCore import Signal
 from PySide6.QtWidgets import QCheckBox, QLabel, QWidget
 
-from scanner3d import gui
 from scanner3d.cloud_view import CloudCamera, CloudView
 from scanner3d.cloud_viewer import CloudViewer
 from scanner3d.depth_plausibility import StaticRegionTracker
@@ -70,7 +67,6 @@ from scanner3d.preview_provenance import (
     surface_summary,
 )
 from scanner3d.return_health import ReturnHealthTracker
-from scanner3d.tsdf import TsdfVolume
 from scanner3d.v4l2_capture import FRAME_HEIGHT, FRAME_WIDTH
 from scanner3d.viewer import NO_DATA_PRIMARY, NO_DATA_SECONDARY, FrameStats, render_frame
 from tests.fake_v4l2 import stream_kernel, stream_node, whole_frame
@@ -1260,186 +1256,3 @@ def test_a_report_from_the_renderer_that_was_replaced_relabels_nothing(qt_app) -
     assert label.texts == after_swap
     assert window._mounted_picture() is ModelPicture.SURFACE
     assert f"{len(SURFACE_FACES)} triangles" in label.text
-
-
-# -- the boundary this task must not cross ------------------------------------
-
-#: Every offline completion adapter. None of them may be reached by the GUI, the
-#: capture, the tracker, the preview, the fusion or the export - see
-#: ``docs/preview-provenance.md`` for why they stay offline evidence.
-COMPLETION_MODULES = (
-    "scanner3d.depth_completion",
-    "scanner3d.depth_temporal",
-    "scanner3d.tsdf_input",
-)
-
-#: The product modules that make, place or show a picture. Named rather than
-#: globbed, and :mod:`scanner3d.tsdf` is deliberately NOT among them: that module
-#: offers a weighted entry point whose argument type comes from
-#: :mod:`scanner3d.tsdf_input`, and what matters is that no product path calls
-#: it. That half is asserted at runtime by the reconstruction probe below.
-PICTURE_MODULES = (
-    "gui",
-    "cloud_view",
-    "cloud_viewer",
-    "gl_cloud_view",
-    "preview_provenance",
-    "viewer",
-    "capture_sequence",
-    "preparation",
-    "tracking",
-    "pipeline",
-    "reconstruction_export",
-    "mesh",
-    "tsdf_surface",
-)
-
-
-def test_no_module_that_makes_a_picture_so_much_as_names_a_completion_adapter() -> None:
-    """The structural half: nothing on the way to the screen imports one.
-
-    Cheaper and stricter than any runtime probe, because it holds for paths this
-    suite never happens to drive.
-    """
-    package = Path(gui.__file__).resolve().parent
-    named = {
-        name: sorted(
-            adapter
-            for adapter in COMPLETION_MODULES
-            if adapter.split(".")[-1] in (package / f"{name}.py").read_text(encoding="utf-8")
-        )
-        for name in PICTURE_MODULES
-    }
-
-    assert {name: found for name, found in named.items() if found} == {}
-
-
-def booby_trap(monkeypatch) -> list[str]:
-    """Make every public callable in all three adapters raise if it is called.
-
-    Attributes on the imported module objects, so a lazy ``from ... import`` at
-    call time gets the trap too: it would be handed the very object this
-    replaced.
-    """
-    reached: list[str] = []
-
-    def refuse(where: str) -> Callable[..., object]:
-        def trap(*_args: object, **_kwargs: object) -> object:
-            reached.append(where)
-            raise AssertionError(f"{where} was reached from a product path")
-
-        return trap
-
-    for name in COMPLETION_MODULES:
-        module = importlib.import_module(name)
-        for attribute in dir(module):
-            value = getattr(module, attribute)
-            if attribute.startswith("_") or not callable(value):
-                continue
-            if getattr(value, "__module__", None) != name:
-                continue
-            monkeypatch.setattr(module, attribute, refuse(f"{name}.{attribute}"))
-    assert reached == []
-    return reached
-
-
-def test_a_live_capture_draws_points_with_every_completion_adapter_trapped(
-    stream_kernel, capture_dir: Path, live_meshable, monkeypatch
-) -> None:
-    """The negative probe over the live path, with the pictures still produced.
-
-    Spatial and temporal completion and the weighted TSDF input are offline
-    evidence. Making the preview say what is measured must not become a reason
-    to route any of them into what the operator is shown, so the capture that
-    produces points is run with all three set to raise.
-    """
-    stream_kernel(frames(3 * COVERAGE_EVERY + 4))
-    window = CaptureWindow(frames=3 * COVERAGE_EVERY + 4)
-    live_meshable()
-    reached = booby_trap(monkeypatch)
-
-    start_capture(window)
-    window._toggle_surface(True)
-    while_surfaced = said(window)
-    window._toggle_surface(False)
-
-    assert reached == []
-    assert window.worker.coverage.emitted
-    assert len(window.frames_on_disk()) == 3 * COVERAGE_EVERY + 4
-    assert while_surfaced == POINTS_PROVENANCE
-    assert said(window) == POINTS_PROVENANCE
-
-
-def test_a_reconstruction_draws_its_model_with_every_completion_adapter_trapped(
-    tmp_path: Path, monkeypatch, meshable_clouds, registration, mesh_budget: int
-) -> None:
-    """The same probe over Reconstruct, which is the other path that publishes."""
-    frames_dir = tmp_path / "capture"
-    frames_dir.mkdir()
-    raw = sphere_raw_frame()
-    for index in range(4):
-        (frames_dir / f"frame_{index:04d}.raw").write_bytes(raw)
-    registration()
-    window = CaptureWindow(frames=1)
-    reached = booby_trap(monkeypatch)
-    # The one product module that names a completion type at all: the fusion
-    # volume's weighted entry point. Trapped by the method rather than by the
-    # module, because ``scanner3d.tsdf`` bound those names at import time and an
-    # attribute swap on the adapter would not be seen from inside it.
-    monkeypatch.setattr(
-        TsdfVolume,
-        "integrate_weighted",
-        lambda *_args, **_kwargs: reached.append("scanner3d.tsdf.TsdfVolume.integrate_weighted"),
-    )
-
-    start_reconstruct(window, frames_dir, monkeypatch)
-
-    assert reached == []
-    assert window.worker.coverage.emitted
-    assert window._mounted_picture() in (ModelPicture.POINTS, ModelPicture.SURFACE)
-    assert said(window) != NO_MODEL_PROVENANCE
-
-
-# -- and what the operator is told away from the screen ------------------------
-
-
-def test_the_prose_says_what_each_preview_is_and_why_completion_stays_offline() -> None:
-    """The README and the focused document, read for the same three claims.
-
-    Read here because it was one claim written in three places - the panel, the
-    README and the operator document - and three copies of a claim drift unless
-    something asks all of them. Phrases are read off the UNWRAPPED text: where a
-    line break happens to fall is not part of what is claimed.
-    """
-    root = Path(__file__).resolve().parents[1]
-    readme = " ".join(
-        (root / "README.md").read_text(encoding="utf-8").lower().replace("*", "").split()
-    )
-    focused = " ".join(
-        (root / "docs" / "preview-provenance.md")
-        .read_text(encoding="utf-8")
-        .lower()
-        .replace("*", "")
-        .split()
-    )
-
-    for prose in (readme, focused):
-        # What the depth picture is, and what the checker means.
-        assert "raw sensor depth codes" in prose
-        assert "no return" in prose
-        assert "no completion" in prose
-        # Measured versus derived, in the words the panel itself uses.
-        assert "measured depth returns" in prose
-        # Live captures contain no derived mesh; offline surfaces still state
-        # their actual producer and resolution.
-        assert "points only" in prose or "points-only" in prose
-        assert "signed-distance" in prose
-        assert "corrected" in prose
-        assert "voxel size" in prose
-        # And why the offline adapters stay offline.
-        for adapter in COMPLETION_MODULES:
-            assert adapter.lower() in prose
-        assert "offline evidence" in prose
-    assert "experimental live meshing has been removed" in readme
-    assert "experimental occupancy meshing has been removed" in focused
-    assert "derived occupancy surface" in focused  # retained historical provenance

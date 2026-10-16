@@ -2,10 +2,9 @@
 
 Deliberately NOT a ``test_`` module: pytest does not collect it. It is the
 harness a handoff runs when the physical numbers are wanted, in the role
-:mod:`tests.readiness_replay` plays for the readiness gates and
-:mod:`tests.quality_replay` for the quality module. The deterministic oracle is
-:mod:`tests.surface_oracle_harness`; this is its physical companion and it
-shares none of its authority, because a real capture has no truth.
+:mod:`tests.readiness_replay` plays for the readiness gates. The deterministic
+oracle is :mod:`tests.surface_oracle_harness`; this is its physical companion
+and it shares none of its authority, because a real capture has no truth.
 
 Run it with::
 
@@ -100,9 +99,7 @@ from tests import surface_oracle as contract
 from tests import surface_oracle_harness as oracle
 
 #: The capture this harness defaults to: 24 depth frames of a model truck bed
-#: on a turntable, committed in this repository and immutable. It is the same
-#: capture :mod:`tests.quality_replay` defaults to, so the two harnesses can be
-#: read against each other.
+#: on a turntable, committed in this repository and immutable.
 DEFAULT_CAPTURE: Final = Path(__file__).parent / "fixtures" / "turntable"
 
 #: The compute backend. The pure-Python references, matching the deterministic

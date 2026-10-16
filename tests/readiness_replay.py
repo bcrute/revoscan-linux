@@ -2,8 +2,7 @@
 
 Deliberately NOT a ``test_`` module: pytest does not collect it. It is the
 harness a handoff runs when the numbers are wanted, in the role
-:mod:`tests.preview_health_replay` plays for return health and
-:mod:`tests.quality_replay` for the quality module.
+:mod:`tests.preview_health_replay` plays for return health.
 
 Run it with::
 

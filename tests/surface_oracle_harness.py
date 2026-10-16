@@ -20,26 +20,19 @@ Exit codes, and nothing wraps them:
 Cases are independent and every one is attempted, so a failing artifact
 preserves all of them rather than the first.
 
-Why a third command
--------------------
-:mod:`tests.quality_harness` measures reviewable geometry declared as JSON, and
-:mod:`tests.depth_completeness_harness` measures what a *completion* did to
-per-sample provenance. Neither can answer this thread's question, which is
-about two whole reconstructions of the same frames: the measured dots and the
-fused surface. That comparison needs a case to run the same scene through many
-predeclared parameter cells and to be compared with a DIFFERENT case - its
-exact-truth control - which is a shape neither existing reader has a schema
-for. So this is a third corpus with its own manifest, its own artifact and its
-own strict reader, built out of the other two harnesses' primitives rather than
-beside a copy of them: the path safety, the strict JSON, the gate factories and
-the publication path are all imported from :mod:`tests.quality_harness`, and
-the window, the frame construction and the deprojection are imported from
-:mod:`tests.depth_completeness`.
+What it compares
+----------------
+The question is about two whole reconstructions of the same frames: the
+measured dots and the fused surface. A case runs the same scene through many
+predeclared parameter cells and is compared with a DIFFERENT case - its
+exact-truth control - so the corpus has its own manifest, its own artifact and
+its own strict reader. The window, the frame construction and the deprojection
+come from :mod:`tests.surface_oracle`; the failure types, the strict number
+reader and the publication path from :mod:`tests.harness_support`; the gate
+kinds from :mod:`scanner3d.quality`.
 
-It is deliberately NOT added to `.github/workflows/ci.yml`. The active task
-forbids touching CI, and the two existing named oracle jobs keep running
-exactly as they did; this command is run by hand and its artifact is the
-evidence a handoff carries.
+The ``surface-oracle`` job in `.github/workflows/ci.yml` runs exactly this
+command and uploads its artifact whether or not the run passed.
 """
 
 from __future__ import annotations
@@ -62,17 +55,14 @@ from scanner3d.intrinsics import IntrinsicsRecord
 from scanner3d.simulate import Box as SimBox
 from scanner3d.simulate import Plane, Shape, Sphere, intrinsics_of
 from scanner3d.simulate import render as render_frame
-from tests import depth_completeness as completeness
 from tests import surface_oracle as contract
-from tests.quality_harness import (
+from tests.harness_support import (
     FixtureUnusable,
     HarnessRefused,
     ReportUnusable,
+    as_number,
     clear_destination,
     publish,
-)
-from tests.quality_harness import (
-    _as_number as as_number,
 )
 
 CORPUS: Final = Path(__file__).parent / "fixtures" / "surface_oracle" / "cases"
@@ -404,9 +394,8 @@ def _shape(spec: Mapping[str, object], what: str) -> Shape:
 def _render_pose(spec: Mapping[str, object], what: str) -> Rigid:
     """A view stated as an exact axis, angle and centre of rotation.
 
-    Constructive rather than nine written-out numbers, exactly as the
-    depth-completeness corpus states its poses: the pose behind a frame is then
-    reproducible to the last bit from something a reviewer can read.
+    Constructive rather than nine written-out numbers: the pose behind a frame
+    is then reproducible to the last bit from something a reviewer can read.
     """
     _exact_keys(spec, ("axis", "degrees", "through"), what)
     return rotation_about_axis(
@@ -428,9 +417,9 @@ def _intrinsics(spec: Mapping[str, object], what: str) -> IntrinsicsRecord:
     )
 
 
-def _window(spec: Mapping[str, object], what: str) -> completeness.Window:
+def _window(spec: Mapping[str, object], what: str) -> contract.Window:
     _exact_keys(spec, ("u0", "v0", "width", "height", "sample_count"), what)
-    window = completeness.Window(
+    window = contract.Window(
         u0=_integer(spec, "u0", what),
         v0=_integer(spec, "v0", what),
         width=_integer(spec, "width", what),
@@ -656,12 +645,12 @@ def build_scene(
             _mapping(record.get("pose"), f"{where} 'pose'"), f"{where} 'pose'"
         )
         rendered = _render(shapes, intrinsics=intrinsics, scale=depth_scale, pose=render_pose)
-        truth_codes = completeness.codes_of(rendered, window)
-        truth_frame = completeness.frame_of_codes(truth_codes, window)
+        truth_codes = contract.codes_of(rendered, window)
+        truth_frame = contract.frame_of_codes(truth_codes, window)
         raw_codes = contract.perturb_codes(
             truth_codes, perturbation, window=window, view=index, seed=f"{seed}:view{index}"
         )
-        raw_frame = completeness.frame_of_codes(raw_codes, window)
+        raw_frame = contract.frame_of_codes(raw_codes, window)
         _expect_digest(truth_frame, record, "truth_sha256", where)
         _expect_digest(raw_frame, record, "raw_sha256", where)
         _expect_count(truth_codes, record, "truth_returned", where)
