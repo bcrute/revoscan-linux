@@ -17,8 +17,10 @@ The capture side is solid. The scanner is found from sysfs string descriptors ra
 and about 9 fps at 10 ms, the colour camera is pumped alongside the depth stream (it delivers
 nothing on its own), and every capture writes a `scan.scanner3d` project file beside its frames
 recording the depth band, frame spacing, exposure and, after each reconstruction, where the output
-went. `scanner3d sweep --exposure-ms` sets the depth exposure inside one open stream and restores
-it before the stream closes, which is the only safe way this device will take a control write.
+went. The depth exposure defaults to 10 ms (since 2026-10-15; `depth_exposure_ms` in the config
+file overrides it, `--exposure-ms` on `scanner3d sweep` overrides both, and 20 keeps the power-on
+exposure with no control sent). It is set inside one open stream and restored before the stream
+closes, which is the only safe way this device will take a control write.
 
 Turntable reconstruction works. A capture whose frames repeat as a full turn is registered as one
 axis and one rate with joint angle and centre refinement, which registers full turns coherently
@@ -108,8 +110,9 @@ into a new folder inside the capture.
 
 `scanner3d sweep` streams depth frames to a fresh dated directory under the captures root
 (or to the directory you name). Defaults: deliver 1250 frames, keep one in 3, stop after 400 s.
-`--rgb` saves colour frames too; `--exposure-ms 10` shortens the exposure in-stream (not
-combinable with `--rgb`). Turn the object slowly and come back to where you started: a sweep
+`--rgb` saves colour frames too. The exposure is 10 ms unless the config file or `--exposure-ms`
+says otherwise; `--exposure-ms 20` keeps the power-on exposure and sends no control, and a sweep
+with `--rgb` falls back to it (a named shorter exposure is not combinable with `--rgb`). Turn the object slowly and come back to where you started: a sweep
 that never revisits a viewpoint gets no closure score at all.
 
 `scanner3d reconstruct` takes the capture folder, its project file or any frame inside it,
@@ -132,7 +135,7 @@ preserve every other line of the file, comments included.
 | --- | --- | --- | --- | --- |
 | `[scanner]` | `serial` | edit the file | `SCANNER3D_SERIAL` | Which unit to touch. Unset, the single attached device is used; with several attached the command refuses to guess, because several operations here detach kernel drivers. |
 | `[captures]` | `directory` | `--set-captures-dir DIR` / `--unset-captures-dir` | `SCANNER3D_CAPTURES_DIR` | The captures root. Each command claims a subdirectory named after itself (`sweep/`, `depth-frame/`, `scan/` for the application) and every run gets a freshly created directory inside it, dated or named by you, never one that already exists. |
-| `[captures]` | `depth_exposure_ms` | `--set-depth-exposure MS` / `--unset-depth-exposure` | none | The desktop application's capture exposure, whole milliseconds 7 to 20. 20 (the power-on value) or unset sends no control. Only the window reads it; `sweep` takes `--exposure-ms`. |
+| `[captures]` | `depth_exposure_ms` | `--set-depth-exposure MS` / `--unset-depth-exposure` | `--exposure-ms` on `sweep` | The capture depth exposure, whole milliseconds 7 to 20, read by the desktop application and by `sweep` (where `--exposure-ms` wins). Unset means 10, the default since 2026-10-15. 20 (the power-on value) sends no control. |
 | `[registration]` | `depth_band` | `--set-depth-band NEAR FAR` / `--unset-depth-band` | `--depth-band` on `reconstruct` | The interval the subject occupies, in millimetres on this unit. Read by `reconstruct`, `tools/target_gate.py` and the application (the **keep depths** pair in the technical bar, with **Remember** writing it here). Unset, the sensor's own 60 to 300 is kept. |
 
 `SCANNER3D_VIEWER` is an environment variable rather than a key: `software` forces the CPU
@@ -142,7 +145,7 @@ anything else prefers the card and falls back automatically. It never stops the 
 ```toml
 [captures]
 directory = "/home/you/scans"
-depth_exposure_ms = 10
+# depth_exposure_ms = 20   # only for a dark or metallic subject; unset means 10
 
 [registration]
 depth_band = [130, 275]
@@ -150,9 +153,10 @@ depth_band = [130, 275]
 
 Two recommendations follow from the 2026-10-15 audit:
 
-- **Set `depth_exposure_ms = 10` for white prints.** The 20 ms power-on exposure saturates
-  white PLA with a fringe-periodic bias of about 0.5 mm; 10 ms cuts plane RMS on the same pixels
-  from 0.41 to 0.039 mm and roughly doubles the frame rate. Dark parts may still want 20 ms.
+- **Leave the exposure at its 10 ms default for white prints.** The 20 ms power-on exposure
+  saturates white PLA with a fringe-periodic bias of about 0.5 mm; 10 ms cuts plane RMS on the
+  same pixels from 0.41 to 0.039 mm and roughly doubles the frame rate. Dark parts may still want
+  20 ms (`depth_exposure_ms = 20`, or the window's exposure choice).
   A shorter exposure applies to the capture's own stream only, with the preview staying at
   20 ms and the colour camera off for that capture, and the window will not start another
   capture until a restoration it could not verify has been cleared with **Scanner unplugged and

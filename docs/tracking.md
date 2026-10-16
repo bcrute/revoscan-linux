@@ -46,10 +46,11 @@ The MINI delivers about 4.5 depth frames a second at the 20 ms power-on
 exposure (each frame needs a full fringe sequence; measured 4.49-4.51 fps on
 every capture since 2026-09-06). Shorter exposures deliver more: about 6.6 fps
 at 14 ms, 9.1 fps at 10 ms, 12.95 fps at 7 ms (acquisition only, 2026-09-07,
-`/home/ben/scans/diagnostics/20260907-thorough/`). The app has run every
-capture at 20 ms: the config file has never held `depth_exposure_ms` and no
-`scan.scanner3d` records one (audit of 2026-10-15). So the tracker has always
-seen frames 0.22 s apart, and a hand at 3 cm/s moves 7 mm per frame.
+`/home/ben/scans/diagnostics/20260907-thorough/`). Every app capture to
+2026-10-15 ran at 20 ms: the config file had never held `depth_exposure_ms`
+and no `scan.scanner3d` recorded one (audit of that day). The default is 10 ms
+since then, and no live app capture at 10 ms exists yet. So the tracker has
+only ever seen frames 0.22 s apart, and a hand at 3 cm/s moves 7 mm per frame.
 
 Measured independently of the tracker by a wide-reach ICP between consecutive
 kept frames on the two hand-held captures of 2026-09-04
@@ -640,12 +641,15 @@ sweep is refused only when fewer than three place.
 2. **Block offsets invisible to held-out agreement.** The joint refinement is
    adopted on held-out revisit pairs, and a block of frames offset together
    satisfies them; the single-pass result on 001402 carried 2-4 mm blocks.
-3. **The 20 ms / 4.5 fps default.** Every app capture has run at the power-on
-   exposure that saturates white PLA (fringe-periodic bias of about 0.5 mm,
-   plane RMS 0.149-0.217 mm at 20 ms against 0.016-0.045 mm at 10-15 ms,
-   20260907-thorough) and caps delivery at 4.5 fps. 10 ms gives 9 fps and has
-   never been used in the app, although the control exists (`depth_exposure_ms`
-   under `[captures]`; `scanner3d sweep --exposure-ms`, live-verified 2026-09-24).
+3. **Every capture so far is 20 ms / 4.5 fps data.** Every app capture to
+   2026-10-15 ran at the power-on exposure that saturates white PLA
+   (fringe-periodic bias of about 0.5 mm, plane RMS 0.149-0.217 mm at 20 ms
+   against 0.016-0.045 mm at 10-15 ms, 20260907-thorough) and caps delivery at
+   4.5 fps. 10 ms gives 9 fps. Since 2026-10-15 it is the default for the window
+   and for `scanner3d sweep` (`depth_exposure_ms = 20` under `[captures]` keeps
+   the old behaviour); the sweep path was live-verified on 2026-09-24, the
+   window's is fake-tested only, and the first live 10 ms app capture is a Phase
+   2 step of docs/roadmap.md. Every number on this page is from 20 ms data.
 4. **The operating envelope.** The 2026-10-15 audit found every capture on disk
    at 200-273 mm median depth against the MINI's published 100-200 mm; only
    20260924-144314 (180 mm) was inside. The gates, the registration campaigns
