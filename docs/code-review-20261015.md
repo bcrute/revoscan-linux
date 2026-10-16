@@ -172,3 +172,21 @@ live-join composition; free-space ray convention; FPFH; deterministic RANSAC;
 array-path bit-equivalence in multiview and icp_plane; exposure restore in
 `finally` with exit 9; project writes atomic; search answers processed once;
 `abandon_search` on piece boundaries; stream `before_streamoff` in `finally`.
+
+## Resolution, 2026-10-15 and 16
+
+Recorded on branch `baseline` (see [roadmap.md](roadmap.md), status log).
+Numbers refer to the list of confirmed defects above.
+
+| Item | Outcome |
+| --- | --- |
+| 1, 2 | Deferred to Phase 3 by design: both change live tracking and are judged on replay of Phase 2 captures first (roadmap 1.4, item 7). |
+| 3 | Fixed, `6ecae4e`: keyframes and interpolation stay inside each piece; a piece with no keyframe is an error, not a borrowed correction. |
+| 4, 5, 11 | Fixed, `8282b83`: the joint solve records converged, cap or diverged (best iterate kept), holds frames and the centre the pairs cannot measure, refines the centre alone on a surface of revolution, and counts unpaired and single-pair frames. Early stop exists but is off; `as_reconstruction().converged` still reflects the model rounds only. |
+| 6 | Fixed, `72a01c3`: every per-piece stage is guarded, the piece is left out with the reason and the scan continues; a callback that raises (GUI Stop) still stops the run. |
+| 7, 10, 14 | Fixed, `6af2e39`: the capture ending goes to the capture's own project file, the replug hold persists across restarts and refuses Preview until acknowledged, Stop is honoured while waiting for the firmware read, the previous stream and the colour grabber (the 14 s device wait is not sliced). |
+| 8, 9 | Fixed, `3910695`: `--frames` counts deliveries after the settle and the record says so; the project file is written on the error path too. |
+| 12 | A misreading: the reader already refuses an open loss followed by frames. The real defect, losses closed by a following piece not counted as recovered, which refused honest hand-held captures, is fixed in `f0a3030`. |
+| 13, 15 | Fixed, `f172141`: two to four daemon search threads with a shared feature-model cache (a running search still has no cancel point); the dead state handlers and their constants removed. |
+
+Test gaps: `refine_poses(pieces=...)` and stride with pieces (`6ecae4e`); `_joint` at 254 per turn, on a symmetric subject and on the failed path (`8282b83`); the depth-exposure short-frame, errno, signal and stall cases (`3910695`); the pieces drop cases on `pieces.py` (`72a01c3`; the CLI end-to-end run is still stubbed). Still open: the half-turn scene on the principal-only path (with item 2), and a cross-thread Pause or Stop in the GUI harness.
