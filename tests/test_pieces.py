@@ -15,6 +15,7 @@ from __future__ import annotations
 import functools
 import math
 from collections.abc import Callable, Sequence
+from dataclasses import replace
 from typing import cast
 
 import numpy as np
@@ -32,9 +33,10 @@ from scanner3d.pieces import (
     LEFT_OUT,
     PIECE_LEFT_OUT_TYPE,
     PieceInput,
+    Register,
     assemble,
 )
-from scanner3d.pipeline import DroppedFrame, SweepReconstruction
+from scanner3d.pipeline import DroppedFrame, PipelineNotAllowed, SweepReconstruction
 from scanner3d.tracking import IncrementalTracker
 from tests.partial_overlap_scene import (
     ASYMMETRIC,
@@ -318,3 +320,252 @@ def test_a_piece_with_too_few_frames_is_left_out_before_anything_is_searched() -
     assert second["status"] == LEFT_OUT
     assert f"under the {MIN_PIECE_FRAMES}" in str(second["reason"])
     assert second["placed"] == 0
+
+
+# A stage that raises is a piece that cannot be placed (2026-10-15, review item 6): left out
+# with the reason, and the other pieces carry on. The geometry is not what these test, so the
+# pieces are tiny clouds registered at the identity and the stages under test are stood in for.
+
+
+def in_place(
+    clouds: Sequence[Sequence[Point]], _report: Callable[[str], None]
+) -> SweepReconstruction:
+    """Every frame placed at the identity: a registration that costs nothing."""
+    return SweepReconstruction(
+        poses=(Rigid.identity(),) * len(clouds),
+        frames=len(clouds),
+        revisits_found=0,
+        chained_score=None,
+        optimised_score=None,
+        optimised=False,
+        converged=False,
+        limitations=(),
+        placed=tuple(range(len(clouds))),
+    )
+
+
+def raises(
+    clouds: Sequence[Sequence[Point]], _report: Callable[[str], None]
+) -> SweepReconstruction:
+    raise ValueError("the registration went wrong")
+
+
+def lopsided(
+    clouds: Sequence[Sequence[Point]], report: Callable[[str], None]
+) -> SweepReconstruction:
+    """A registration that places one pose fewer than the frames it names."""
+    done = in_place(clouds, report)
+    return replace(done, poses=done.poses[:-1])
+
+
+def in_turn(*registrars: Register) -> Register:
+    """Each piece registered by the next of ``registrars``, the first piece by the first."""
+    turns = iter(registrars)
+    return lambda clouds, report: next(turns)(clouds, report)
+
+
+def two_pieces(
+    register: Register,
+    *,
+    sizes: tuple[int, int] = (24, 24),
+    join: PieceJoin | None = None,
+    **kwargs: object,
+) -> SweepReconstruction:
+    """Two pieces of tiny clouds, the second recorded as joined by ``join``."""
+    first, second = sizes
+    clouds = [[(float(k), 0.0, 100.0)] for k in range(first + second)]
+    pieces = [
+        PieceInput(1, None, "capture", tuple(range(first))),
+        PieceInput(2, "segment-0001", "resume", tuple(range(first, first + second)), join),
+    ]
+    return assemble(
+        pieces,
+        clouds,
+        list(range(first + second)),
+        backend="scipy",
+        register=register,
+        **kwargs,  # type: ignore[arg-type]
+    )
+
+
+def blows_up(*_args: object, **_kwargs: object) -> object:
+    raise RuntimeError("the stage blew up")
+
+
+def finds_the_identity(
+    _registered: object,
+    frames: Sequence[int],
+    _assembly: object,
+    _clouds: object,
+    *,
+    backend: str,
+) -> tuple[pieces_module._Placement, None]:
+    """A search that places whatever it is handed where it already is."""
+    return pieces_module._Placement(Rigid.identity(), None, tuple(frames)), None
+
+
+def accepted_everywhere(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Every frame lands on the assembly, every search finds the identity, every fit holds."""
+    refined = pieces_module._Refined(Rigid.identity(), {"frames": 0}, "")
+    monkeypatch.setattr(
+        pieces_module, "_landing", lambda registered, *_rest: (list(registered.positions), 1.0)
+    )
+    monkeypatch.setattr(pieces_module, "_search", finds_the_identity)
+    monkeypatch.setattr(pieces_module, "_refine", lambda *_args, **_kwargs: refined)
+
+
+@pytest.mark.parametrize(
+    ("breaks", "reason"),
+    [
+        pytest.param(raises, "ValueError: the registration went wrong", id="raises"),
+        pytest.param(lopsided, "ValueError: 23 poses for 24 placed frames", id="lopsided"),
+    ],
+)
+def test_a_piece_whose_registration_goes_wrong_is_left_out_and_the_others_are_kept(
+    breaks: Register, reason: str
+) -> None:
+    result = two_pieces(in_turn(in_place, breaks))
+
+    anchor, second = result.pieces
+    assert anchor["status"] == ANCHOR
+    assert second["status"] == LEFT_OUT and second["placed"] == 0
+    assert second["reason"] == f"registration failed: {reason}"
+    assert result.positions == tuple(range(24))
+    left = [item for item in result.dropped if item.frame >= 24]
+    assert [item.frame for item in left] == list(range(24, 48))
+    assert {item.failure_type for item in left} == {PIECE_LEFT_OUT_TYPE}
+    assert all(f"registration failed: {reason}" in item.message for item in left)
+
+
+def test_when_the_largest_piece_cannot_be_registered_the_next_piece_is_the_anchor() -> None:
+    result = two_pieces(in_turn(raises, in_place), sizes=(24, 16))
+
+    first, second = result.pieces
+    assert first["status"] == LEFT_OUT and "ValueError" in str(first["reason"])
+    assert second["status"] == ANCHOR
+    assert result.positions == tuple(range(24, 40))
+
+
+def test_a_capture_none_of_whose_pieces_registers_is_refused_as_before() -> None:
+    with pytest.raises(PipelineNotAllowed, match="not one piece of this capture") as refused:
+        two_pieces(in_turn(raises, raises))
+
+    assert str(refused.value).count("registration failed: ValueError") == 2
+
+
+@pytest.mark.parametrize(
+    ("stage", "name"),
+    [("search", "_search"), ("confirmation", "_confirm"), ("join", "_join")],
+)
+def test_a_stage_that_raises_leaves_its_piece_out_naming_the_stage(
+    monkeypatch: pytest.MonkeyPatch, stage: str, name: str
+) -> None:
+    monkeypatch.setattr(pieces_module, "_search", finds_the_identity)
+    monkeypatch.setattr(pieces_module, name, blows_up)
+
+    result = two_pieces(in_place)
+
+    anchor, second = result.pieces
+    assert anchor["status"] == ANCHOR
+    assert second["status"] == LEFT_OUT
+    assert second["reason"] == f"{stage} failed: RuntimeError: the stage blew up"
+    assert result.positions == tuple(range(24))
+
+
+def fails_for_the_halves(
+    registered: pieces_module._Registered,
+    frames: Sequence[int],
+    *rest: object,
+    backend: str,
+) -> tuple[pieces_module._Placement, None]:
+    """A search that finds the whole piece and raises for either half of it."""
+    if len(frames) < len(registered.positions):
+        raise RuntimeError("the stage blew up")
+    return finds_the_identity(registered, frames, *rest, backend=backend)
+
+
+@pytest.mark.parametrize(
+    ("stage", "name", "stub"),
+    [
+        pytest.param("half-split check", "_search", fails_for_the_halves, id="half-split-check"),
+        pytest.param("surface motion", "_surface_motion", blows_up, id="surface-motion"),
+    ],
+)
+def test_a_half_that_cannot_be_placed_or_compared_leaves_its_piece_out_naming_the_stage(
+    monkeypatch: pytest.MonkeyPatch, stage: str, name: str, stub: Callable[..., object]
+) -> None:
+    accepted_everywhere(monkeypatch)
+    monkeypatch.setattr(pieces_module, name, stub)
+
+    result = two_pieces(in_place)
+
+    second = result.pieces[1]
+    assert second["status"] == LEFT_OUT
+    assert second["reason"] == f"{stage} failed: RuntimeError: the stage blew up"
+    halves = cast(list[dict[str, object]], second["halves"])
+    assert [half["accepted"] for half in halves] == [False, False]
+    assert result.positions == tuple(range(24))
+
+
+def test_a_live_join_whose_check_raises_is_not_used_and_the_piece_is_searched_offline(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    accepted_everywhere(monkeypatch)
+    confirm = pieces_module._confirm
+
+    def confirm_unless_live(*args: object, searched: bool = True, **kwargs: object) -> object:
+        if not searched:
+            raise RuntimeError("the stage blew up")
+        return confirm(*args, searched=searched, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(pieces_module, "_confirm", confirm_unless_live)
+    join = PieceJoin(
+        kind="live-join",
+        reference_index=23,
+        anchor_index=24,
+        transform=Rigid.identity(),
+        evidence={"accepted": True},
+        limitations=(),
+        source="segment-0001/join.json",
+    )
+
+    result = two_pieces(in_place, join=join)
+
+    second = result.pieces[1]
+    assert second["status"] == JOINED_OFFLINE, second["statement"]
+    assert "NOT confirmed offline: confirmation failed: RuntimeError" in str(second["live_join"])
+
+
+def test_a_joint_refinement_that_raises_leaves_the_joined_poses_and_says_why(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    accepted_everywhere(monkeypatch)
+    monkeypatch.setattr("scanner3d.joint_refinement.refine_poses", blows_up)
+
+    result = two_pieces(in_place)
+
+    assert [piece["status"] for piece in result.pieces] == [ANCHOR, JOINED_OFFLINE]
+    assert result.positions == tuple(range(48))
+    assert all(pose == Rigid.identity() for pose in result.poses)
+    refinement = result.joint_refinement
+    assert refinement is not None and not refinement.ran and not refinement.adopted
+    assert refinement.reason == "joint refinement failed: RuntimeError: the stage blew up"
+    assert refinement.statement() in result.limitations
+
+
+def test_what_the_progress_callback_raises_stops_the_run_and_is_no_pieces_failure() -> None:
+    class Stopped(Exception):
+        """What the window's Stop raises from its progress callback."""
+
+    def talkative(
+        clouds: Sequence[Sequence[Point]], report: Callable[[str], None]
+    ) -> SweepReconstruction:
+        report("working")
+        return in_place(clouds, report)
+
+    def stop(message: str) -> None:
+        if message.startswith("  piece 1: "):
+            raise Stopped
+
+    with pytest.raises(Stopped):
+        two_pieces(talkative, on_progress=stop)

@@ -64,6 +64,19 @@ The method
    every placed frame of every joined piece: neighbour pairs inside a piece,
    revisit pairs across pieces, so the seams are tightened by the frames that
    overlap across them, adopted only if withheld revisits agree.
+7. A stage that raises is a piece that cannot be placed (the owner's rule of
+   2026-09-24: what cannot be placed is thrown out and never a reason to refuse
+   the whole scan). Registration, the search, the confirmation (each half, and
+   the surface motion between the halves and the whole), the join and the final
+   joint refinement are each guarded per piece: whatever one of them raises for
+   one piece leaves that piece out, with the reason "<stage> failed:
+   <ExceptionType>: <message>", and the others are joined without it. The anchor
+   is the largest piece that registered, so a piece that cannot be registered is
+   never the anchor. A final refinement that raises is skipped with that reason
+   and the joined poses stand. Only when not one piece registers is the capture
+   refused. What is not an ``Exception`` (an interrupt) is no piece's failure,
+   and neither is anything the progress callback raises - the window's Stop
+   does - which stops the run as it always has.
 
 What this does not do
 ---------------------
@@ -74,6 +87,7 @@ assembly, one at a time). A piece left out stays on disk exactly as captured.
 
 from __future__ import annotations
 
+import functools
 import math
 import time
 from collections.abc import Callable, Mapping, Sequence
@@ -156,6 +170,26 @@ Progress = Callable[[str], None] | None
 #: :func:`scanner3d.pipeline.reconstruct_sweep` unless a caller - a test that
 #: has to be quick, say - hands in another.
 Register = Callable[[Sequence[Sequence[Point]], Callable[[str], None]], SweepReconstruction]
+
+
+class _ProgressRaised(BaseException):
+    """What the caller's progress callback raised, carried past every per-piece guard.
+
+    The window's Stop raises from its callback, and that is the operator ending
+    the run and not a piece failing. A ``BaseException`` on purpose, like
+    :class:`~scanner3d.ownership.SignalReceived`: it unwinds through the guards
+    below, which catch ``Exception``, and :func:`assemble` hands back the original.
+    """
+
+    def __init__(self, error: Exception) -> None:
+        super().__init__(error)
+        self.error = error
+
+
+def _failure(stage: str, exc: Exception) -> str:
+    """A stage that raised, as a reason: ``<stage> failed: <ExceptionType>: <message>``."""
+    message = " ".join(str(exc).split())
+    return f"{stage} failed: {type(exc).__name__}" + (f": {message}" if message else "")
 
 
 @dataclass(frozen=True, slots=True)
@@ -330,8 +364,9 @@ class _Assembly:
     _grid: object = None
 
     def add(self, number: int, positions: Sequence[int], poses: Sequence[Rigid]) -> None:
-        for position, pose in zip(positions, poses, strict=True):
-            self.poses[position] = pose
+        # Checked whole before any is kept: a mismatch leaves the assembly as it was.
+        added = dict(zip(positions, poses, strict=True))
+        self.poses.update(added)
         self.members.append(number)
         self.version += 1
         self._reference = self._every = self._model = self._grid = None
@@ -567,8 +602,9 @@ class _Confirmation:
     confirmed: bool
     reason: str
     halves: tuple[HalfCheck, ...]
-    landing: int
-    overlap: float
+    #: None, with ``overlap``, where nothing could be measured: a stage raised.
+    landing: int | None
+    overlap: float | None
     #: The placement to join the piece at: the whole-piece placement, if confirmed.
     placement: Rigid | None
     refinement: Mapping[str, object] | None
@@ -700,48 +736,61 @@ def _confirm(
     # quarter turn across a corner): its later frames, placed alone, were
     # ambiguous - which is the view, not the placement, failing a test.
     halves: list[HalfCheck] = []
+    failures: list[str] = []
     surface: NDArray[np.float64] | None = None
     for half in (landing[0::2], landing[1::2]):
-        found, refused = _search(registered, half, assembly, clouds, backend=backend)
-        if found is None:
+        stage = "half-split check"
+        try:
+            found, refused = _search(registered, half, assembly, clouds, backend=backend)
+            if found is None:
+                halves.append(
+                    HalfCheck(
+                        tuple(half),
+                        False,
+                        evidence_summary(refused) if refused is not None else "nothing to place",
+                        None,
+                        None,
+                        None,
+                        False,
+                    )
+                )
+                continue
+            alone = _refine(registered, half, found.transform, assembly, clouds, backend=backend)
+            words = evidence_summary(found.result) if found.result is not None else ""
+            if alone.transform is None:
+                words += (
+                    f"; its refinement was not used ({alone.refusal}), the search's placement was"
+                )
+            if surface is None:
+                surface = _surface(registered, clouds)
+            stage = "surface motion"
+            rms, largest = _surface_motion(surface, placement, alone.transform or found.transform)
+            turned = placement.inverse().compose(alone.transform or found.transform)
             halves.append(
                 HalfCheck(
                     tuple(half),
-                    False,
-                    evidence_summary(refused) if refused is not None else "nothing to place",
-                    None,
-                    None,
-                    None,
-                    False,
+                    True,
+                    words,
+                    rms,
+                    largest,
+                    math.degrees(turned.rotation_angle),
+                    rms <= HALF_SURFACE_RMS_MM,
                 )
             )
-            continue
-        alone = _refine(registered, half, found.transform, assembly, clouds, backend=backend)
-        words = evidence_summary(found.result) if found.result is not None else ""
-        if alone.transform is None:
-            words += f"; its refinement was not used ({alone.refusal}), the search's placement was"
-        if surface is None:
-            surface = _surface(registered, clouds)
-        rms, largest = _surface_motion(surface, placement, alone.transform or found.transform)
-        turned = placement.inverse().compose(alone.transform or found.transform)
-        halves.append(
-            HalfCheck(
-                tuple(half),
-                True,
-                words,
-                rms,
-                largest,
-                math.degrees(turned.rotation_angle),
-                rms <= HALF_SURFACE_RMS_MM,
-            )
-        )
+        except Exception as exc:
+            # A half that cannot be placed or compared is a half that is not placed.
+            failures.append(_failure(stage, exc))
+            halves.append(HalfCheck(tuple(half), False, failures[-1], None, None, None, False))
     confirmed = all(half.accepted and half.agree for half in halves)
-    reason = (
-        ""
-        if confirmed
-        else "its two halves, placed independently, did not both put the piece's own surface "
-        f"where the whole piece did (within {HALF_SURFACE_RMS_MM:g} mm RMS over its points)"
-    )
+    if confirmed:
+        reason = ""
+    elif failures:
+        reason = "; ".join(dict.fromkeys(failures))
+    else:
+        reason = (
+            "its two halves, placed independently, did not both put the piece's own surface "
+            f"where the whole piece did (within {HALF_SURFACE_RMS_MM:g} mm RMS over its points)"
+        )
     return _Confirmation(
         confirmed,
         reason,
@@ -752,6 +801,22 @@ def _confirm(
         record,
         placement,
     )
+
+
+def _try_confirm(
+    registered: _Registered,
+    initial: Rigid,
+    assembly: _Assembly,
+    clouds: Sequence[Sequence[Point]],
+    *,
+    backend: str,
+    searched: bool = True,
+) -> _Confirmation:
+    """:func:`_confirm`, where a stage that raises is a confirmation that did not hold."""
+    try:
+        return _confirm(registered, initial, assembly, clouds, backend=backend, searched=searched)
+    except Exception as exc:
+        return _Confirmation(False, _failure("confirmation", exc), (), None, None, None, None)
 
 
 def _live_placement(
@@ -813,7 +878,7 @@ def _join(
             f"{piece.join.reference_index}, which is not placed in the assembly yet"
         )
     if live is not None and piece.join is not None and use_live_joins:
-        checked = _confirm(registered, live, assembly, clouds, backend=backend, searched=False)
+        checked = _try_confirm(registered, live, assembly, clouds, backend=backend, searched=False)
         moved = checked.refinement or {}
         held = bool(moved.get("moved_within_same_placement"))
         if checked.confirmed and checked.placement is not None and held:
@@ -848,7 +913,20 @@ def _join(
         )
         live_note = f"its {piece.join.kind} was NOT confirmed offline: {why}"
         report(f"  piece {piece.number}: {live_note}; searching for it offline")
-    found, refused = _search(registered, registered.positions, assembly, clouds, backend=backend)
+    try:
+        found, refused = _search(
+            registered, registered.positions, assembly, clouds, backend=backend
+        )
+    except Exception as exc:
+        return (
+            PieceOutcome(
+                **base,  # type: ignore[arg-type]
+                status=LEFT_OUT,
+                reason=_failure("search", exc),
+                live=live_note,
+            ),
+            None,
+        )
     if found is None:
         why = evidence_summary(refused) if refused is not None else "nothing to place"
         return (
@@ -861,7 +939,7 @@ def _join(
             ),
             None,
         )
-    checked = _confirm(registered, found.transform, assembly, clouds, backend=backend)
+    checked = _try_confirm(registered, found.transform, assembly, clouds, backend=backend)
     final = checked.whole if checked.whole is not None else found.transform
     comparison = _compare(registered, final, live) if live is not None else None
     if comparison is not None and not use_live_joins and piece.join is not None:
@@ -910,6 +988,20 @@ def _join(
     )
 
 
+def _unplaced(registered: _Registered, reason: str) -> PieceOutcome:
+    """A registered piece that was left out for ``reason``, with nothing else known of it."""
+    piece = registered.piece
+    return PieceOutcome(
+        number=piece.number,
+        segment=piece.segment,
+        started_by=piece.started_by,
+        frames=len(piece.positions),
+        placed=len(registered.positions),
+        status=LEFT_OUT,
+        reason=reason,
+    )
+
+
 def _register(
     piece: PieceInput,
     clouds: Sequence[Sequence[Point]],
@@ -939,12 +1031,12 @@ def _register(
             ),
         )
     report(f"registering piece {piece.number} ({len(piece.positions)} frames) on its own")
-    own = [clouds[position] for position in piece.positions]
 
     def progress(line: str) -> None:
         report(f"  piece {piece.number}: {line.strip()}")
 
     try:
+        own = [clouds[position] for position in piece.positions]
         result = (
             register(own, progress)
             if register is not None
@@ -958,6 +1050,10 @@ def _register(
                 on_progress=progress,
             )
         )
+        positions = [piece.positions[index] for index in result.positions]
+        poses = list(result.poses)
+        if len(poses) != len(positions):
+            raise ValueError(f"{len(poses)} poses for {len(positions)} placed frames")
     except PipelineNotAllowed as exc:
         return PieceOutcome(
             **base,  # type: ignore[arg-type]
@@ -965,7 +1061,13 @@ def _register(
             status=LEFT_OUT,
             reason=f"it could not be registered on its own: {exc}",
         )
-    positions = [piece.positions[index] for index in result.positions]
+    except Exception as exc:
+        return PieceOutcome(
+            **base,  # type: ignore[arg-type]
+            placed=0,
+            status=LEFT_OUT,
+            reason=_failure("registration", exc),
+        )
     if len(positions) < MIN_PIECE_FRAMES:
         return PieceOutcome(
             **base,  # type: ignore[arg-type]
@@ -976,7 +1078,7 @@ def _register(
                 f"{MIN_PIECE_FRAMES} a piece is joined from"
             ),
         )
-    return _Registered(piece, positions, list(result.poses), result)
+    return _Registered(piece, positions, poses, result)
 
 
 def _grow(
@@ -1014,15 +1116,18 @@ def _grow(
                 f"joining piece {number} ({len(registered.positions)} placed frames) to the "
                 f"assembly of piece(s) {', '.join(str(m) for m in assembly.members)}"
             )
-            outcome, placement = _join(
-                registered,
-                assembly,
-                clouds,
-                positions_of,
-                backend=backend,
-                use_live_joins=use_live_joins,
-                report=report,
-            )
+            try:
+                outcome, placement = _join(
+                    registered,
+                    assembly,
+                    clouds,
+                    positions_of,
+                    backend=backend,
+                    use_live_joins=use_live_joins,
+                    report=report,
+                )
+            except Exception as exc:
+                outcome, placement = _unplaced(registered, _failure("join", exc)), None
             tried_at[number] = assembly.version
             if placement is not None:
                 confirmed[number] = (outcome, placement)
@@ -1037,11 +1142,34 @@ def _grow(
         )
         outcome, placement = confirmed.pop(number)
         registered = remaining.pop(number)
-        assembly.add(number, registered.positions, [placement.compose(p) for p in registered.poses])
+        try:
+            moved = [placement.compose(p) for p in registered.poses]
+            assembly.add(number, registered.positions, moved)
+        except Exception as exc:
+            outcomes[number] = _left_out(outcome, _failure("join", exc))
+            continue
         outcomes[number] = outcome
     return assembly, outcomes
 
 
+def _progress_errors_stop_the_run[**P](
+    function: Callable[P, SweepReconstruction],
+) -> Callable[P, SweepReconstruction]:
+    """Give back what the progress callback raised, as it raised it, once the guards are past."""
+
+    @functools.wraps(function)
+    def run(*args: P.args, **kwargs: P.kwargs) -> SweepReconstruction:
+        try:
+            return function(*args, **kwargs)
+        except _ProgressRaised as raised:
+            error = raised.error
+        # Raised outside the handler, so that the original carries no context of this one.
+        raise error
+
+    return run
+
+
+@_progress_errors_stop_the_run
 def assemble(
     pieces: Sequence[PieceInput],
     clouds: Sequence[Sequence[Point]],
@@ -1069,12 +1197,17 @@ def assemble(
     its piece was left out, and :attr:`~scanner3d.pipeline.SweepReconstruction.pieces`
     saying what became of each piece. Raises
     :class:`~scanner3d.pipeline.PipelineNotAllowed` when not one piece could be
-    registered.
+    registered. A stage that raises for one piece leaves that piece out, with
+    the reason, and never refuses the others (the module docstring, 7);
+    ``on_progress`` raising is the caller ending the run and is raised as it was.
     """
 
     def report(message: str) -> None:
         if callable(on_progress):
-            on_progress(message)
+            try:
+                on_progress(message)
+            except Exception as exc:
+                raise _ProgressRaised(exc) from None
 
     began = time.monotonic()
     if len(frame_indices) != len(clouds):
@@ -1158,13 +1291,19 @@ def assemble(
     refinement: JointRefinement
     if joint_refinement and len(assembly.members) > 1:
         report(f"joint refinement across the {len(assembly.members)} joined pieces")
-        final, refinement = refine_poses(
-            [clouds[position] for position in order],
-            poses,
-            backend=backend,
-            on_progress=report,
-            pieces=[piece_of[position] for position in order],
-        )
+        try:
+            final, refinement = refine_poses(
+                [clouds[position] for position in order],
+                poses,
+                backend=backend,
+                on_progress=report,
+                pieces=[piece_of[position] for position in order],
+            )
+        except Exception as exc:
+            # The joins stand as they are, and the record says the refinement did not run.
+            why = _failure("joint refinement", exc)
+            report(f"  {why}; the poses are the ones the joins gave")
+            final, refinement = tuple(poses), skipped(why, len(order))
     elif len(assembly.members) == 1:
         # One piece: its own registration's refinement is the refinement.
         anchor = next(r for r in registered if r.piece.number == assembly.members[0])
