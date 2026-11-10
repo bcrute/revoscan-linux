@@ -297,7 +297,7 @@ recorded here even when it is negative.
 | R9 | How much of a detailed part is actually observed, and from which angles? | synthetic visibility, then printed part | viewing recipe | synthetic answered for the printed target (2026-11-09): rings at 30 and 60 degrees see 96.6% from two directions, within 0.5 points of every ring from 10 to 90 combined (97.0%); the 60 degree ring is what reaches the pocket floor (0% to 95%); about 3% (faces looking into narrow gaps) is seen from no ring. Real check: Sitting 3's target captures through the target gate |
 | R10 | Smallest hole and thinnest wall measured rather than inferred | printed hole and wall gauge | Stage 6 expectations | open |
 | R11 | Coating return and bias on steel and aluminium | spare part, one sitting | Stage 5 | open |
-| R12 | Does reconstruction scale to thousands of frames in many pieces, in acceptable time and memory? | concatenated recordings; profile the 7 minute run | Stage 4, Stage 6 | open; the tiled field (2026-11-09) fuses 574 mm at 0.45 mm in 0.61 GB, but at about 1.2 s a frame, and a whole chassis mesh will likely pass 1M vertices; step 1 (2026-11-09) failed, so every frame is fused (2300 target frames take 44 min); step 2 (2026-11-09) spreads blocks over processes with an identical mesh, 2 times faster on this loaded PC, short of its 0.3 s a frame line; the export and the window use the tiled field for large parts (2026-11-09) |
+| R12 | Does reconstruction scale to thousands of frames in many pieces, in acceptable time and memory? | concatenated recordings; profile the 7 minute run | Stage 4, Stage 6 | open; the tiled field (2026-11-09) fuses 574 mm at 0.45 mm in 0.61 GB, but at about 1.2 s a frame; step 1 (2026-11-09) failed, so every frame is fused (2300 target frames take 44 min); step 2 (2026-11-09) spreads blocks over processes with an identical mesh, 2 times faster on this loaded PC, short of its 0.3 s a frame line; the export and the window use the tiled field for large parts (2026-11-09); step 3 failed on the writers' 128 MiB byte ceiling and step 4 (2026-11-10) raised it and the tiled vertex ceiling to the writers' 4M/8M counts: a 2.46M-vertex surface exports in 200 s at 6.0 GB, 0.022 mm median from the truth |
 
 ## Ground rules
 
@@ -909,3 +909,17 @@ the application (Stage 0 or 1; the CLI's was made on 2026-11-09).
   tiled and mesh tests pass unchanged on the fleet. Fail on (2) or (3): both
   ceilings stay, and Stage 6 needs a streaming binary writer before the whole
   chassis is meshed.
+- 2026-11-10, R12 step 4 result: PASS on all four lines. (1) 2,460,962
+  vertices and 4,844,833 faces from 210 frames in 242 blocks at 0.45 mm.
+  (2) Both files written (ASCII PLY 259.6 MB, OBJ 264.5 MB); vertex distance
+  to the true ridged surface 0.022 mm median, 0.11 at the 95th percentile,
+  0.16 at the 99th. (3) Export 200 s at 6.0 GB peak, the export and its
+  workers together. (4) The mesh, tiled and export tests, 200 of them, pass
+  on the fleet (job 4cb47c1b), and the full suite (5531 passed, 45 skipped,
+  job 0f3ed869). The tiled path now meshes up to 4M vertices
+  and 8M faces, about 0.6 m2 at the 6.8 vertices per mm2 measured here: room
+  for a whole chassis if its observed surface is under about 0.6 m2, which
+  Stage 6 measures. Files of this size are slow to open in some CAD tools;
+  whether the owner wants a lighter mesh is a question for Sitting 6, not
+  answered here. The tool (unchanged from step 3) writes `r12-step3.json`;
+  step 4's is in `step4/` beside the run log and the export record.

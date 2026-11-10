@@ -160,10 +160,12 @@ MIN_EDGE_FRACTION: Final = 1e-6
 MAX_VERTICES: Final = 4 * 1024 * 1024
 MAX_FACES: Final = 8 * 1024 * 1024
 
-#: The most bytes one exported mesh may occupy, matching
-#: :data:`scanner3d.pointcloud.MAX_OUTPUT_BYTES` for the same reason: a cap that
-#: binds the ASCII encodings, which are the fat ones.
-MAX_OUTPUT_BYTES: Final = 128 * 1024 * 1024
+#: The most bytes one exported mesh may occupy: a cap that binds the ASCII
+#: encodings, which are the fat ones. Sized so that an ASCII file at
+#: :data:`MAX_VERTICES` and :data:`MAX_FACES` (about 400 MB) fits, so the count
+#: caps bind first; 128 MiB refused a tiled 2.5M-vertex surface that the counts
+#: allowed (R12 steps 3 and 4, docs/roadmap.md). The payload is built in memory.
+MAX_OUTPUT_BYTES: Final = 512 * 1024 * 1024
 
 #: The comment block is the only place either format can state its provenance,
 #: so it is generous - and still a ceiling. A header past it is refused, never

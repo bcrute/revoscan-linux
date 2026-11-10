@@ -65,7 +65,7 @@ import numpy as np
 from scanner3d.errors import DoctorStatus, ScannerError
 from scanner3d.geometry import Point, Rigid
 from scanner3d.intrinsics import IntrinsicsRecord
-from scanner3d.mesh import Mesh
+from scanner3d.mesh import MAX_FACES, MAX_VERTICES, Mesh
 from scanner3d.tsdf import (
     DEFAULT_MAX_WEIGHT,
     TsdfConfig,
@@ -74,8 +74,6 @@ from scanner3d.tsdf import (
     WeightPolicy,
 )
 from scanner3d.tsdf_surface import (
-    MAX_SURFACE_FACES,
-    MAX_SURFACE_VERTICES,
     NoSurfaceFound,
     extract_surface,
 )
@@ -93,6 +91,12 @@ MERGE_FRACTION: Final = 1e-6
 #: The most worker processes: each holds its share of the blocks and one batch
 #: of frames, so this bounds memory, not correctness.
 MAX_WORKERS: Final = 32
+#: The most vertices and faces the merged surface may carry: the exporters' own
+#: caps rather than the dense extractor's 1,000,000. A whole chassis at 0.45 mm
+#: is a few tenths of a square metre at about 4.9 vertices per mm2, past the
+#: dense ceiling but inside these (R12 step 3, docs/roadmap.md).
+MAX_MERGED_VERTICES: Final = MAX_VERTICES
+MAX_MERGED_FACES: Final = MAX_FACES
 #: Frames sent to the workers at a time. The caller hears about each frame when
 #: its batch is done, so a cancellation lands at most this many frames late.
 BATCH_FRAMES: Final = 8
@@ -196,8 +200,8 @@ class TiledExtraction:
             "vertices_before_merge": self.vertices_before_merge,
             "vertex_count": self.vertex_count,
             "face_count": self.face_count,
-            "module_vertex_ceiling": MAX_SURFACE_VERTICES,
-            "module_face_ceiling": MAX_SURFACE_FACES,
+            "module_vertex_ceiling": MAX_MERGED_VERTICES,
+            "module_face_ceiling": MAX_MERGED_FACES,
             "merge": (
                 f"blocks were marched one by one and their vertices merged by position at "
                 f"{MERGE_FRACTION} of a voxel, which joins the copies on shared sample planes"
@@ -719,10 +723,10 @@ def tiled_surface(
                 vertices.append(tuple(local[position]))
             remap[position] = found
         faces.extend(map(tuple, remap[local_faces].tolist()))
-        if len(vertices) > MAX_SURFACE_VERTICES or len(faces) > MAX_SURFACE_FACES:
+        if len(vertices) > MAX_MERGED_VERTICES or len(faces) > MAX_MERGED_FACES:
             raise TiledTsdfNotAllowed(
-                f"the merged surface passed {MAX_SURFACE_VERTICES} vertices or "
-                f"{MAX_SURFACE_FACES} faces; no mesh is returned"
+                f"the merged surface passed {MAX_MERGED_VERTICES} vertices or "
+                f"{MAX_MERGED_FACES} faces; no mesh is returned"
             )
     if not faces:
         raise TiledTsdfNotAllowed("no block holds a surface")
