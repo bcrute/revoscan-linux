@@ -1,278 +1,327 @@
-# Roadmap: from the 2026-10-15 tree to a working scanner
+# Roadmap: from easy shapes to a scanned RC crawler chassis
 
-Written 2026-10-15 by the agent session that audited the repository,
-reviewed the uncommitted work and consolidated the documentation. It is the
-plan the owner asked for: first a good baseline, then a working scanner. The
-agent executes whatever needs no hardware and no owner decision and pauses
-at the first step that does. Each phase has exit criteria, judged on the CI
-fleet and on captures, never on the development PC alone. The status log at
-the end is updated as work lands; update this page in place.
+Written 2026-11-09 after a review of the repository, the agent notes and fresh
+captures from the owner's adjusted setup. It replaces the plan of 2026-10-15,
+whose Phases 0 and 1 are finished; that page, with its full status log, is
+`git show 38b4ba5:docs/roadmap.md`. [GOAL.md](../GOAL.md) is the standing
+instruction that executes this page. Update this page in place.
 
-## What the two targets mean
+Much of what follows is research, not construction. Stages say what has to be
+true before moving on, and the [research register](#research-register) says
+what is not yet known. A stage can end by proving an approach does not work.
 
-**Good baseline.** Everything committed. The four gates green on the fleet
-(`ruff format`, `ruff check`, `mypy`, `pytest`) and the three named CI
-harness jobs either green or deliberately removed. Only code that a
-production entry point reaches or a maintained document justifies. The
-confirmed defects from [code-review-20261015.md](code-review-20261015.md)
-fixed, or recorded as accepted with a reason. The application able to put
-the operator inside the sensor's working range: a distance readout, the
-envelope and clip set to the measured range, 10 ms exposure as the default.
-Documentation that describes the tree as it is.
+## The end state
 
-**Working scanner.** The owner's four acceptance criteria in
-[status.md](status.md): every preselected dimension within 0.2 mm + 0.3%;
-three independent acquisitions of one object plus a second component; the
-exterior and mounting references actually observed; capture, save, reopen,
-export and import into CAD without reconnects or parameter tuning.
-Hand-held scanning in pieces is the goal; the turntable is the stepping
-stone that proves the sensor and the registration before the tracker is
-asked to.
+A scan of the owner's 1/10-scale RC crawler chassis, captured hand-held in
+pieces on Linux, that can be used in CAD to design parts that fit. The chassis
+has never been attempted. The owner's order of work, 2026-11-09: the basic
+"easy" shapes work consistently first.
+
+"Reliable" means all five of these, by the owner's criteria in
+[status.md](status.md) plus a fifth this plan adds:
+
+1. **Dimensions.** Every preselected dimension within 0.2 mm + 0.3%.
+2. **Repeatable.** Three independent acquisitions of one object under one fixed
+   recipe, then a different component.
+3. **Observed geometry.** The exterior and mounting references needed in CAD are
+   measured, not inferred.
+4. **Usable workflow.** Capture, stop, save, reopen, export and import into CAD
+   with no unexplained reconnects and no parameter tuning.
+5. **Never silently wrong.** A scan that is bad says so. The worst failures in
+   this project's history were scans that passed every check and were wrong
+   (65 degrees out with healthy numbers, a mirrored CAD fitting as well as the
+   real one). An attempt that fails loudly costs a retry; one that fails quietly
+   costs a part that does not fit.
+
+## The size of the problem
+
+| Dimension | Tolerance | As a fraction |
+| ---: | ---: | ---: |
+| 10 mm | 0.23 mm | 2.3% |
+| 50 mm | 0.35 mm | 0.70% |
+| 100 mm | 0.50 mm | 0.50% |
+| 200 mm | 0.80 mm | 0.40% |
+| 300 mm | 1.10 mm | 0.37% |
+| 610 mm | 2.03 mm | 0.33% |
+
+The full image covers 85 x 53 mm at 120 mm, 107 x 67 mm at 150 mm and
+125 x 78 mm at 175 mm (fx = 898.7 pixels). The chassis is steel and aluminium,
+about 610 mm long and 150 mm wide without wheels (owner, 2026-11-09). That is
+five or six full views long and about two wide on each face, before overlap, and
+at 2 to 3 cm/s a single pass along it takes 20 to 30 seconds, so a whole chassis
+is minutes of scanning and thousands of frames. The owner reports that it has a lot of detail (2026-11-09), so
+long featureless stretches, the classic weakness of geometry-only registration,
+are not a concern for this part. Two things differ from anything tested so far:
+
+- **Everything measured to date fits in a view or two.** Detail makes each step
+  easier to place, but nothing yet shows that error stays near 0.33% across
+  several views, and the owner's tolerance over the full length is about 2 mm.
+  Hand-held accepted poses disagreed by about 8 mm on revisits in September.
+- **Scale.** Reconstructing 628 frames took about 7 minutes today. A whole chassis
+  is several times that many frames, spread across many pieces.
+- **Detail has its own costs.** Occlusion and shadowing between the projector and
+  the cameras, thin walls, deep pockets and small holes. A pocket floor on the
+  printed target was 0 to 16% observed from 20 degrees of elevation, and fusion
+  has been seen to inflate, never shrink, what it fuses. Mounting holes are what
+  the owner needs in CAD, so what is measured and what is inferred has to be known.
+
+So the plan puts a **detailed part bigger than one view** between the easy shapes
+and the chassis, to meet those on a white or matte part with known dimensions
+before they are mixed up with bare metal.
+
+## Where things stand (measured 2026-11-09)
+
+Two live captures of the owner's adjusted setup, 10 ms exposure, `baseline` code,
+under `/home/ben/scans/diagnostics/20261109-setup-check/`:
+
+| Measure | Result | Reading |
+| --- | --- | --- |
+| Distance | median 174 mm; 94.7% of returns at 150 to 200 mm | inside the published range, past the 120 to 150 mm recipe; the earlier audit found 200 to 273 mm |
+| Valid pixels | 34% | about the same as the best earlier captures |
+| Local noise (second difference) | 0.023 mm | against 0.05 and 0.07 mm on two September captures; different scenes, so indicative only |
+| Exposure control | written, read back and restored in-stream, no drops | first live 10 ms capture on this tree (through the CLI, not yet the application) |
+| Delivery | 4.61 fps | no faster than 20 ms: see Stage 1, frame rate |
+| Turntable registration | **INCOHERENT** (12% agreement against 75% required); turntable model not converged | capture was only 1.3 laps (a lap is about 105 s and 485 frames), and the model's rate was off (784 frames per turn against the image period's 485). Not a verdict yet |
+
+Two defects this exposed, both first work for Stage 1:
+
+- **The report said `ready: true` beside `INCOHERENT`.** Readiness does not consult
+  coherence, and the application's export passes it only to the progress log. As read
+  in the code, an incoherent scan can export as if good. That breaks criterion 5.
+- **The rate seed.** A chain of 123 adjacent alignments seeded 0.513 degrees per
+  frame where the image period gives 0.742. The period is the better-established
+  number; find out why the model did not use it.
+
+## Stages
+
+| Stage | Question it answers | Who | Exit in brief |
+| --- | --- | --- | --- |
+| 0. Right code, right port | Is the app running the in-range fixes? | owner, once | merged or launched from `baseline`; USB at a root port |
+| 1. The instrument at this range | What does the sensor actually do here? | agent | incoherent scans refused; noise and returns against distance; correction kept, refitted or dropped |
+| 2. Easy shapes, turntable | Is the result consistent, not just good once? | agent, owner swaps objects | five of five acquisitions in tolerance, ball and target |
+| 3. Easy shapes, hand-held | Does it survive a human? | owner's hands, agent's analysis | eight of ten pass, no silent failures |
+| 4. A detailed part bigger than one view | Do joins hold across views, and are the details actually seen? | agent, one print or existing part | longest span and features in tolerance, three times |
+| 5. Real surfaces | Can it see metal, and at what cost in accuracy? | agent, one sitting | return fraction and coating bias known |
+| 6. The chassis | Does it all hold on the real thing? | together | the five criteria met |
+
+Stages 1 to 4 are in order; each one's data is the input to the next. Stage 5
+needs only Stage 1, so it can run alongside 3 and 4.
+
+### Stage 0: right code, right port
+
+The `baseline` branch holds the fixes from October (distance readout, 100 to
+200 mm envelope, 10 ms default, pieces and readiness fixes). The main checkout
+is still on `handheld-and-depth-band`, which has none of them, so an application
+launched from there shows no distance line and runs at the 20 ms exposure that
+saturates white PLA. The merge is a fast-forward once the one uncommitted test
+edit there is dropped; `baseline` carries its own version of that change.
+
+The scanner is currently on a hub (bus 1, port 2, port 1). The capture guide
+records 28 dropped frames per lap on a Realtek hub and none at a root port. Move
+it to a root port before the numbers that follow are taken seriously.
+
+Exit: the application in daily use has the distance readout. Frames delivered
+equals frames expected in a two-lap capture.
+
+### Stage 1: the instrument at this range
+
+Nothing is tuned here; it is measured.
+
+- **Noise and returns against distance.** One tilted surface spans a range of
+  depths in a single capture, so the curve comes from the existing setup. A
+  sitting extends it toward 120 mm.
+- **Choose the working distance on evidence.** The recipe says 120 to 150 mm.
+  The setup now sits at about 174 mm, which is inside the published 100 to
+  200 mm but past the recipe. Closer is less noisy but shows less of the part
+  per frame, and a 610 mm chassis rewards a large view, so the choice is a
+  trade-off to measure rather than a move to 120 mm by default.
+- **Metric correction.** The baked-in correction (fy x 0.996, depth x 1.0015)
+  was fitted at 186 to 216 mm with saturated data. Measure the cue ball at the
+  chosen range and keep, refit or drop it, on this data only.
+- **Phantoms.** Do the fringe-order aliases persist inside the range with the
+  current background? (Question R4 below.)
+- **Frame rate.** Delivery follows the frame-time register, not the exposure
+  (hardware.md section 5). `sweep --exposure-ms 10` holds the frame time at 20 ms,
+  and it delivered 4.61 fps on 2026-11-09, so the statements in status.md and
+  capture-guide.md that 10 ms doubles the rate are wrong for the shipped path;
+  correct them. Add a frame-time setting (10 ms gave 9 fps in the September probes),
+  verify it live, restore in the right order, and measure whether it changes the
+  noise. Both the sweep and the application need it.
+- **Tooling.** A campaign runner so the owner only lifts and replaces the object:
+  it detects a settled, rotating scene, captures, reconstructs, scores and files
+  the result. Record `capture.depth_band` in every capture and read it back
+  (the open item from Phase 1.5); then the default far clip can follow the
+  recipe.
+
+Exit: a one-page instrument report in [metric-accuracy.md](metric-accuracy.md);
+one written recipe of distance, exposure, band and speed, frozen for Stage 2.
+
+### Stage 2: easy shapes on the turntable, consistently
+
+Cue ball and printed target, **five independent acquisitions each** (lifted and
+replaced between runs), one frozen recipe, no parameter changes.
+
+Exit, on all ten acquisitions:
+
+- every dimension in tolerance: ball diameter 57.265 mm within 0.372 mm; target
+  X and Y within 0.475 and 0.445 mm;
+- the spread across the five is no more than half the tolerance;
+- registration coherent by the image-period ground truth;
+- the tree's own readiness verdict agrees with the score. A deliberately bad
+  capture (too fast, wrong band, subject moved) is refused or flagged.
+
+The earlier "pass" is one stream of three turns reprocessed, on saturated data,
+so this is the first real test of repeatability. If it fails, the failure is the
+next piece of research. Stage 3 does not start on an inconsistent turntable.
+
+### Stage 3: easy shapes hand-held, consistently
+
+Every hand-held capture so far ran at 4.5 frames a second. With the frame-time
+change from Stage 1, the tracker gets about 9 for the first time, a condition it
+has never been tested in on a live hand. The agent prepares everything so the
+owner's part is one sitting of captures.
+
+- The Stage 2 meshes become **ground truth**: each hand-held frame is placed
+  against the known shape, so drift is measured in millimetres rather than
+  inferred from survival.
+- Judge changes across the whole recording bank and never on one capture.
+  Outcomes on single recordings are chaotic, per the 51-capture replay.
+- In order: drift of accepted poses; the intra-piece faults of tracking.md open
+  problem 1 (minimum-extent or conditioning gate); loss and recovery; the join
+  through a 90 degree turn; review item 7 (strain cut, half-turn gates). Each
+  change is proved on replay before the owner captures again.
+
+Exit: **eight of ten** hand-held scans, across the ball and target, pass the
+Stage 2 dimensional limits; the other two are flagged by the software; and at
+least one includes a Pause, 90 degree turn and join.
+
+### Stage 4: a detailed part bigger than one view
+
+A white or matte part with ribs, pockets, holes and bosses, about 300 mm long
+(half the chassis), whose dimensions can be checked without the scanner. An
+existing printed RC part is the cheapest choice; otherwise the agent designs one
+in the style of `reference/targets/reconstruction_v1`, in two pieces bolted
+together if the printer needs it. Calipers will not span the longest dimension
+of this part or the chassis; a steel rule is enough at these tolerances, or a
+pair of measured reference spheres.
+
+Scanned hand-held in pieces, including a turn of the part, under the frozen
+recipe. This stage measures:
+
+- the error across the longest span, against the tolerance (1.1 mm at 300 mm);
+- which holes, pockets and undersides are observed, from which viewing angles,
+  and how small a hole comes back measured rather than guessed;
+- what the fusion does to edges, thin walls and small features;
+- a viewing path that covers a detailed part, written down as the recipe for
+  Stage 6.
+
+Exit: the longest span and the preselected features in tolerance on three
+independent acquisitions.
+
+If the details are good and only the span fails, the next thing to try is a rigid
+printed fixture beside the part, with spheres at measured spacing, which gives
+references that do not depend on the chain. If that fails as well, stop and bring
+the owner the pivot, with data: accurate sections placed in CAD on caliper-measured
+datums, or a newer sensor (the owner's money and call).
+
+### Stage 5: real surfaces
+
+Red anodised aluminium returned about 2% of pixels under the blue projector.
+Chalk or scanning spray is the proposed fix and has never been tested.
+
+- On a spare metal part, not the chassis: return fraction bare and coated.
+- Coating bias: measure an object with a known dimension before and after.
+- 10 ms against 20 ms on the coated part.
+- Thin features and holes: how small a mounting hole is measured rather than
+  inferred at the chosen range and fusion settings.
+
+Exit: a preparation recipe with a measured bias, recorded in the capture guide.
+
+### Stage 6: the chassis
+
+Only after Stages 2 to 5 pass.
+
+Chalk spray on the chassis is approved (owner, 2026-11-09).
+
+1. One section of the chassis that fits in a few views, hand-held.
+   First useful CAD result, and the first check of the mounting references.
+2. Half the chassis, then the whole of it, with the Stage 4 viewing recipe.
+   Preselected dimensions scored against calipers, and the full length and width
+   against a steel rule.
+3. Three independent acquisitions in a row under one recipe, then a second
+   component.
+4. The owner imports the mesh into CAD, checks the dimensions and designs against
+   it. Update the capture guide and status page. Tag `working-v1`.
+
+## Research register
+
+Each question gets its pass and fail lines written down before the data is
+looked at, the cheapest test first (simulation, then replay of the bank, then a
+live capture of what is on the turntable, then an owner sitting), and a result
+recorded here even when it is negative.
+
+| # | Question | Cheapest test | Decides | State |
+| --- | --- | --- | --- | --- |
+| R1 | Noise and return fraction against distance at 10 ms | tilted surface in one capture; sitting for 120 mm | working distance | open; first data 2026-11-09 |
+| R2 | Is the metric correction valid in range? | cue ball at the chosen range | keep, refit or drop | open |
+| R3 | Does the turntable model hold at range and 10 ms? | capture of at least 2.2 laps (230 s at the current speed) | Stage 2 | open; a 1.3-lap capture came back incoherent on 2026-11-09 |
+| R4 | Do alias phantoms persist in range? | scene statistics; empty background | band and background rule | open |
+| R5 | How much accuracy does fusion cost? ("fusion inflates, never shrinks") | synthetic, then ball | fusion settings | open |
+| R6 | Does a 10 ms frame time (9 fps) cost anything in noise, and does it improve hand-held tracking? | live turntable A/B; then a hand-held sitting | Stage 1 recipe, Stage 3 | open |
+| R7 | Can a conditioning gate catch small-patch drift without refusing good frames on small objects? | replay bank with drift ground truth | tracker | open |
+| R8 | How much error accumulates across several views of a detailed part? | synthetic detailed part (the simulator needs a mesh shape and a hand-held path), then real | Stage 4 | open |
+| R9 | How much of a detailed part is actually observed, and from which angles? | synthetic visibility, then printed part | viewing recipe | open |
+| R10 | Smallest hole and thinnest wall measured rather than inferred | printed hole and wall gauge | Stage 6 expectations | open |
+| R11 | Coating return and bias on steel and aluminium | spare part, one sitting | Stage 5 | open |
+| R12 | Does reconstruction scale to thousands of frames in many pieces, in acceptable time and memory? | concatenated recordings; profile the 7 minute run | Stage 4, Stage 6 | open |
 
 ## Ground rules
 
-- Nothing is deleted before it is in git. Tag `backup/20261015-pre-baseline`
-  holds the tree as found on 2026-10-15; branch `handheld-and-depth-band`
-  carries it; branch `baseline` is where this plan executes; the owner
-  merges explicitly.
-- Removal rule. A module, tool or test goes when no production entry point
-  (the application, the CLI commands README.md documents, the CI harness
-  jobs) reaches it and no maintained document describes it as a live
-  feature, or when [reliability-campaign.md](reliability-campaign.md)
-  records the experiment it serves as rejected or superseded. Deleted, not
-  moved: git history is the archive, and the backup tag names it.
-- Suites and gates run on the fleet. Targeted tests locally while
-  developing, the full suite once per finished step (owner rule).
-- Nothing is tuned on out-of-range data. The 2026-10-15 audit found every
-  capture on disk at 200 to 273 mm median depth against a 100 to 200 mm
-  sensor and every application capture at the 20 ms power-on exposure. No
-  registration, gate or sensor-correction change lands after Phase 1 until
-  Phase 2 captures exist.
-- Small commits with the attribution trailer. No push without the owner.
+- **The agent runs the scanner as needed, without asking** (owner, 2026-11-09).
+  Check first that the application is not holding it. Use the `sweep` path, which
+  keeps exposure changes inside one stream; never send controls just after a
+  stream closes (a hang needs a physical replug).
+- **What the agent cannot do** is move objects, change the distance, spray a part
+  or hold the scanner. Those are batched into owner sittings, below.
+- **Nothing is tuned on out-of-range data**, and no gate is relaxed to keep a
+  frame. The owner's rules in [tracking.md](tracking.md) stand: drop unplaceable
+  frames, a loss never ends a scan, a wrong join is worse than none.
+- **Registration is judged by the image period, or by known geometry**, never by
+  closure or nearest-point distance alone.
+- **One capture is an anecdote.** Tracker changes are judged on the replay bank.
+- **Every result is scored against the tolerance**, and claims stay in step with
+  the evidence: a passing reprocessing is not a passing acquisition.
+- **Suites and gates run on the fleet**, targeted tests while developing and the
+  full suite once when a feature is done. Evidence stays under `/home/ben/scans/`.
 
-## Phase 0: backup (done 2026-10-15)
+## Owner sittings
 
-- `25456f5` Docs: 91 documents consolidated into ten pages; originals in
-  `docs/archive/`.
-- `2c42a8c` Checkpoint: the 29 days of uncommitted work, as found.
-- Tag `backup/20261015-pre-baseline` on that commit. Local only.
-- Branch `baseline` from it, in the worktree
-  `.claude/worktrees/notes-cleanup`.
+Everything that needs the owner is grouped here. Between sittings the agent
+works on defaults that can be undone.
 
-## Phase 1: baseline (agent; no hardware)
-
-### 1.1 Gates
-
-| Gate | Found | Target |
+| Sitting | Needed | Default if unanswered |
 | --- | --- | --- |
-| ruff check | green | green |
-| ruff format | 32 files (31 already at the parent) | green (done, `a37173b`) |
-| mypy strict | 289 errors in 41 files (284 at the parent) | 0 (done, `d2b8bf2`) |
-| pytest on the fleet | 213 failed, 192 errors (217 and 189 at the parent) | 0 failed, 0 errors (done: 5314 passed, 37 skipped at `b3e741d`) |
+| 1. Done 2026-11-09 | Merge approved. Chassis about 610 x 150 mm, steel and aluminium. Bars accepted (5 of 5 turntable, 8 of 10 hand-held). Chalk spray on the chassis approved. Move the USB to a root port and pick the chassis dimensions to score are still to come. | score length, width and the hole patterns the agent proposes at Stage 6 |
+| 2. Stage 1 to 2 | Place the cue ball and target for the campaign; lift and replace on the runner's cue; move to 120 mm once for R1 | agent uses whatever is on the turntable |
+| 3. Stage 3 | About ten hand-held captures from a written script | Stage 3 waits; agent works replay and Stage 4 simulation |
+| 4. Stage 4 | Offer or print a detailed test part; caliper its dimensions; hand-held captures | simulation only |
+| 5. Stage 5 | Coat and measure a spare metal part | Stage 5 waits |
+| 6. Stage 6 | The chassis, and the CAD import | none |
 
-### 1.2 Make the suite portable
+## Carried over from Phase 1
 
-The fleet failures split into three causes, none of them the product:
-
-1. The fleet's Python has no tkinter and `viewer.py` imports it at module
-   level, so every GUI module and the two harnesses that import the GUI
-   fail to collect (31 modules, about 110 tests). Fix: import tkinter only
-   where a Tk window is opened.
-2. The fleet's interpreter is CPython 3.14.4; the development PC and the
-   GitHub runners have 3.14.7. On 3.14.4 a frozen, slotted dataclass's
-   generated `__setattr__` raises `TypeError: super(type, obj)` instead of
-   `FrozenInstanceError` (test_geometry), and the USB-ownership family
-   (about 190 tests across test_ownership, test_rgb_exposure_*,
-   test_intrinsics, test_init_sequence, test_depth_scale,
-   test_illumination_shutdown, test_control, test_cli) reports
-   `DEVICE_REPLACED` where it expects the typed outcome, on both hosts. Fix:
-   pin the interpreter the repository is developed on (`.python-version`,
-   `requires-python`) so uv syncs it everywhere; confirm the family passes
-   under 3.14.7 on the fleet.
-3. Two tests assume the development PC: test_packaging lets `uv pip
-   install` pick any Python (it picked 3.13 on the fleet), and
-   test_reconstruction_export asserts a directory mode of not-0o700, which
-   is false under umask 077. Fix both tests to state their assumptions.
-
-Exit: the full suite on the fleet reports 0 failed and 0 errors, with the
-GUI modules collected (`QT_QPA_PLATFORM=offscreen`, as ci.yml sets).
-
-### 1.3 Prune
-
-Reachability from `scanner3d.gui`, `scanner3d.cli` and `scanner3d.__main__`
-covers 74 of 83 source modules (90,849 of 98,415 lines). The nine
-unreachable modules (validation, quality, posegraph_lm, rgb_project,
-coverage_view, usbmon_evidence, support, texture, keyframe; 7,566 lines)
-are decided one by one against the removal rule, with the CI harness entry
-points counted as production. The weight is elsewhere: 159,244 lines of
-tests and 19,285 lines of tools, most of it the September campaign
-(`tests/test_scanner_*`, `tools/scanner_*`) and the three self-testing
-harnesses (surface oracle, shell discriminant, quality). The inventory and
-the per-item decisions are recorded in the status log as they are made;
-the campaign's rejected arms go, their production-side options go with
-them, and the harness self-tests go while the harness entry points stay
-only if a maintained document still relies on their verdicts.
-
-Exit: every remaining test module exercises a path the product takes or a
-CI harness job runs; mypy and the suite green after the removal; docs
-updated to match.
-
-### 1.4 Fix the confirmed defects
-
-From [code-review-20261015.md](code-review-20261015.md), in this order,
-each with a targeted test and a fleet run of the suite at the end of the
-group:
-
-1. A failed piece aborts the whole reconstruct (pieces.py catches only
-   `PipelineNotAllowed`). Owner rule: drop the piece, keep the scan.
-2. Keyframe interpolation ignores piece seams (joint_refinement `_between`).
-3. Turntable refinement adopted without a convergence test, and no
-   observability guard in the joint solve.
-4. Stopping a reconstruction writes the capture ending into the wrong
-   project file (gui `_was_stopped`).
-5. `--frames` budget counts settle discards; scan.scanner3d missing on the
-   exposure error path; the "not restored, replug" latch is memory only.
-6. Readiness accepts one open loss anywhere; odd frames with one joint
-   pair; the single search executor blocking the next piece; Stop ignored
-   before the quiet window; dead state handlers.
-7. The strain cut and stale-answer drop that are written but not wired, and
-   the half-turn gates that vanish without features. These change live
-   tracking behaviour and are validated on recorded captures by replay
-   before they land, and on Phase 2 captures after.
-
-### 1.5 In-range capture in the application
-
-- A distance readout (median depth of the valid pixels) above the rotation
-  readout, coloured against the working range (done, `f172141`).
-- Envelope constants and the default clip set to the measured range
-  (84 to 290 mm and 60 to 300 mm on 2026-10-15 against a 100 to 200 mm
-  sensor). Envelope done (`d7f26e5`, 100 to 200). The clip waits: sweeps
-  and adopted captures record no band and nothing reads a recorded one
-  back, so a smaller default would silently re-clip every existing capture.
-  Remainder, in order: record `capture.depth_band` in every capture block;
-  reconstruct reads it (flag, then recorded, then config, then 60 to 300
-  for captures that record none); then the far clip follows the recipe,
-  with the value itself decided on Phase 2 captures.
-- 10 ms as the default exposure for the window and `scanner3d sweep`
-  (`d7f26e5`; `depth_exposure_ms = 20` or `--exposure-ms 20` keeps the
-  power-on exposure and sends no control). The application's exposure path
-  has been fake-tested only, so the first live 10 ms capture from the
-  application is a Phase 2 step with the owner present and the replug
-  procedure at hand.
-- capture-guide.md states the recipe: subject at 120 to 150 mm, 10 ms,
-  empty or black background (done, `d7f26e5`).
-
-### 1.6 Exit and tag
-
-All gates green on the fleet; the three harness jobs green or removed;
-status.md and architecture.md describe the pruned tree; tag `baseline-v1`.
-Done 2026-10-16: tag `baseline-v1` on `15a7c16` (see the status log).
-
-## Phase 2: validation inside the envelope (owner present)
-
-Nothing here is tuned; it is measured.
-
-1. **Sensor at range.** Cue ball and printed platform on the turntable at
-   120 to 150 mm, 10 ms, three full turns each, application capture.
-   Record per-frame plane RMS on the platform, valid-pixel fraction, delivery
-   rate, and the turntable registration's coherence verdict, beside the same
-   numbers from the 2026-09 captures at 200+ mm.
-2. **Dimensions.** Reconstruct both with the fixed recipe. Cue ball diameter
-   against 57.265 mm; platform widths against the calipers. Decide, on this
-   data only, whether the baked metric correction (fy x 0.996, depth x
-   1.0015, fitted at 186 to 216 mm) is re-derived, kept or dropped.
-3. **Repeatability.** Three independent platform acquisitions (lift, replace,
-   recapture), scored against the tolerance. Then one chalked chassis part on
-   the turntable for the geometry criterion.
-4. **Hand-held at range.** The platform hand-held at 10 ms, three attempts,
-   slow stretches. Record survival time, drift of accepted poses, every loss
-   and whether the recovery found its way back.
-
-Exit: dimensions inside tolerance on ball and platform; repeatability met on
-the platform; hand-held survival and drift measured on in-range data.
-
-Decisions this phase settles: the correction; the depth band; whether the
-alias phantoms persist inside range; whether the turntable model holds on a
-full-turn ball.
-
-## Phase 3: hand-held reliability (agent on Phase 2 captures, owner iterations)
-
-With in-range captures as the ground truth, in order: tracking at the 9 fps
-the 10 ms exposure gives; accepted-pose drift (the real problem, per the
-2026-09 campaign, not the motion prior); loss detection and recovery on
-recorded losses; scan in pieces with offline joins; the strain cut and the
-feature gates from 1.4 item 7 judged on replay. Then the chalked chassis
-part hand-held, turned 90 degrees mid-scan, joined. Each tracker change is
-replayed on the Phase 2 hand-held captures before the owner captures again.
-
-Exit: a chassis part scanned hand-held in pieces, reconstructed and exported
-with the exterior and mounting references observed, without reconnects or
-parameter tuning.
-
-## Phase 4: delivery
-
-Three independent acquisitions of the chassis part and a second component;
-dimensions scored; the mesh imported into CAD by the owner; the capture
-guide and status page updated; tag `working-v1`.
+The clip remainder (Stage 1); review item 7 (Stage 3); a cancel point for a
+running search; the policy on whether a joint solve that hit its cap or diverged
+should flip `as_reconstruction().converged`; the first live 10 ms capture from
+the application (Stage 0 or 1; the CLI's was made on 2026-11-09).
 
 ## Status log
 
-- 2026-10-15: Phase 0 done. Phase 1.1: format and lint green on the whole
-  tree (`a37173b`, then every commit below); mypy 289 errors in 41 files down
-  to 41 in 11 after the prune, cleanup in progress.
-- 2026-10-15, Phase 1.2 done: tkinter imported only when a Tk window opens
-  and CPython pinned at 3.14.7 for uv, the workflow and the fleet
-  (`15128b8`); the six new mypy errors and the recovery test's patch
-  (`667b15e`); the packaging and export tests state their host assumptions
-  (`4dae434`). The USB-ownership family's 196 fleet failures were the fakes
-  returning the literal descriptor 7, which `identity_drift` fstats: the
-  fakes now open the stand-in node (`5d9abb7`). The 3.14.4 hypothesis held
-  for test_geometry only. The full suite on the fleet at `b3e741d`: 5314
-  passed, 37 skipped, 0 failed, 0 errors, 29 minutes on heavy.
-- 2026-10-15, Phase 1.3 decisions, all under tag
-  `backup/20261015-pre-baseline`: deleted rgb_project, coverage_view,
-  support, keyframe, texture and the orphans they left (`fa6a665`); the
-  September campaign's 58 test modules, 84 tools, posegraph_lm and the
-  tests of the rejected return-health profile, GPU offload and cadence
-  probe (`1fe85fd`, 147 files, 28,939 lines); the quality-harness job, the
-  depth-completeness and shell-discriminant families with depth_completion,
-  depth_temporal, tsdf_input and the weighted TSDF path (`92e0d4a`, 48
-  files, 56,236 lines). Kept on purpose: quality and validation (the
-  measurement instruments for Phase 2), usbmon_evidence (evidence decoder),
-  the surface-oracle CI job (the one harness that regression-tests
-  production code; its report is byte-identical), the frozen-revisits audit
-  with its loader, target_gate, sphere_reference, the hardware, exposure and
-  thermal probes and their analyses, and every CLI command README documents.
-  CI is now three jobs: static, tests, surface-oracle.
-- 2026-10-15, Phase 1.4 landed: item 1 pieces (`72a01c3`), item 2 joint
-  refinement seams (`6ecae4e`), item 5 `--frames` and the error-path record
-  (`3910695`), item 6 readiness (`f0a3030`: the review's "one open loss
-  anywhere" was a misreading; the real defect was piece-closed losses not
-  counted, which refused honest hand-held captures); item 4 and the latch
-  and Stop wait in the GUI (`6af2e39`: the capture ending goes to its own
-  project, Stop is honoured while waiting, the replug hold persists across
-  restarts); item 3 turntable convergence, divergence and observability
-  with the odd-frame pairing made visible (`8282b83`; the arithmetic is
-  unchanged where nothing is held, early stop exists but is off, and
-  `as_reconstruction().converged` still reflects the model rounds only).
-  Item 6 remainder, the executor and the dead handlers, with the distance
-  readout (`f172141`: 2 to 4 daemon search threads, a shared feature-model
-  cache, the dead state handlers removed, the median depth judged against
-  the envelope above the rotation readout; a running search still has no
-  cancel point). Item 7 is deferred to Phase 3 by design.
-- 2026-10-15, Phase 1.1 mypy: 0 errors on the whole tree (`d2b8bf2`).
-- 2026-10-15, Phase 1.5: 10 ms default, 100 to 200 mm envelope, the recipe
-  in the capture guide (`d7f26e5`); the clip remainder is recorded above.
-- 2026-10-16, Phase 1.6 done. Gates on the fleet (heavy, CPython 3.14.7)
-  at `15a7c16`: ruff format 370 files clean, ruff check clean, mypy strict
-  0 errors in 230 files, pytest 5441 passed, 37 skipped, 0 failed, 0
-  errors in 29.5 minutes; every skip is a host fact (no captures on the
-  machine, no Tk display, no OpenGL context, no real depth frame, no
-  uvcvideo.ko, one metric fixture not on the manifest). The surface-oracle
-  job at the same commit: 7 of 7 cases pass, report byte-identical to the
-  pre-prune one (sha256 119797dd...). Tag `baseline-v1` on `15a7c16`,
-  local. Branch `baseline` is not merged or pushed; both are the owner's
-  calls. Left open on purpose: the clip remainder (Phase 1.5), item 7
-  (Phase 3), a cancel point for a running search, the
-  `as_reconstruction().converged` policy, and the first live 10 ms capture
-  from the application (Phase 2, owner present).
+- 2026-10-15 and 16: Phases 0 and 1 done; every gate green on the fleet at
+  `15a7c16`, tag `baseline-v1`. Full log at `38b4ba5`.
+- 2026-11-09: review of the repository and notes; this plan and GOAL.md written.
+  Owner directions: run the scanner as needed; easy shapes consistent before the
+  chassis; the chassis is detailed, so long featureless stretches are not a concern.
+  First live captures of the adjusted setup, recorded above. Owner answers the
+  same day: merge approved; chassis about 610 x 150 mm, steel and aluminium;
+  consistency bars accepted; chalk spray approved on the chassis; goal approved.
