@@ -6,8 +6,8 @@ the worktree `.claude/worktrees/notes-cleanup`, branch `baseline`. The plan is
 
 ## Objective
 
-Reach the end state in the roadmap: a scan of the owner's RC crawler chassis (steel
-and aluminium, detailed, about 610 x 150 mm without wheels), captured hand-held in pieces on Linux, good enough to design parts against
+Reach the end state in the roadmap: a scan of the owner's SCX10-based 8x8 crawler
+chassis (steel and aluminium, detailed, about 610 x 150 mm without wheels), captured hand-held in pieces on Linux, good enough to design parts against
 in CAD, from a scanner that is reliable on the five criteria the roadmap defines.
 Easy shapes have to work consistently first (owner, 2026-11-09), and the chassis is
 not attempted until the stages before it have passed.

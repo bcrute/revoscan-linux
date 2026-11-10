@@ -45,8 +45,8 @@ has never been attempted. The owner's order of work, 2026-11-09: the basic
 | 610 mm | 2.03 mm | 0.33% |
 
 The full image covers 85 x 53 mm at 120 mm, 107 x 67 mm at 150 mm and
-125 x 78 mm at 175 mm (fx = 898.7 pixels). The chassis is steel and aluminium,
-about 610 mm long and 150 mm wide without wheels (owner, 2026-11-09). That is
+125 x 78 mm at 175 mm (fx = 898.7 pixels). The chassis is an SCX10-based 8x8,
+steel and aluminium, about 610 mm long and 150 mm wide without wheels (owner, 2026-11-09). That is
 five or six full views long and about two wide on each face, before overlap, and
 at 2 to 3 cm/s a single pass along it takes 20 to 30 seconds, so a whole chassis
 is minutes of scanning and thousands of frames. The owner reports that it has a lot of detail (2026-11-09), so
