@@ -930,3 +930,16 @@ settled is not called settled. `TurntableRegistration.settled`, with a test.
   whether the owner wants a lighter mesh is a question for Sitting 6, not
   answered here. The tool (unchanged from step 3) writes `r12-step3.json`;
   step 4's is in `step4/` beside the run log and the export record.
+- 2026-11-10, R12 step 5 (fusion time), written before its code. Measured
+  first: one 65-cubed block integrates in 16.6 ms, of which 5.7 ms (34%) is
+  re-deriving every voxel's lattice indices and offsets, which are the same
+  for every block of a tiled field and every frame. Change: the numpy
+  integration takes those per-chunk arrays from a per-process cache when the
+  volume is small enough (a block, not a dense 256-cubed field, which would
+  cost 400 MB), computed by the same expressions, so the field is unchanged
+  bit for bit. Data: the R12 ridged-plate scene, its first 60 frames, fused
+  tiled in one process with the cache off and on. Pass: (1) every block's
+  TSDF and weight arrays are identical bit for bit and the meshes are equal
+  (same vertices and faces in the same order); (2) the fusion time falls by
+  at least 20%. Fail on (1): dropped. Fail on (2) alone: dropped, as not
+  worth the code.
