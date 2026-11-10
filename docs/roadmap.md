@@ -293,7 +293,7 @@ recorded here even when it is negative.
 | R9 | How much of a detailed part is actually observed, and from which angles? | synthetic visibility, then printed part | viewing recipe | open |
 | R10 | Smallest hole and thinnest wall measured rather than inferred | printed hole and wall gauge | Stage 6 expectations | open |
 | R11 | Coating return and bias on steel and aluminium | spare part, one sitting | Stage 5 | open |
-| R12 | Does reconstruction scale to thousands of frames in many pieces, in acceptable time and memory? | concatenated recordings; profile the 7 minute run | Stage 4, Stage 6 | open; the tiled field (2026-11-09) fuses 574 mm at 0.45 mm in 0.61 GB, but at about 1.2 s a frame for 84 blocks, and a whole chassis mesh will likely pass 1M vertices |
+| R12 | Does reconstruction scale to thousands of frames in many pieces, in acceptable time and memory? | concatenated recordings; profile the 7 minute run | Stage 4, Stage 6 | open; the tiled field (2026-11-09) fuses 574 mm at 0.45 mm in 0.61 GB, but at about 1.2 s a frame, and a whole chassis mesh will likely pass 1M vertices; step 1 (2026-11-09) failed, so every frame is fused (2300 target frames take 44 min) and the time per frame and block is what to cut |
 
 ## Ground rules
 
@@ -626,3 +626,15 @@ the application (Stage 0 or 1; the CLI's was made on 2026-11-09).
   0.02 mm and a 95th percentile of 0.05 mm, with no more than 1% of its
   vertices farther than 1 mm. Fail: every frame is fused, and the time is
   R12's to cut another way. Stride 8 is reported, not judged.
+- 2026-11-09, R12 step 1 result (evidence
+  `20261109-sitting-dryrun/target/r12-step1/r12-step1.json` and the three
+  meshes beside it). Fail: stride 4 reads a median 0.024 mm (line 0.02) and a
+  95th percentile 0.18 mm (line 0.05) from the all-frames surface, with 0.21%
+  of its vertices farther than 1 mm (line 1%). Every frame is fused. Stride 8,
+  reported: median 0.031 mm, 95th percentile 0.20 mm, 0.32% farther than 1 mm.
+  Time and memory: 1.16 s a frame for all 2300 frames (44 min), 1.19 s at
+  either stride, 0.68 GB at most; 135 blocks, 48 with surface, 195,781
+  vertices. Recorded outside the lines, not used to move them: the stride-4
+  differences are small against the owner's tolerance (0.37 mm and up), so the
+  line was strict; the time per frame does not fall with fewer frames, so the
+  cost is per frame and per block in view, and that is where R12 cuts next.
