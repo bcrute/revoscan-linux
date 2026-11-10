@@ -8252,7 +8252,7 @@ class ScannerWindow(QMainWindow):
         self._busy(True)
 
         def job(worker: Worker) -> object:
-            from scanner3d.coherence import check_coherence
+            from scanner3d.coherence import RegistrationIncoherent, check_coherence
             from scanner3d.metric_correction import calibrated_deprojection
             from scanner3d.pipeline import reconstruct_sweep
 
@@ -8446,6 +8446,15 @@ class ScannerWindow(QMainWindow):
                 depth_band=band,
             )
             report_progress(f"coherence: {coherence.statement()}")
+            # Readiness judges the poses against themselves and has passed a
+            # smear of misplaced frames; the images are the independent witness.
+            # A definite disagreement exports nothing and draws nothing, as a
+            # readiness refusal does. A sweep with no revisit is not refused here.
+            if coherence.coherent is False:
+                refusal = RegistrationIncoherent(coherence)
+                for line in coherence.refusal_text().splitlines():
+                    worker.progress.emit(line)
+                raise refusal
             report_progress(
                 "exporting the registered cloud from the filtered points, and a mesh fused "
                 f"from all {len(raw_frames)} full-resolution frames"

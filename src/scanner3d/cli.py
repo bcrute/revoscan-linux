@@ -3115,7 +3115,7 @@ def resolve_depth_band(explicit: Sequence[float] | None) -> tuple[DepthBand, str
 def _cmd_reconstruct(args: argparse.Namespace) -> int:
     """Register a captured sweep offline and report what the evidence says."""
     from scanner3d.capture_sequence import CaptureSequenceUnreadable, read_capture_sequence
-    from scanner3d.coherence import check_coherence
+    from scanner3d.coherence import RegistrationIncoherent, check_coherence
     from scanner3d.metric_correction import calibrated_deprojection
     from scanner3d.pipeline import reconstruct_sweep
     from scanner3d.preparation import (
@@ -3398,6 +3398,30 @@ def _cmd_reconstruct(args: argparse.Namespace) -> int:
             args,
         )
         return EXIT_CODES[ReconstructionRefused.status]
+
+    # Readiness judges the poses against themselves and has passed a smear of
+    # misplaced frames; the images are the independent witness. Only a definite
+    # disagreement refuses: a sweep with no revisit cannot be checked here.
+    if coherence.coherent is False:
+        print(coherence.refusal_text(), file=sys.stderr)
+        _emit(
+            {
+                "readiness": readiness.as_dict(),
+                "coherence": coherence.as_dict(),
+                "registration": registration_record,
+                "command": {
+                    "name": RECONSTRUCT_COMMAND,
+                    "frames_directory": str(frames_dir),
+                    "project_file": None if project_path is None else str(project_path),
+                    "depth_band": {**band.as_dict(), "source": band_source},
+                    "exported": False,
+                    "refused": True,
+                    "refused_by": "coherence",
+                },
+            },
+            args,
+        )
+        return EXIT_CODES[RegistrationIncoherent.status]
 
     if args.poses_out is not None:
         # Each pose names its frame - the position in the sweep as read, after

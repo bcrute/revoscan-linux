@@ -39,7 +39,7 @@ import pytest
 
 pytest.importorskip("PySide6")
 
-from scanner3d import gui, pipeline
+from scanner3d import coherence, gui, pipeline
 from scanner3d.geometry import Point, Rigid
 from scanner3d.gui import ReconstructionOutcome
 from scanner3d.pipeline import SweepReconstruction
@@ -196,3 +196,41 @@ def test_a_capture_that_passes_every_gate_still_exports(
     # test above, so the same file cannot pass by breaking both directions.
     assert window.worker.coverage.emitted != []
     assert window._cloud.clouds != []
+
+
+def test_an_incoherent_registration_is_refused_before_anything_is_written(
+    tmp_path: Path,
+    monkeypatch,
+    meshable_clouds: list[int],
+    registration,
+    mesh_budget: int,
+) -> None:
+    """Readiness passes this healthy sequence; the images say otherwise, and win.
+
+    The same healthy registration the positive control exports, with the
+    coherence check standing in a definite disagreement between frames one image
+    period apart. Readiness judges poses against themselves and would let it
+    through; the coherence gate must refuse it with the same words the command
+    line prints, and leave the capture folder and the 3D view untouched.
+    """
+    frames_dir = capture_of(tmp_path, frames=4)
+    registration()
+    report = coherence.CoherenceReport(
+        period=3,
+        tolerance=1.5,
+        required_agreement=0.75,
+        pairs=(coherence.PeriodPair(0, 3, 3, 0.0, 0.4),),
+    )
+    monkeypatch.setattr(coherence, "check_coherence", lambda *_a, **_k: report)
+    window = CaptureWindow(frames=1)
+
+    with pytest.raises(coherence.RegistrationIncoherent) as excinfo:
+        start_reconstruct(window, frames_dir, monkeypatch)
+
+    assert excinfo.value.report is report
+    for line in report.refusal_text().splitlines():
+        assert line in window.report
+    assert outputs(frames_dir) == []
+    assert window.worker.coverage.emitted == []
+    assert window._cloud.clouds == []
+    assert window._cloud.surfaces == []

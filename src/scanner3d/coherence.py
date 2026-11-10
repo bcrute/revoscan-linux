@@ -109,6 +109,32 @@ class CoherenceNotAllowed(ScannerError):
     status = DoctorStatus.UNSUPPORTED_MODE
 
 
+#: What an operator does about an incoherent registration. Last in the refusal,
+#: because the last line is the one the window's failure dialog shows.
+INCOHERENT_ADVICE: Final = (
+    "capture at least two full turns at a steady speed with the subject inside the depth "
+    "band, and reconstruct again; if a sound capture is refused again, the registration is "
+    "at fault rather than the capture"
+)
+
+
+class RegistrationIncoherent(ScannerError):
+    """Publication refused: frames with the same image were given poses that disagree.
+
+    Readiness judges the poses against themselves and can pass a smear of
+    misplaced frames (2026-11-09: ``ready`` beside 12% revisit agreement), so
+    the image-period verdict is a gate of its own wherever a result goes out.
+    Only a definite ``False`` refuses; a sweep that cannot be checked - hand-held,
+    or under one turn - is not refused by this gate.
+    """
+
+    status = DoctorStatus.UNSUPPORTED_MODE
+
+    def __init__(self, report: CoherenceReport) -> None:
+        super().__init__(report.refusal_text())
+        self.report = report
+
+
 # --- the image period -----------------------------------------------------------
 
 
@@ -321,6 +347,18 @@ class CoherenceReport:
             f"INCOHERENT: {subject} have the same image but poses that disagree; "
             f"{detail}. Every number measured on this "
             "registration is measured on a smear of misplaced frames"
+        )
+
+    def refusal_text(self) -> str:
+        """The refusal an incoherent registration gets, the advice last."""
+        return "\n".join(
+            [
+                "RECONSTRUCTION REFUSED. Frames with the same depth image were given poses "
+                "that disagree, so nothing was published.",
+                f"  - coherence: {self.statement()}",
+                "",
+                f"What to do: {INCOHERENT_ADVICE}.",
+            ]
         )
 
     def as_dict(self) -> dict[str, object]:

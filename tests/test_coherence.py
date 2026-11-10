@@ -23,6 +23,7 @@ from scanner3d.coherence import (
     image_period,
     period_agreement,
 )
+from scanner3d.errors import DoctorStatus
 from scanner3d.geometry import Rigid, rotation_about_axis
 from scanner3d.preparation import DepthBand
 from scanner3d.simulate import FACTORY_INTRINSICS, Box, Shape, Sphere, turntable_sweep
@@ -260,3 +261,22 @@ def test_poses_that_do_not_orbit_give_no_circle():
     line = [Rigid.of(IDENTITY, (float(index), 0.0, 0.0)) for index in range(12)]
     assert camera_orbit(line) is None
     assert camera_orbit([Rigid.identity() for _ in range(5)]) is None
+
+
+def test_an_incoherent_report_refuses_with_its_statement_and_the_advice():
+    report = coherence.CoherenceReport(
+        period=100,
+        tolerance=1.5,
+        required_agreement=0.75,
+        pairs=(coherence.PeriodPair(0, 100, 200, 0.0, 0.4),),
+    )
+    assert report.coherent is False
+    text = report.refusal_text()
+    assert text.startswith("RECONSTRUCTION REFUSED.")
+    assert report.statement() in text
+    assert coherence.INCOHERENT_ADVICE in text
+
+    refusal = coherence.RegistrationIncoherent(report)
+    assert str(refusal) == text
+    assert refusal.report is report
+    assert refusal.status is DoctorStatus.UNSUPPORTED_MODE

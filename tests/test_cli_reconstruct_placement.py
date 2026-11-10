@@ -20,6 +20,7 @@ import pytest
 
 from scanner3d import coherence, pipeline, reconstruction_readiness
 from scanner3d.cli import DEPTH_SCALE_METRES, main
+from scanner3d.errors import EXIT_CODES, DoctorStatus
 from scanner3d.geometry import Point, Rigid, rotation_about_axis
 from scanner3d.joint_refinement import JointRefinement, skipped
 from scanner3d.pipeline import DroppedFrame, SweepReconstruction
@@ -182,3 +183,64 @@ def test_the_json_names_the_frame_left_out_and_why(
     assert Path(named["path"]).name == "frame_0002.raw"
     assert named["message"].startswith("tracking refused this frame")
     assert payload["registration"]["placed_frames"] == 5
+
+
+def _judged(agreement: float) -> Callable[..., coherence.CoherenceReport]:
+    """A stand-in coherence check that returns one period pair at ``agreement``."""
+
+    def check(frames, poses, **kwargs) -> coherence.CoherenceReport:
+        return coherence.CoherenceReport(
+            period=3,
+            tolerance=1.5,
+            required_agreement=0.75,
+            pairs=(coherence.PeriodPair(0, 3, 3, 0.0, agreement),),
+        )
+
+    return check
+
+
+def test_an_incoherent_registration_is_refused_and_nothing_is_written(
+    tmp_path: Path, monkeypatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    frames_dir = capture_of(tmp_path, frames=6)
+    monkeypatch.setattr(pipeline, "reconstruct_sweep", _registration([]))
+    monkeypatch.setattr(coherence, "check_coherence", _judged(0.4))
+    poses_out = tmp_path / "poses.json"
+    json_out = tmp_path / "reconstruct.json"
+
+    code = main(
+        [
+            "reconstruct",
+            str(frames_dir),
+            "--no-turntable",
+            "--poses-out",
+            str(poses_out),
+            "--json-out",
+            str(json_out),
+        ]
+    )
+    err = capsys.readouterr().err
+
+    assert code == EXIT_CODES[DoctorStatus.UNSUPPORTED_MODE]
+    assert "RECONSTRUCTION REFUSED" in err
+    assert coherence.INCOHERENT_ADVICE in err
+    assert not poses_out.exists()
+    payload = json.loads(json_out.read_text())
+    assert payload["coherence"]["coherent"] is False
+    assert payload["command"]["refused"] is True
+    assert payload["command"]["refused_by"] == "coherence"
+    assert payload["command"]["exported"] is False
+
+
+def test_a_coherent_registration_is_not_refused(
+    tmp_path: Path, monkeypatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    frames_dir = capture_of(tmp_path, frames=6)
+    monkeypatch.setattr(pipeline, "reconstruct_sweep", _registration([]))
+    monkeypatch.setattr(coherence, "check_coherence", _judged(0.95))
+    poses_out = tmp_path / "poses.json"
+
+    code = main(["reconstruct", str(frames_dir), "--no-turntable", "--poses-out", str(poses_out)])
+
+    assert code == 0, capsys.readouterr().err
+    assert poses_out.exists()
