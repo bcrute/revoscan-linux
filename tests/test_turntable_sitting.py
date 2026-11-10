@@ -85,15 +85,31 @@ def test_a_failed_sweep_stops_the_sitting(tmp_path: Path) -> None:
     assert len(commands) == 1
 
 
-def test_a_moved_scanner_and_dropped_frames_are_noted(tmp_path: Path) -> None:
+def test_dropped_frames_and_a_depth_outside_the_recipe_are_noted(tmp_path: Path) -> None:
     sitting = _sitting()
-    execute, _ = _fake_sweep(190.0, dropped=4)
+    execute, _ = _fake_sweep(215.0, dropped=4)
 
     sitting.run("ball", tmp_path, 1, 1, ask=lambda _: "", execute=execute, busy=lambda: [])
 
     (entry,) = json.loads((tmp_path / "ball" / "sitting.json").read_text())
     assert any("dropped" in note for note in entry["notes"])
-    assert any("190 mm" in note for note in entry["notes"])
+    assert any("215 mm, outside" in note for note in entry["notes"])
+
+
+def test_a_scanner_moved_since_the_first_acquisition_is_noted(tmp_path: Path) -> None:
+    """Inside the recipe's span, but not where the sitting started."""
+    sitting = _sitting()
+    first, _ = _fake_sweep(172.0)
+    sitting.run("ball", tmp_path, 1, 1, ask=lambda _: "", execute=first, busy=lambda: [])
+    moved, _ = _fake_sweep(181.0)
+
+    sitting.run("ball", tmp_path, 1, 2, ask=lambda _: "", execute=moved, busy=lambda: [])
+
+    log = json.loads((tmp_path / "ball" / "sitting.json").read_text())
+    assert log[0]["notes"] == []
+    assert log[1]["notes"] == [
+        "median depth 181 mm against 172 on the first acquisition: has the scanner moved?"
+    ]
 
 
 def test_an_existing_acquisition_is_never_overwritten(tmp_path: Path) -> None:

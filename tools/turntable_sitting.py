@@ -56,9 +56,15 @@ RECIPE: Final = (
     "--duration",
     "300",
 )
-#: Median depth the recipe expects, in millimetres, and how far off is worth a warning.
-RECIPE_DEPTH_MM: Final = 163.0
-DEPTH_WARNING_MM: Final = 12.0
+#: The recipe's distance span (docs/capture-guide.md), in millimetres.
+RECIPE_SPAN_MM: Final = (140.0, 200.0)
+#: A pooled median this far from the sitting's first acquisition of the same
+#: subject is worth a question. One frame's median swings 162-182 mm as the
+#: target turns (2026-11-09), so the median is pooled over :data:`DEPTH_FRAMES`
+#: frames spread across the capture; re-placing the object moves it by a few
+#: millimetres at most.
+DEPTH_SHIFT_MM: Final = 5.0
+DEPTH_FRAMES: Final = 24
 #: The depth unit and the band the median is read in.
 DEPTH_UNIT_MM: Final = 0.005
 BAND_MM: Final = (60.0, 250.0)
@@ -92,17 +98,24 @@ def holders(devices: list[str] | None = None) -> list[str]:
 
 
 def median_depth_mm(capture: Path) -> float | None:
-    """Median depth inside the band on the capture's middle frame, or None."""
+    """Median depth inside the band, pooled over frames spread across the capture."""
     frames = sorted(capture.glob("frame_*.raw"))
     if not frames:
         return None
-    codes = np.frombuffer(frames[len(frames) // 2].read_bytes(), dtype="<u2")
-    depth = codes.astype(float) * DEPTH_UNIT_MM
+    step = max(1, len(frames) // DEPTH_FRAMES)
+    depth = (
+        np.concatenate(
+            [np.frombuffer(path.read_bytes(), dtype="<u2") for path in frames[::step]]
+        ).astype(float)
+        * DEPTH_UNIT_MM
+    )
     inside = depth[(depth >= BAND_MM[0]) & (depth <= BAND_MM[1])]
     return float(np.median(inside)) if inside.size else None
 
 
-def check(record: dict[str, object], depth: float | None) -> list[str]:
+def check(
+    record: dict[str, object], depth: float | None, first_depth: float | None = None
+) -> list[str]:
     """What about a finished sweep is worth the owner's attention, in plain words."""
     notes = []
     if record.get("dropped_by_sequence"):
@@ -110,11 +123,16 @@ def check(record: dict[str, object], depth: float | None) -> list[str]:
     if record.get("stopped_early"):
         notes.append(f"stopped early: {record.get('stop_reason')}")
     if depth is None:
-        notes.append("nothing in the depth band on the middle frame - is the object in view?")
-    elif abs(depth - RECIPE_DEPTH_MM) > DEPTH_WARNING_MM:
+        notes.append("nothing in the depth band - is the object in view?")
+    elif not RECIPE_SPAN_MM[0] <= depth <= RECIPE_SPAN_MM[1]:
         notes.append(
-            f"median depth {depth:.0f} mm, recipe about {RECIPE_DEPTH_MM:.0f}: "
-            "has the scanner moved?"
+            f"median depth {depth:.0f} mm, outside the recipe's "
+            f"{RECIPE_SPAN_MM[0]:.0f}-{RECIPE_SPAN_MM[1]:.0f}: has the scanner moved?"
+        )
+    elif first_depth is not None and abs(depth - first_depth) > DEPTH_SHIFT_MM:
+        notes.append(
+            f"median depth {depth:.0f} mm against {first_depth:.0f} on the first "
+            "acquisition: has the scanner moved?"
         )
     return notes
 
@@ -172,7 +190,8 @@ def run(
         record_path = capture.with_name(capture.name + ".sweep.json")
         record = json.loads(record_path.read_text()) if record_path.exists() else {}
         depth = median_depth_mm(capture)
-        notes = check(record, depth)
+        firsts = [entry["median_depth_mm"] for entry in log if entry.get("median_depth_mm")]
+        notes = check(record, depth, firsts[0] if firsts else None)
         log.append(
             {
                 "capture": str(capture),

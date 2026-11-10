@@ -139,7 +139,8 @@ Nothing is tuned here; it is measured.
   but past the recipe. Closer is less noisy but shows less of the part
   per frame, and a 610 mm chassis rewards a large view, so the choice is a
   trade-off to measure rather than a move to 120 mm by default. Decided
-  2026-11-09 on R1: about 160 mm (noise flat from 140 to 200 mm). Below 140 mm
+  2026-11-09 on R1: the setup as it stands, a pooled median depth of about 172 mm
+  on the target (noise flat from 140 to 200 mm). Below 140 mm
   moves to Stage 5 as a small-feature question; it is no longer a recipe item.
 - **Metric correction.** The baked-in correction (fy x 0.996, depth x 1.0015)
   was fitted at 186 to 216 mm with saturated data. Measure the cue ball at the
@@ -487,7 +488,7 @@ the application (Stage 0 or 1; the CLI's was made on 2026-11-09).
   steps counted as moving (the surface travels the floor about every fourth
   frame), and the same registration (944.12 frames per turn).
 - 2026-11-09, the Stage 1 recipe frozen (capture-guide.md) and the instrument
-  report written (metric-accuracy.md, first section): about 160 mm, 10 ms
+  report written (metric-accuracy.md, first section): the setup as it stands, 10 ms
   exposure, 10 ms frame time, band 60-250, the turntable as it is (about 104 s
   a turn), at least 2.2 turns. Plan change: the 120 mm step leaves Sitting 2.
   R1 found the noise flat from 140 to 200 mm at about a tenth of the smallest
@@ -505,3 +506,13 @@ the application (Stage 0 or 1; the CLI's was made on 2026-11-09).
   otherwise refit one global scale on the three factors so the corrected median
   reads 57.265, and freeze that before any of `ball-02` to `ball-06` is
   scored. The correction is not touched again in Stage 2 whatever the five say.
+- 2026-11-09, correction to "about 163 mm". That figure was one frame's median
+  at one angle of the turning target. Over a turn the per-frame medians run
+  162-182 mm on both `r6-b-10ft-10ms` and the sitting dry run
+  (`20261109-sitting-dryrun/target/target-01`), pooled 171.3 and 172.7 mm. The
+  scanner has not moved; the recipe's distance is the setup as it stands, about
+  172 mm pooled on the target, and the sitting script now pools 24 frames and
+  compares each acquisition with the sitting's first. The dry run itself (one
+  recipe sweep through `tools/turntable_sitting.py`, live): 2300 frames kept,
+  no drops, 10000 / 10000 / 0 read back and restored in the stream; `adopt`
+  found a period of 936 frames, 2.46 turns.

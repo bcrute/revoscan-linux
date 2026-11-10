@@ -12,10 +12,12 @@ afterwards without you.
 
 1. **Close the scanner3d window** if it is open. The script will not capture
    while anything else holds the scanner.
-2. **Leave the scanner where it is.** It is at about 163 mm, which is the
-   recipe distance (frozen 2026-11-09 in
+2. **Leave the scanner where it is.** Where it stands is the recipe's
+   distance: the target reads about 172 mm, pooled over a turn (frozen
+   2026-11-09 in
    [capture-guide.md](capture-guide.md#the-frozen-turntable-recipe-stage-1-of-docsroadmapmd-2026-11-09)).
-   If it gets knocked, the script notices the change in median depth and says so.
+   If it gets knocked, the script notices that the median depth has changed
+   since the first acquisition and says so.
 3. **Clear the background.** Nothing within about 50 cm behind the turntable,
    or the black cloth. That is the same as on 2026-11-09.
 4. **Find a seat for the cue ball** so it cannot roll while the turntable turns:
@@ -64,7 +66,7 @@ hands away, Enter, wait.
 | "A program is holding the scanner" | Close the scanner3d window, then run the same command with `--start N` as printed |
 | "The timing restore could not be verified" (exit 9) | Unplug the scanner from the hub, plug it back in, and tell the agent. Do not carry on. |
 | Any other failed sweep | Stop and tell the agent; the log is `sitting.json` in the subject's folder |
-| "has the scanner moved?" | If it did move, put it back at about 163 mm. Finish the round anyway; the agent will judge it |
+| "has the scanner moved?" | Check nothing was knocked. Finish the round anyway; the agent will judge it |
 | You bumped the object or the turntable mid-capture | Carry on, and mention which round; that run is re-done, not discarded |
 
 Interrupted? Run the same command again with `--start N` for the next number.

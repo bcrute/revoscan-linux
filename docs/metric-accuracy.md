@@ -7,7 +7,8 @@ It is the current statement of the dimensional accuracy of this unit (Revopoint 
 
 The first measurements inside the MINI's published 100-200 mm range. Everything
 below this section was measured at 186-273 mm unless it says otherwise. Setup:
-the printed platform target on the owner's turntable, median depth about 163 mm,
+the printed platform target on the owner's turntable, median depth about 172 mm pooled
+over a turn (per-frame medians 162-182 mm as the target turns),
 scanner on the powered hub (USB 2, no sequence drops on any capture), 10 ms
 exposure. Evidence root `/home/ben/scans/diagnostics/20261109-setup-check/`;
 the pass lines for each question were written in docs/roadmap.md before the data.
