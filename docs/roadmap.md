@@ -426,3 +426,23 @@ the application (Stage 0 or 1; the CLI's was made on 2026-11-09).
   background returns nothing at this distance. The rule stands as the recipe's
   background rule: keep the space behind the turntable empty or black. It is
   re-checked on any new scene, the chassis included.
+- 2026-11-09, R6 step 1 written before the data. `sweep --frame-time-ms` now
+  writes a shorter frame time with the exposure: exposure first when shortening,
+  frame time first when restoring (hardware.md section 4), each read back, and
+  tested on the fake device, including an invariant that the exposure never
+  exceeds the frame time. Live plan, same scene, same distance (about 163 mm),
+  decimate 1, one after another: A = 20 ms frame time / 10 ms exposure for 60 s;
+  B = 10 ms / 10 ms for about 2.2 laps; A again for 60 s. Pass lines:
+  (1) safety: B reads back 10000 / 10000 / 0 at the write, its restoration is
+  verified, and the second A's baseline reads 20000 / 20000 / 0. A failure stops
+  frame-time work and is reported; it is not retried. (2) rate: B delivers at
+  least 8.5 frames a second (September: 8.99 to 9.07). (3) noise: the R1 metric's
+  p25 patch RMS, averaged over the 5 mm bins from 150 to 200 mm, is at most 1.25
+  times the mean of the two A runs. (4) returns: B's median per-frame count of
+  depths in the band is at least 0.9 times the A mean (September: 28.0% against
+  29.1 to 29.8%, 0.95). (5) the turntable model on B: coherent and frames per turn
+  within 1% of the image period. Reading: (1) to (5) pass and the recipe takes the
+  10 ms frame time, and Stage 3 hand-held runs get about 9 frames a second.
+  (3) or (4) fails and the recipe stays at 20 ms; hand-held at 10 ms is then
+  judged on its own in Stage 3. (5) alone failing is a registration defect at the
+  higher rate, not an instrument one, and is worked on before the recipe freezes.

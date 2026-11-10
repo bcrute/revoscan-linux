@@ -121,7 +121,8 @@ XU_SHAPES: Final = frozenset({FILE_SELECT, FILE_CHUNK, DSP_COMMAND})
 GETTERS: Final[Mapping[str, int]] = MappingProxyType(
     {"frame_time": 0x9B0, "exposure_time": 0x9B1, "auto_expo_mode": 0x9B2}
 )
-#: DSP setters. Frame time is only ever re-asserted at 20000 here.
+#: DSP setters. Frame time is either re-asserted at 20000 or, when a session
+#: asks for a shorter one, written in the order hardware.md section 4 gives.
 SETTERS: Final[Mapping[str, int]] = MappingProxyType({"frame_time": 0x910, "exposure_time": 0x911})
 
 #: The recovered 7-20 ms operating range in 1 ms steps, as the timing probe
@@ -196,8 +197,10 @@ LIMITATIONS: Final = (
     "'readback verified' means the DSP's own getter replies (0x9b0, 0x9b1, 0x9b2), read from "
     "the device's kernel log after the write, reported these values. Nothing here measures "
     "light, and no claim is made about how long any frame was actually exposed.",
-    "Frame time is not changed. Each write re-asserts the unchanged 20000 us frame time "
-    "before the exposure value, the pair the 2026-09-09 exposure-repeat run sent.",
+    "At the 20000 us frame time, each write re-asserts that unchanged frame time before the "
+    "exposure value, the pair the 2026-09-09 exposure-repeat run sent. A shorter frame time "
+    "is written after the exposure, and restored before it, the order the 2026-09-06/07 "
+    "timing probes used; delivery rate follows the frame time, not the exposure.",
     "The settle discard (12 complete deliveries and 1.0 s after the verified readback) is "
     "that run's rule, not a settling time measured for this scene or this exposure.",
     "No temperature is read, and gain is neither read nor written.",
@@ -267,6 +270,30 @@ def requested_exposure_us(milliseconds: float) -> int:
         or microseconds not in TIMINGS_US
         or microseconds > FRAME_TIME_US
     ):
+        raise refusal
+    return microseconds
+
+
+def requested_frame_time_us(milliseconds: float) -> int:
+    """The frame time in microseconds for ``milliseconds``, or a refusal naming the range.
+
+    Whole milliseconds from 7 to 20, the range the September timing probes
+    wrote and read back on this unit (hardware.md section 5). 20 is the
+    power-on value. Refused before anything is opened.
+    """
+    refusal = DepthExposureNotAllowed(
+        f"depth frame time {milliseconds!r} ms is outside the accepted values, whole "
+        f"milliseconds from {TIMINGS_US[0] // 1000} to {FRAME_TIME_US // 1000}; nothing was "
+        "opened"
+    )
+    if (
+        isinstance(milliseconds, bool)
+        or not isinstance(milliseconds, (int, float))
+        or not math.isfinite(milliseconds)
+    ):
+        raise refusal
+    microseconds = round(milliseconds * 1000)
+    if abs(milliseconds * 1000 - microseconds) > 1e-6 or microseconds not in TIMINGS_US:
         raise refusal
     return microseconds
 
@@ -466,12 +493,36 @@ class XuChannel:
         Exactly what ``set_timing(fd, 20000, exposure_us)`` sent: with the frame
         window unchanged it writes the window first and the exposure second.
         """
-        if exposure_us not in TIMINGS_US or exposure_us > FRAME_TIME_US:
+        self.write_timing(fd, FRAME_TIME_US, exposure_us, from_frame_time_us=FRAME_TIME_US)
+
+    def write_timing(
+        self, fd: int, frame_time_us: int, exposure_us: int, *, from_frame_time_us: int
+    ) -> None:
+        """Frame time and exposure, in the order that never leaves exposure above frame time.
+
+        ``set_timing``'s rule: a frame time no shorter than ``from_frame_time_us``
+        (the one the scanner is at) is written first, then the exposure; a
+        shorter one is written after the exposure. Restoring 20000 / 20000 is
+        therefore always frame time first, whatever the scanner was left at.
+        Both values are checked before anything is sent.
+        """
+        if (
+            frame_time_us not in TIMINGS_US
+            or exposure_us not in TIMINGS_US
+            or exposure_us > frame_time_us
+            or from_frame_time_us not in TIMINGS_US
+        ):
             raise DepthExposureNotAllowed(
-                f"exposure {exposure_us} us is outside {TIMINGS_US[0]}-{FRAME_TIME_US} us"
+                f"frame time {frame_time_us} us / exposure {exposure_us} us is not a pair "
+                f"within {TIMINGS_US[0]}-{FRAME_TIME_US} us with the exposure no longer than "
+                "the frame time; nothing was sent"
             )
-        self.dsp_command(fd, "frame_time", FRAME_TIME_US)
-        self.dsp_command(fd, "exposure_time", exposure_us)
+        if frame_time_us >= from_frame_time_us:
+            self.dsp_command(fd, "frame_time", frame_time_us)
+            self.dsp_command(fd, "exposure_time", exposure_us)
+        else:
+            self.dsp_command(fd, "exposure_time", exposure_us)
+            self.dsp_command(fd, "frame_time", frame_time_us)
 
 
 # --- the USB boundary --------------------------------------------------------
@@ -731,12 +782,19 @@ class DepthExposureSession:
         *,
         seams: DeviceSeams | None = None,
         frames: int | None = None,
+        frame_time_us: int = FRAME_TIME_US,
     ) -> None:
-        if exposure_us not in TIMINGS_US or exposure_us >= POWER_ON_EXPOSURE_US:
+        if (
+            exposure_us not in TIMINGS_US
+            or frame_time_us not in TIMINGS_US
+            or exposure_us > frame_time_us
+            or exposure_us >= POWER_ON_EXPOSURE_US
+        ):
             raise DepthExposureNotAllowed(
-                f"exposure {exposure_us} us: a session exists only to shorten the "
-                f"{POWER_ON_EXPOSURE_US} us power-on exposure within {TIMINGS_US[0]}-"
-                f"{FRAME_TIME_US} us; the power-on value needs no control at all"
+                f"exposure {exposure_us} us at frame time {frame_time_us} us: a session exists "
+                f"only to shorten the {POWER_ON_EXPOSURE_US} us power-on exposure within "
+                f"{TIMINGS_US[0]}-{FRAME_TIME_US} us, and the frame time with it if asked, "
+                "never below the exposure; the power-on value needs no control at all"
             )
         if frames is not None and frames < 1:
             raise DepthExposureNotAllowed(
@@ -744,6 +802,9 @@ class DepthExposureSession:
                 "needs at least one; nothing was opened"
             )
         self.exposure_us = exposure_us
+        #: The frame time the stream runs at: 20000 unless a shorter one was asked
+        #: for, which is what raises the delivery rate.
+        self.frame_time_us = frame_time_us
         self.serial = serial
         #: Complete deliveries wanted AFTER the settle, or None when the caller
         #: decides for itself and nothing here ends the run by count.
@@ -783,8 +844,8 @@ class DepthExposureSession:
 
     @property
     def expected(self) -> dict[str, int]:
-        """What a verified readback of the requested exposure must say."""
-        return {**BASELINE, "exposure_time": self.exposure_us}
+        """What a verified readback of the requested timing must say."""
+        return {**BASELINE, "frame_time": self.frame_time_us, "exposure_time": self.exposure_us}
 
     # -- before the stream ---------------------------------------------------
 
@@ -873,7 +934,10 @@ class DepthExposureSession:
         self.discarded.append(record.index)
         self.written = True
         try:
-            self._channel.write_exposure(fd, self.exposure_us)
+            # prepare() read the baseline: the scanner is at the 20000 us frame time.
+            self._channel.write_timing(
+                fd, self.frame_time_us, self.exposure_us, from_frame_time_us=FRAME_TIME_US
+            )
             readback = self._channel.read_settings(fd)
         except Exception as exc:
             self.apply_error = _describe(exc)
@@ -1065,13 +1129,22 @@ class DepthExposureSession:
         """The operator-facing sentence for a failed restoration."""
         return (
             f"DEPTH EXPOSURE NOT RESTORED: {self.failure}. The scanner may still be at the "
-            f"{self.exposure_us / 1000:g} ms exposure until it is power-cycled: unplug it and "
-            "plug it back in before the next capture."
+            f"{self.exposure_us / 1000:g} ms exposure"
+            + (
+                f" and {self.frame_time_us / 1000:g} ms frame time"
+                if self.frame_time_us != FRAME_TIME_US
+                else ""
+            )
+            + " until it is power-cycled: unplug it and plug it back in before the next capture."
         )
 
     def summary_lines(self) -> list[str]:
         """What happened, in a few lines, for a terminal."""
-        requested = f"{self.exposure_us / 1000:g} ms"
+        requested = f"{self.exposure_us / 1000:g} ms" + (
+            f" at a {self.frame_time_us / 1000:g} ms frame time"
+            if self.frame_time_us != FRAME_TIME_US
+            else ""
+        )
         lines = []
         if not self.written:
             lines.append(f"depth exposure {requested} requested: no setting was written")
@@ -1133,7 +1206,7 @@ class DepthExposureSession:
         result: dict[str, object] = {
             "schema_version": SCHEMA_VERSION,
             "requested_exposure_us": self.exposure_us,
-            "frame_time_us": FRAME_TIME_US,
+            "frame_time_us": self.frame_time_us,
             "baseline_readback": self.baseline,
             "applied": {
                 "written": self.written,

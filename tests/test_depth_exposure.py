@@ -58,6 +58,7 @@ from scanner3d.depth_exposure import (
     delivery_ceiling,
     quiet_stop_observation,
     requested_exposure_us,
+    requested_frame_time_us,
 )
 from scanner3d.errors import EXIT_CODES, DoctorStatus
 from scanner3d.ownership import SignalReceived
@@ -106,6 +107,8 @@ class FakeMini:
         self.apply: Callable[[int, str, int, int], bool] = lambda fd, name, value, nth: True
         #: Called before each DSP command is handled; may raise to model a fault.
         self.before: Callable[[int, str], None] | None = None
+        #: Settings after any write that left the exposure above the frame time.
+        self.violations: list[dict[str, int]] = []
         self._writes: dict[str, int] = {}
 
     def ioctl(self, fd: int, request: int, packed: bytearray, mutate: bool) -> int:
@@ -148,6 +151,9 @@ class FakeMini:
             self.timeline.append(("set", fd, name, value))
             if self.apply(fd, name, value, nth):
                 self.settings[name] = value
+            if self.settings["exposure_time"] > self.settings["frame_time"]:
+                # The DSP's own rule (hardware.md section 4): never true for a moment.
+                self.violations.append(dict(self.settings))
             self._line(f"id_msg_cam_set_{name} [{value}]")
             return
         match = re.fullmatch(r"dmesg\|tail -c 16000 >(/tmp/f[0-9a-f]+)", text)
@@ -791,7 +797,13 @@ def test_a_10_ms_sweep_sends_exactly_the_planned_controls_in_order(
 
 def _sweep_args(**overrides: object) -> argparse.Namespace:
     """The fields the sweep's exposure decision reads, as the parser leaves them."""
-    fields: dict[str, object] = {"exposure_ms": None, "rgb": False, "frames": 7, "json": True}
+    fields: dict[str, object] = {
+        "exposure_ms": None,
+        "frame_time_ms": None,
+        "rgb": False,
+        "frames": 7,
+        "json": True,
+    }
     return argparse.Namespace(**{**fields, **overrides})
 
 
@@ -800,12 +812,12 @@ def test_the_exposure_a_sweep_asks_for_is_the_flag_then_the_file_then_the_defaul
 
     # Nothing named, nothing stated: the documented default.
     assert config_module.DEFAULT_DEPTH_EXPOSURE_MS == 10
-    assert request(_sweep_args()) == (10_000, None)
+    assert request(_sweep_args()) == ((20_000, 10_000), None)
     # The file states one.
     config_module.set_depth_exposure_ms(14)
-    assert request(_sweep_args()) == (14_000, None)
+    assert request(_sweep_args()) == ((20_000, 14_000), None)
     # The flag beats the file.
-    assert request(_sweep_args(exposure_ms=9.0)) == (9_000, None)
+    assert request(_sweep_args(exposure_ms=9.0)) == ((20_000, 9_000), None)
     # 20 is the power-on value, whoever says it: no session, no control.
     assert request(_sweep_args(exposure_ms=20.0)) == (None, None)
     config_module.set_depth_exposure_ms(20)
@@ -827,18 +839,18 @@ def test_a_config_file_the_control_would_refuse_stops_a_sweep_that_names_no_expo
     err = capsys.readouterr().err
     assert "no sweep was started" in err and "depth_exposure_ms" in err
     # Naming the exposure on the command line does not consult the file.
-    assert cli._sweep_exposure_request(_sweep_args(exposure_ms=10.0)) == (10_000, None)
+    assert cli._sweep_exposure_request(_sweep_args(exposure_ms=10.0)) == ((20_000, 10_000), None)
 
 
 def test_a_defaulted_exposure_is_announced_on_stderr_in_text_mode_only(capsys) -> None:
     request = cli._sweep_exposure_request
 
-    assert request(_sweep_args(json=False)) == (10_000, None)
+    assert request(_sweep_args(json=False)) == ((20_000, 10_000), None)
     assert "depth exposure 10 ms (the default); --exposure-ms 20 keeps" in capsys.readouterr().err
 
     # A named exposure needs no announcement, and JSON mode keeps stderr for errors.
-    assert request(_sweep_args(json=False, exposure_ms=10.0)) == (10_000, None)
-    assert request(_sweep_args(json=True)) == (10_000, None)
+    assert request(_sweep_args(json=False, exposure_ms=10.0)) == ((20_000, 10_000), None)
+    assert request(_sweep_args(json=True)) == ((20_000, 10_000), None)
     assert capsys.readouterr().err == ""
 
 
@@ -1599,10 +1611,179 @@ def test_the_most_frames_the_stream_can_carry_after_a_settle_is_accepted(capsys)
 
     most = v4l2_stream.MAX_FRAMES - delivery_ceiling(0)
 
-    def ask(frames: int) -> tuple[int | None, int | None]:
+    def ask(frames: int) -> tuple[tuple[int, int] | None, int | None]:
         args = SimpleNamespace(exposure_ms=10, rgb=False, frames=frames)
         return cli._sweep_exposure_request(cast(Any, args))
 
-    assert ask(most) == (10000, None)
+    assert ask(most) == ((20000, 10000), None)
     assert ask(most + 1) == (None, EXIT_CODES[DoctorStatus.UNSUPPORTED_MODE])
     assert f"at most {most} frames" in capsys.readouterr().err
+
+
+# --- the frame time ------------------------------------------------------------
+
+
+@pytest.mark.parametrize("milliseconds", [7, 10, 10.0, 14, 20])
+def test_a_whole_millisecond_frame_time_from_7_to_20_is_accepted(milliseconds: float) -> None:
+    assert requested_frame_time_us(milliseconds) == round(milliseconds * 1000)
+
+
+@pytest.mark.parametrize("milliseconds", [6, 21, 10.5, True, float("nan"), "10"])
+def test_any_other_frame_time_is_refused_before_anything_is_opened(milliseconds: object) -> None:
+    with pytest.raises(DepthExposureNotAllowed, match="frame time"):
+        requested_frame_time_us(milliseconds)  # type: ignore[arg-type]
+
+
+def test_a_shorter_frame_time_is_written_after_the_exposure_as_set_timing_does(
+    timing_tool, monkeypatch
+) -> None:
+    """Shortening: exposure first, then the frame time; the same two commands the probe sent."""
+    tool_side, port_side = FakeMini(), FakeMini()
+    monkeypatch.setattr(timing_tool, "fcntl", SimpleNamespace(ioctl=tool_side.ioctl))
+
+    timing_tool.set_timing(17, 10000, 9000)
+    _channel(port_side).write_timing(17, 10000, 9000, from_frame_time_us=20000)
+
+    def sets(mini: FakeMini) -> list[bytes]:
+        texts = [payload.rstrip(b"\x00") for _fd, _sel, _query, payload in mini.wire]
+        return [text for text in texts if text.startswith(b"echo s 0x91")]
+
+    assert (
+        sets(port_side)
+        == sets(tool_side)
+        == [
+            b"echo s 0x911 9000 >/dev/rk_preisp",
+            b"echo s 0x910 10000 >/dev/rk_preisp",
+        ]
+    )
+    assert port_side.settings["frame_time"] == 10000
+    assert port_side.violations == tool_side.violations == []
+
+
+def test_restoring_from_a_shorter_frame_time_writes_the_frame_time_first() -> None:
+    mini = FakeMini(frame_time=7000, exposure_time=7000)
+
+    _channel(mini).write_timing(17, 20000, 20000, from_frame_time_us=7000)
+
+    assert [event[2:] for event in mini.timeline if event[0] == "set"] == [
+        ("frame_time", 20000),
+        ("exposure_time", 20000),
+    ]
+    assert mini.settings == dict(BASELINE)
+    assert mini.violations == []
+
+
+@pytest.mark.parametrize(
+    "pair",
+    [(10000, 11000), (6000, 6000), (21000, 10000), (10000, 10500)],
+)
+def test_a_timing_pair_outside_the_rule_never_reaches_the_ioctl(pair: tuple[int, int]) -> None:
+    def ioctl(*_args: object) -> int:
+        raise AssertionError("an out-of-set request escaped its guard")
+
+    with pytest.raises(DepthExposureNotAllowed):
+        XuChannel(ioctl).write_timing(17, *pair, from_frame_time_us=20000)
+
+
+@pytest.mark.parametrize(
+    "exposure_us,frame_time_us",
+    [(11000, 10000), (20000, 10000), (20000, 20000), (10000, 21000), (10000, 6000)],
+)
+def test_a_session_whose_exposure_exceeds_its_frame_time_is_refused(
+    exposure_us: int, frame_time_us: int
+) -> None:
+    with pytest.raises(DepthExposureNotAllowed):
+        DepthExposureSession(exposure_us, REAL_SERIAL, frame_time_us=frame_time_us)
+
+
+def test_a_10_ms_frame_time_sweep_shortens_the_exposure_first_and_restores_the_frame_time_first(
+    rig: Rig, capsys
+) -> None:
+    rig.stream(20)
+
+    assert rig.sweep("--frame-time-ms", "10", exposure="10") == 0
+
+    stream_fd = rig.stream_fd
+    assert stream_fd is not None
+    assert rig.sequence() == [
+        *_before_stream(),
+        ("open", 900),
+        ("read", 900),
+        ("v4l2", "STREAMON", stream_fd),
+        ("set", stream_fd, "exposure_time", 10000),
+        ("set", stream_fd, "frame_time", 10000),
+        ("read", stream_fd),
+        *_in_stream_restore(stream_fd),
+        ("v4l2", "STREAMOFF", stream_fd),
+        *_post_quiet(restore=False),
+    ]
+    assert rig.mini.violations == []
+    assert rig.mini.settings == dict(BASELINE)
+    assert rig.frames() == [bytes([0x10 + n]) * EXPECTED_FRAME_BYTES for n in range(13, 20)]
+    payload = json.loads(capsys.readouterr().out)
+    for record in (payload["depth_exposure"], _project_capture(rig)["depth_exposure"]):
+        assert record["frame_time_us"] == 10000
+        assert record["requested_exposure_us"] == 10000
+        assert record["applied"]["readback"] == {
+            **BASELINE,
+            "frame_time": 10000,
+            "exposure_time": 10000,
+        }
+        assert record["applied"]["readback_verified"] is True
+        assert record["restoration"]["outcome"] == "in_stream_verified"
+
+
+def test_a_failed_in_stream_restore_from_a_short_frame_time_restores_after_the_quiet(
+    rig: Rig, capsys
+) -> None:
+    """Neither restore write takes in the stream; the post-quiet one, frame time first, does."""
+    rig.stream(20)
+    rig.mini.apply = lambda fd, name, value, nth: not (fd == rig.stream_fd and nth == 2)
+
+    status = rig.sweep("--frame-time-ms", "10", exposure="10")
+
+    assert status == 0
+    stream_fd = rig.stream_fd
+    assert stream_fd is not None
+    assert rig.sequence()[-len(_post_quiet(restore=True)) :] == _post_quiet(restore=True)
+    assert rig.mini.violations == []
+    assert rig.mini.settings == dict(BASELINE)
+    record = rig.record()
+    assert record["restoration"]["in_stream"]["verified"] is False
+    assert record["restoration"]["outcome"] == "post_quiet_restored"
+    capsys.readouterr()
+
+
+def test_the_frame_time_a_sweep_asks_for_sets_the_ceiling_on_the_exposure(capsys) -> None:
+    request = cli._sweep_exposure_request
+
+    # Named frame time, default exposure (10 ms) inside it.
+    assert request(_sweep_args(frame_time_ms=10.0)) == ((10_000, 10_000), None)
+    # Both named.
+    assert request(_sweep_args(frame_time_ms=10.0, exposure_ms=8.0)) == ((10_000, 8_000), None)
+    # A frame time alone at the power-on 20 ms with the power-on exposure: no control.
+    assert request(_sweep_args(frame_time_ms=20.0, exposure_ms=20.0)) == (None, None)
+    assert capsys.readouterr().err == ""
+
+    # A default or configured exposure above the frame time is cut to it, out loud.
+    assert request(_sweep_args(frame_time_ms=7.0)) == ((7_000, 7_000), None)
+    assert "longer than the 7 ms frame time; using 7 ms" in capsys.readouterr().err
+    config_module.set_depth_exposure_ms(20)
+    assert request(_sweep_args(frame_time_ms=10.0)) == ((10_000, 10_000), None)
+    capsys.readouterr()
+
+    # A named exposure above it is refused.
+    refused = request(_sweep_args(frame_time_ms=10.0, exposure_ms=12.0))
+    assert refused == (None, EXIT_CODES[DoctorStatus.UNSUPPORTED_MODE])
+    assert "longer than the 10 ms frame time" in capsys.readouterr().err
+    # So is a frame time outside the range.
+    assert request(_sweep_args(frame_time_ms=5.0))[0] is None
+    assert "frame time" in capsys.readouterr().err
+
+
+def test_a_named_frame_time_refuses_what_a_default_exposure_would_only_skip(capsys) -> None:
+    """--rgb with a named frame time is refused, as with a named exposure."""
+    refused = cli._sweep_exposure_request(_sweep_args(frame_time_ms=10.0, rgb=True))
+
+    assert refused == (None, EXIT_CODES[DoctorStatus.UNSUPPORTED_MODE])
+    assert "--rgb cannot be combined" in capsys.readouterr().err

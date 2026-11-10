@@ -2573,7 +2573,7 @@ def _cmd_sweep(args: argparse.Namespace) -> int:
     # 20 ms the scanner powers on with, asked for, stated or fallen back to - is
     # the sweep that sends no control of any kind. Anything shorter, which is
     # what a sweep that names no exposure now gets, runs under a session.
-    exposure_us, refused = _sweep_exposure_request(args)
+    timing, refused = _sweep_exposure_request(args)
     if refused is not None:
         return refused
 
@@ -2611,12 +2611,16 @@ def _cmd_sweep(args: argparse.Namespace) -> int:
     stop_colour = threading.Event()
 
     session: DepthExposureSession | None = None
-    if exposure_us is not None:
+    if timing is not None:
         from scanner3d.depth_exposure import DepthExposureSession
 
+        frame_time_us, exposure_us = timing
         try:
             session = DepthExposureSession(
-                exposure_us, resolve_serial(args.serial), frames=args.frames
+                exposure_us,
+                resolve_serial(args.serial),
+                frames=args.frames,
+                frame_time_us=frame_time_us,
             )
         except ScannerError as exc:
             print(f"no sweep was started: {exc}", file=sys.stderr)
@@ -2850,15 +2854,20 @@ class SweepFrameNotWritten(ScannerError):
     """
 
 
-def _sweep_exposure_request(args: argparse.Namespace) -> tuple[int | None, int | None]:
-    """The exposure a sweep will set, or the exit status of a refusal.
+def _sweep_exposure_request(
+    args: argparse.Namespace,
+) -> tuple[tuple[int, int] | None, int | None]:
+    """The (frame time, exposure) a sweep will set, in us, or the exit status of a refusal.
 
     Which exposure is asked for, in order: ``--exposure-ms``; the config file's
     ``[captures] depth_exposure_ms``; the default,
-    :data:`~scanner3d.config.DEFAULT_DEPTH_EXPOSURE_MS`. ``(None, None)`` is the
-    sweep that sends no control: the 20 ms power-on value, whether it was named,
-    stated in the file, or fallen back to. Everything refused here is refused
-    before a directory is allocated or a node is opened.
+    :data:`~scanner3d.config.DEFAULT_DEPTH_EXPOSURE_MS`. The frame time is
+    ``--frame-time-ms`` or the power-on 20 ms. An exposure longer than the frame
+    time is refused when it was named, and cut to the frame time when it was
+    not. ``(None, None)`` is the sweep that sends no control: 20 ms frame time
+    and 20 ms exposure, whether named, stated in the file, or fallen back to.
+    Everything refused here is refused before a directory is allocated or a
+    node is opened.
 
     A default must not turn a command that worked into one that does not, so the
     three things that cannot be combined with an exposure change - ``--rgb``, no
@@ -2869,14 +2878,24 @@ def _sweep_exposure_request(args: argparse.Namespace) -> tuple[int | None, int |
     """
     from scanner3d.depth_exposure import (
         DELIVERY_ALLOWANCE,
+        FRAME_TIME_US,
         POWER_ON_EXPOSURE_US,
         SETTLE_DELIVERIES,
         DepthExposureRefused,
         delivery_ceiling,
         requested_exposure_us,
+        requested_frame_time_us,
     )
     from scanner3d.v4l2_stream import MAX_FRAMES
 
+    frame_time_named = getattr(args, "frame_time_ms", None) is not None
+    frame_time_us = FRAME_TIME_US
+    if frame_time_named:
+        try:
+            frame_time_us = requested_frame_time_us(args.frame_time_ms)
+        except DepthExposureRefused as exc:
+            print(f"no sweep was started: {exc}", file=sys.stderr)
+            return None, EXIT_CODES[exc.status]
     named = args.exposure_ms is not None
     wanted: float
     if named:
@@ -2895,12 +2914,31 @@ def _sweep_exposure_request(args: argparse.Namespace) -> tuple[int | None, int |
     except DepthExposureRefused as exc:
         print(f"no sweep was started: {exc}", file=sys.stderr)
         return None, EXIT_CODES[exc.status]
-    if exposure_us == POWER_ON_EXPOSURE_US:
+    if exposure_us > frame_time_us:
+        if named:
+            print(
+                f"no sweep was started: --exposure-ms {wanted:g} is longer than the "
+                f"{frame_time_us // 1000} ms frame time, and the exposure cannot exceed it; "
+                "nothing was opened",
+                file=sys.stderr,
+            )
+            return None, EXIT_CODES[DoctorStatus.UNSUPPORTED_MODE]
+        print(
+            f"depth exposure {wanted:g} ms ({origin}) is longer than the "
+            f"{frame_time_us // 1000} ms frame time; using {frame_time_us // 1000} ms",
+            file=sys.stderr,
+            flush=True,
+        )
+        exposure_us = frame_time_us
+        wanted = frame_time_us / 1000
+    if exposure_us == POWER_ON_EXPOSURE_US and frame_time_us == FRAME_TIME_US:
         return None, None
+    # A named frame time is as deliberate as a named exposure.
+    deliberate = named or frame_time_named
     reason: str | None = None
     if args.rgb:
         reason = (
-            "--rgb cannot be combined with a depth exposure change: the colour grabber opens "
+            "--rgb cannot be combined with a depth timing change: the colour grabber opens "
             "and closes streams of its own while the exposure controls run and during the "
             "quiet boundary after the depth stream, and the two have never been exercised "
             "together on the scanner"
@@ -2915,7 +2953,7 @@ def _sweep_exposure_request(args: argparse.Namespace) -> tuple[int | None, int |
             f"{SETTLE_DELIVERIES} settle discards and {DELIVERY_ALLOWANCE} spare come first, so "
             f"at most {MAX_FRAMES - delivery_ceiling(0)} frames can follow them"
         )
-    if reason is not None and named:
+    if reason is not None and deliberate:
         print(f"no sweep was started: {reason}; nothing was opened", file=sys.stderr)
         return None, EXIT_CODES[DoctorStatus.UNSUPPORTED_MODE]
     if reason is not None:
@@ -2933,7 +2971,7 @@ def _sweep_exposure_request(args: argparse.Namespace) -> tuple[int | None, int |
             file=sys.stderr,
             flush=True,
         )
-    return exposure_us, None
+    return (frame_time_us, exposure_us), None
 
 
 def _stream_at_depth_exposure(
@@ -4458,7 +4496,7 @@ def build_parser() -> argparse.ArgumentParser:
         type=float,
         metavar="MS",
         help=(
-            "depth exposure in whole milliseconds, 7 to 20, at the fixed 20 ms frame time. "
+            "depth exposure in whole milliseconds, 7 to 20, no longer than the frame time. "
             "Leaving this out uses depth_exposure_ms from the config file, or "
             f"{DEFAULT_DEPTH_EXPOSURE_MS} ms when that states nothing (with --rgb, or a --frames "
             "too large to leave room for the settle, the sweep then keeps the power-on exposure "
@@ -4471,6 +4509,20 @@ def build_parser() -> argparse.ArgumentParser:
             "back in the same stream before it stops, then read again once the scanner has "
             "re-enumerated. The outcome goes in the project file and depth-exposure.json; a "
             "restoration that cannot be verified exits 9. Named here, not combinable with --rgb"
+        ),
+    )
+    sweep.add_argument(
+        "--frame-time-ms",
+        type=float,
+        metavar="MS",
+        help=(
+            "depth frame time in whole milliseconds, 7 to 20 (default 20, the power-on value). "
+            "Delivery rate follows the frame time, not the exposure: about 4.6 frames a second "
+            "at 20 ms, 9 at 10 ms, 13 at 7 ms. A shorter frame time is written with the "
+            "exposure, after it, under the same settle, readback and restoration as "
+            "--exposure-ms; 20 ms is restored frame time first. The exposure may not exceed it: "
+            "a configured or default exposure that would is cut to the frame time and said so, "
+            "a named one is refused. Not combinable with --rgb"
         ),
     )
     sweep.add_argument("--json", action="store_true", help="emit JSON instead of text")
