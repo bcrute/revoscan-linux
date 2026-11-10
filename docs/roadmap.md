@@ -96,7 +96,7 @@ Two defects this exposed, both first work for Stage 1:
 
 | Stage | Question it answers | Who | Exit in brief |
 | --- | --- | --- | --- |
-| 0. Right code, right port | Is the app running the in-range fixes? | owner, once | merged or launched from `baseline`; USB at a root port |
+| 0. Right code | Is the app running the in-range fixes? | done 2026-11-09 | working branch fast-forwarded to `baseline` |
 | 1. The instrument at this range | What does the sensor actually do here? | agent | incoherent scans refused; noise and returns against distance; correction kept, refitted or dropped |
 | 2. Easy shapes, turntable | Is the result consistent, not just good once? | agent, owner swaps objects | five of five acquisitions in tolerance, ball and target |
 | 3. Easy shapes, hand-held | Does it survive a human? | owner's hands, agent's analysis | eight of ten pass, no silent failures |
@@ -107,21 +107,19 @@ Two defects this exposed, both first work for Stage 1:
 Stages 1 to 4 are in order; each one's data is the input to the next. Stage 5
 needs only Stage 1, so it can run alongside 3 and 4.
 
-### Stage 0: right code, right port
+### Stage 0: right code
 
-The `baseline` branch holds the fixes from October (distance readout, 100 to
-200 mm envelope, 10 ms default, pieces and readiness fixes). The main checkout
-is still on `handheld-and-depth-band`, which has none of them, so an application
-launched from there shows no distance line and runs at the 20 ms exposure that
-saturates white PLA. The merge is a fast-forward once the one uncommitted test
-edit there is dropped; `baseline` carries its own version of that change.
+Done 2026-11-09. The `baseline` branch held the fixes from October (distance
+readout, 100 to 200 mm envelope, 10 ms default, pieces and readiness fixes), and
+the application launched from the main checkout had none of them until
+`handheld-and-depth-band` was fast-forwarded to it.
 
-The scanner is currently on a hub (bus 1, port 2, port 1). The capture guide
-records 28 dropped frames per lap on a Realtek hub and none at a root port. Move
-it to a root port before the numbers that follow are taken seriously.
-
-Exit: the application in daily use has the distance readout. Frames delivered
-equals frames expected in a two-lap capture.
+The scanner stays on the owner's powered hub. It always links at USB 2 speed, so
+a root port offers no bandwidth gain and the hub supplies the power. The 641
+frames delivered through the hub on 2026-11-09 had no sequence drops. The one
+report of hub trouble (28 dropped frames in a lap) is a single earlier capture.
+Every capture records `dropped_by_sequence`; a non-zero count is investigated
+when it happens.
 
 ### Stage 1: the instrument at this range
 
@@ -301,7 +299,7 @@ works on defaults that can be undone.
 
 | Sitting | Needed | Default if unanswered |
 | --- | --- | --- |
-| 1. Done 2026-11-09 | Merge approved. Chassis about 610 x 150 mm, steel and aluminium. Bars accepted (5 of 5 turntable, 8 of 10 hand-held). Chalk spray on the chassis approved. Move the USB to a root port and pick the chassis dimensions to score are still to come. | score length, width and the hole patterns the agent proposes at Stage 6 |
+| 1. Done 2026-11-09 | Merge approved. Chassis about 610 x 150 mm, steel and aluminium. Bars accepted (5 of 5 turntable, 8 of 10 hand-held). Chalk spray on the chassis approved. The USB stays on the powered hub. Picking the chassis dimensions to score is still to come. | score length, width and the hole patterns the agent proposes at Stage 6 |
 | 2. Stage 1 to 2 | Place the cue ball and target for the campaign; lift and replace on the runner's cue; move to 120 mm once for R1 | agent uses whatever is on the turntable |
 | 3. Stage 3 | About ten hand-held captures from a written script | Stage 3 waits; agent works replay and Stage 4 simulation |
 | 4. Stage 4 | Offer or print a detailed test part; caliper its dimensions; hand-held captures | simulation only |

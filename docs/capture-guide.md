@@ -32,7 +32,7 @@ guide is detail on them, or on what follows from them.
 | Scale reference | a sphere (the cue ball) or an upright cylinder on the platform | the one shape whose fit tells you about shear and scale; a lying cylinder does not |
 | Turntable speed | one lap in 45-60 s at 10 ms (90-120 s at 20 ms); two laps | the app's speed readout wants 3-9 noise floors of travel per frame, and 10 ms delivers twice the frames; two laps closed the held-out loop from 14.4 to 0.9 degrees |
 | Hand-held speed | 2-3 cm/s, every frame kept, pause over scanned surface for 2 s after a loss | 2-5 cm/s with one frame in three was the limiter on 2026-09-04 |
-| USB | the host's root port, never a hub | 28 dropped frames in one lap on a Realtek hub, 0 at the root port |
+| USB | a powered hub is fine; check `dropped_by_sequence` is 0 | the link is USB 2 at any port, so a root port adds no bandwidth; 641 frames through the powered hub had no drops (2026-11-09), though one earlier lap on a Realtek hub logged 28 |
 | After a capture | the scanner is idle when the stream is closed; the preview is not restarted | there is no host-side emitter-off |
 
 ## Working distance
@@ -278,8 +278,10 @@ off).
 Hardware behaviour to expect: discrete back-to-back captures need about 2 s
 between them (failures were always a short frame of 358,402 bytes, 280 of
 400 rows); the device re-enumerates about 1.2 s after STREAMOFF; the quiet
-stop takes 6 s; a USB hub drops frames (28 in a lap on a Realtek hub, 0 at
-the root port; the can measured 56.641 mm through the hub and 56.689 direct).
+stop takes 6 s; one lap on a Realtek hub logged 28 dropped frames against 0 at
+the root port, and the can measured 56.641 mm through the hub and 56.689 direct;
+641 frames through the owner's powered hub had no drops (2026-11-09), so watch the
+capture's `dropped_by_sequence` rather than avoiding hubs.
 Firmware v2.8.7.20220610; flashing is gated off.
 
 ## Reading the log

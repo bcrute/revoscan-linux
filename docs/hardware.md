@@ -43,7 +43,7 @@ Link and host facts:
 
 - The link always negotiates 480 Mb/s high speed, including straight into a SuperSpeed root port with a USB 3 cable (three observations, 2026-08-21). This is the device's ceiling, not a cable or port defect. Depth at the advertised 15 fps would need 7.68 MB/s, well inside high speed. The vendor guide asks for USB 3 for power delivery, not bandwidth.
 - Bus paths and device numbers change on every replug and after every stream close (section 7); discovery matches on VID, PID and serial, never on a path.
-- Do not use a USB hub. The metric validation of 2026-09 logged 28 link drops on a Realtek hub against zero on a root port.
+- A powered hub is acceptable, since a root port adds no bandwidth at 480 Mb/s. The metric validation of 2026-09 logged 28 link drops on a Realtek hub against zero on a root port; 641 frames through the owner's powered hub had no sequence drops on 2026-11-09. Watch `dropped_by_sequence`.
 - Access is granted by logind's `uaccess` ACL on the seat. No udev rule is installed; a headless host would need the vendor's `cs_uvc.rules` (mode 0666) or an equivalent.
 - `uvcvideo` has no quirk entry for 2207:110c and runs at compiled defaults (quirks sentinel 4294967295, `nodrop` 1, `timeout` 5000, `trace` 0). Kernel 6.14.11 at the time of the descriptor work.
 - Unit selection: `SCANNER3D_SERIAL`, then `[scanner] serial` in `$XDG_CONFIG_HOME/scanner3d/config.toml`, then the single attached unit. Two attached units without a configured serial are refused. Multi-device operation has never been tested.
