@@ -267,10 +267,10 @@ recorded here even when it is negative.
 
 | # | Question | Cheapest test | Decides | State |
 | --- | --- | --- | --- | --- |
-| R1 | Noise and return fraction against distance at 10 ms | tilted surface in one capture; sitting for 120 mm | working distance | open; first data 2026-11-09 |
+| R1 | Noise and return fraction against distance at 10 ms | tilted surface in one capture; sitting for 120 mm | working distance | noise flat 140-200 mm (p25 0.025 mm), rising past 200 (2026-11-09); return fraction and <140 mm open |
 | R2 | Is the metric correction valid in range? | cue ball at the chosen range | keep, refit or drop | open |
 | R3 | Does the turntable model hold at range and 10 ms? | capture of at least 2.2 laps (230 s at the current speed) | Stage 2 | open; a 1.3-lap capture came back incoherent on 2026-11-09 |
-| R4 | Do alias phantoms persist in range? | scene statistics; empty background | band and background rule | open |
+| R4 | Do alias phantoms persist in range? | scene statistics; empty background | band and background rule | none in the current setup at 163 mm (2026-11-09); re-check per scene |
 | R5 | How much accuracy does fusion cost? ("fusion inflates, never shrinks") | synthetic, then ball | fusion settings | open |
 | R6 | Does a 10 ms frame time (about 9 fps; exposure alone leaves 4.6) cost anything in noise, and does it improve hand-held tracking? | live turntable A/B; then a hand-held sitting | Stage 1 recipe, Stage 3 | open |
 | R7 | Can a conditioning gate catch small-patch drift without refusing good frames on small objects? | replay bank with drift ground truth | tracker | open |
@@ -400,3 +400,29 @@ the application (Stage 0 or 1; the CLI's was made on 2026-11-09).
   is now right before the refinement. Seed 0.753 degrees per frame from the period;
   the chain read 0.653, 13% out. The capture counts as evidence for the fix, not
   as a Stage 2 run (no frozen recipe yet).
+- 2026-11-09, R1 method written before the data. Noise is the RMS residual of
+  a plane fitted to each fully valid 8 x 8 pixel patch of depth, taken as the
+  median per 5 mm bin of patch depth. That median is robust to the minority of
+  patches that straddle an edge. Data: every 10th frame of `turn-10ms-r3-163mm`
+  (10 ms, the platform's ramp and walls span about 140 to 210 mm). The return
+  fraction is not measured this way, since no frame says what should have
+  returned. Reading: if noise at 200 mm is more than 1.3 times noise at 150 mm,
+  closer is better for the recipe; otherwise distance is chosen on view size.
+- 2026-11-09, R1 first result (`turn-10ms-r3-163mm/r1-noise.json`, 118 frames,
+  161787 patches). The p25 patch RMS is flat at 0.024 to 0.028 mm from 140 to
+  200 mm, then rises: 0.033 at 205 to 210 mm, 0.044 at 220 to 225. The median is
+  0.030 to 0.035 mm from 165 to 200 mm and 0.047 to 0.055 mm from 140 to 155 mm.
+  In this scene the nearest surfaces are the steep walls, so incidence is
+  confounded with depth there. Reading on the pre-registered line: 200 mm is not
+  1.3 times noisier than 150 mm (p25 1.05 times, median 0.84 times), so inside
+  140 to 200 mm the distance is chosen on view size, and beyond 200 mm the noise
+  rises. All of it is about a tenth of the smallest tolerance (0.372 mm on the
+  ball). Still open: below 140 mm (a sitting), the return fraction, and an
+  incidence-matched check.
+- 2026-11-09, R4 first result (59 frames of `turn-10ms-r3-163mm`, 6.1 M returns):
+  no alias phantoms in the current setup. 99.93% of returns lie at 140 to 250 mm,
+  0.00% below 135 mm (where order-1 aliases of a background about 26 cm behind
+  would land, near 128 mm) and 0.06% at 250 to 300 mm, with nothing beyond. The
+  background returns nothing at this distance. The rule stands as the recipe's
+  background rule: keep the space behind the turntable empty or black. It is
+  re-checked on any new scene, the chassis included.
