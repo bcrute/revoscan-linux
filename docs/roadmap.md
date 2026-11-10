@@ -293,7 +293,7 @@ recorded here even when it is negative.
 | R9 | How much of a detailed part is actually observed, and from which angles? | synthetic visibility, then printed part | viewing recipe | open |
 | R10 | Smallest hole and thinnest wall measured rather than inferred | printed hole and wall gauge | Stage 6 expectations | open |
 | R11 | Coating return and bias on steel and aluminium | spare part, one sitting | Stage 5 | open |
-| R12 | Does reconstruction scale to thousands of frames in many pieces, in acceptable time and memory? | concatenated recordings; profile the 7 minute run | Stage 4, Stage 6 | open |
+| R12 | Does reconstruction scale to thousands of frames in many pieces, in acceptable time and memory? | concatenated recordings; profile the 7 minute run | Stage 4, Stage 6 | open; the tiled field (2026-11-09) fuses 574 mm at 0.45 mm in 0.61 GB, but at about 1.2 s a frame for 84 blocks, and a whole chassis mesh will likely pass 1M vertices |
 
 ## Ground rules
 
@@ -597,3 +597,19 @@ the application (Stage 0 or 1; the CLI's was made on 2026-11-09).
   under 8 GB and under an hour on this PC for 36 frames. Fail on (1) or (2):
   the module is not used. Fail on (3) alone: it is used for half the chassis
   and the whole is read from the points until R12.
+- 2026-11-09, the tiled field result (`src/scanner3d/tiled_tsdf.py`; evidence
+  `tiled-check-*.json` beside R5's). All three lines pass. (1) On the ball scene
+  at the export's 0.24 mm voxel the tiled mesh is the dense mesh: 182,172
+  vertices and 347,334 faces in both, the farthest vertex 6e-14 mm from its
+  twin. (2) The target base at 0.45 mm reads -0.047 to -0.021 mm in X and
+  -0.029 to -0.024 in Y over the four grid shifts. (3) A synthetic part 574 mm
+  long (five ribbed 6 mm bases, 36 frames from a camera sliding along it at two
+  tilts) fused at 0.45 mm in 45 s and 0.61 GB, in 84 blocks of 29 mm, 376,240
+  vertices. Two things this does not settle, and they go to R12: time grows with
+  frames times blocks in view, so a real chassis pass of a few thousand frames
+  would take hours at this rate; and a whole chassis at 0.45 mm will likely pass
+  the 1,000,000-vertex ceiling of `tsdf_surface`.
+  Not yet used by the export: only parts over about 330 mm need it, which
+  starts at Stage 4, and it is wired in together with the R12 answers (time
+  per frame, mesh size) so the export changes once, with the record of its
+  integration and extraction evidence carried over.
