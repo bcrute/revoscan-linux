@@ -662,3 +662,14 @@ the application (Stage 0 or 1; the CLI's was made on 2026-11-09).
   frames, since each process is sent the sequence once). R12's time question
   stays open: a whole-chassis export of a few thousand frames is still about an
   hour on this PC as it is loaded.
+- 2026-11-09, the capped width scorer's memory, on synthetic data only (the
+  owner has not yet said width scoring may resume on real captures). A 600,000
+  point cloud (the scorer's cap) of the CAD target with 0.05 mm noise on a
+  table plane went through `tools/target_gate.py` with `--cache` and the
+  mid-height scorer under a 16 GB address-space limit: peak 0.54 GB in 61 s
+  and 2.9 GB in 76 s for two arrangements of the cloud, against 15 and 21 GB
+  for the uncapped September scorer on 2.4 M points. Neither synthetic cloud
+  was placed correctly (with no poses the gate seeds from the support plane,
+  and it seated the synthetic part upside down or off its faces), so the
+  widths it read are not evidence; real clouds carry their poses. Evidence:
+  `/home/ben/scans/diagnostics/20261109-scorer-memory/`.
