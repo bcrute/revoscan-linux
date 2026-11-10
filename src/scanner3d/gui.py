@@ -251,6 +251,7 @@ from scanner3d.project import (
     PROJECT_SUFFIX,
     ProjectError,
     adopt_capture,
+    capture_depth_band,
     capture_frame_times,
     record_reconstruction,
     resolve_capture_input,
@@ -5340,7 +5341,7 @@ class ScannerWindow(QMainWindow):
             LOG.error("project file not updated: %s", exc)
 
     def _load_depth_band(self) -> None:
-        """Seed the depth controls from the config file, or the sensor's own interval.
+        """Seed the depth controls from the config file, or the recipe's band.
 
         A file that cannot be read is logged and the controls fall back to the
         default: the window must still open, and the tooltip on the controls
@@ -5351,7 +5352,7 @@ class ScannerWindow(QMainWindow):
         except ConfigFileUnreadable as exc:
             LOG.error("registration depth band not read: %s", exc)
             stated = None
-        band = DepthBand.default() if stated is None else DepthBand(near=stated[0], far=stated[1])
+        band = DepthBand.recipe() if stated is None else DepthBand(near=stated[0], far=stated[1])
         self._depth_near.setValue(round(band.near))
         self._depth_far.setValue(round(band.far))
 
@@ -8259,9 +8260,17 @@ class ScannerWindow(QMainWindow):
         self._project_path = project_path
         backend = self._backend.currentText()
         workers = self._workers.value()
+        # The band the capture recorded, as the command line reads it: the
+        # frames were taken for that setup, and the controls may have been
+        # moved since. The controls apply to a capture that recorded none.
         try:
-            band = self._depth_band()
-        except DepthBandUnusable as exc:
+            recorded = capture_depth_band(project_path)
+            band = (
+                self._depth_band()
+                if recorded is None
+                else ensure_depth_band(DepthBand(near=recorded[0], far=recorded[1]))
+            )
+        except (DepthBandUnusable, ProjectError) as exc:
             QMessageBox.warning(self, "3D Scanner", str(exc))
             return
         self._report.clear()
@@ -8287,7 +8296,14 @@ class ScannerWindow(QMainWindow):
             "triangle mesh as PLY and OBJ, and a record of all three into a NEW folder inside "
             "that one. Nothing already there is changed.\n"
         )
-        self._log(f"Registering depths from {band.describe()} mm only.")
+        self._log(
+            f"Registering depths from {band.describe()} mm only"
+            + (
+                ", the band this capture recorded."
+                if recorded is not None
+                else ", from the depth controls (this capture recorded no band)."
+            )
+        )
         self._busy(True)
 
         def job(worker: Worker) -> object:

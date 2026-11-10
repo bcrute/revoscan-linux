@@ -86,7 +86,10 @@ line above the rotation readout, the median depth in millimetres judged
 against that range (`f172141`). Since 2026-11-09 the sweep records its band as the
 window already did, and `scanner3d reconstruct` reads a capture's recorded band
 before the config. The recipe's band is 60 to 250 (Stage 1, 2026-11-09),
-passed to `reconstruct` explicitly; the default clip stays 60 to 300. The fringe-order alias law found on 2026-09-04 (one order per 0.0054
+passed to `reconstruct` explicitly; the default clip stays 60 to 300 for
+captures that recorded no band. Since 2026-11-10 the window's depth controls
+open on the recipe's 60 to 250 when the config states none, and the window's
+Reconstruct uses the band a capture recorded, as the command does. The fringe-order alias law found on 2026-09-04 (one order per 0.0054
 per mm of reciprocal depth) spans roughly 100 to 200 mm, so the phantom
 returns are what scanning beyond range looks like.
 

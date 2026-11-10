@@ -20,7 +20,8 @@ window runs the main checkout's code.
 3. **Open the scanner3d window** and press Preview. Check:
    - the median depth readout under the preview reads 140-200 mm, about 170,
      when you hold the scanner where you will scan from;
-   - the depth band control reads **60-250** (set it if it shows 60-300);
+   - the depth band control reads **60-250** (the window opens there since
+     2026-11-10 unless the config says otherwise; set it if not);
    - exposure 10 ms (the default).
 4. **Capture 1 is a check, not a scan.** Point the scanner at the target, press
    Capture, hold still for 10 seconds, press Stop, and tell the agent. It reads

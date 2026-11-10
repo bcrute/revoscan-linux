@@ -131,19 +131,20 @@ PREPARATION_ORDER: Final[tuple[str, ...]] = (
 #: overexposed near field; further than the second is whatever the room put
 #: behind the object.
 #:
-#: The far end stays 300 although the capture guide puts the subject at 120 to
-#: 150 mm and a NEW capture should clip at 230 (decided 2026-10-15, pending). It
-#: is not changed here because this is also the band every EXISTING capture
-#: reconstructs with: sweeps and adopted captures record no band, and nothing
-#: reads a recorded one back (the window's Reconstruct and the command both
-#: take the band from the spin boxes, the flag or the config), so a smaller
-#: default would silently re-clip them. It changes together with recording the
-#: band in every capture and reading it back at reconstruct, with 60 to 300
-#: kept for captures that record none. The near end is never raised: it is what
-#: lets the order-one fringe aliases of a far background be seen at all
-#: (docs/depth-processing.md).
+#: These stay 60 to 300: they are the band a capture that recorded none is
+#: reconstructed with by the command line, so changing them would silently
+#: re-clip every older capture. A NEW capture is seeded with the recipe's band
+#: instead (:data:`RECIPE_DEPTH_FAR`), records it, and is reconstructed with
+#: what it recorded by the command and the window alike (2026-11-10). The near
+#: end is never raised: it is what lets the order-one fringe aliases of a far
+#: background be seen at all (docs/depth-processing.md).
 DEPTH_CLIP_NEAR: Final = 60.0
 DEPTH_CLIP_FAR: Final = 300.0
+
+#: The far end of the frozen Stage 1 recipe's band, 60 to 250 mm (docs/roadmap.md,
+#: 2026-11-09): what the window's depth controls open on when the config states
+#: no band. The near end is :data:`DEPTH_CLIP_NEAR`.
+RECIPE_DEPTH_FAR: Final = 250.0
 
 
 @dataclass(frozen=True, slots=True)
@@ -177,6 +178,11 @@ class DepthBand:
     def default(cls) -> DepthBand:
         """The sensor's own interval, :data:`DEPTH_CLIP_NEAR` to :data:`DEPTH_CLIP_FAR`."""
         return cls(near=DEPTH_CLIP_NEAR, far=DEPTH_CLIP_FAR)
+
+    @classmethod
+    def recipe(cls) -> DepthBand:
+        """The frozen recipe's band, :data:`DEPTH_CLIP_NEAR` to :data:`RECIPE_DEPTH_FAR`."""
+        return cls(near=DEPTH_CLIP_NEAR, far=RECIPE_DEPTH_FAR)
 
     def contains(self, depth: float) -> bool:
         """Whether a depth is strictly inside the band."""

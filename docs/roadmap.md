@@ -334,8 +334,30 @@ works on defaults that can be undone.
 
 ## Carried over from Phase 1
 
-The clip remainder (Stage 1); review item 7 (Stage 3); the first live 10 ms
-capture from the application (Stage 0 or 1; the CLI's was made on 2026-11-09).
+Review item 7 (Stage 3); the first live 10 ms capture from the application
+(Stage 0 or 1; the CLI's was made on 2026-11-09).
+
+Looked at 2026-11-10, review item 7 (the review's items 1 and 2), left for
+Stage 3 as ordered: both change live tracking and are judged on replay of
+in-range hand-held captures, which do not exist yet. Recorded so Stage 3
+starts from it: the half-turn gap (item 2) is real, since without the feature
+search neither the free-space gate nor the leader-must-win gate runs; of the
+four joins any capture recorded, the two from before the feature search were
+principal-only and one of them (2026-08-28) is the known wrong join, and both
+since (2026-09-30) were ranked by the feature search. Refusing every
+principal-only join would end recovery on the pure-python backend (scipy is an
+optional extra) and changes about 25 relocalization tests; the narrower fix to
+try first is to refuse a principal-only placement on an array backend, where
+falling back means the feature search failed or had no model, and keep the
+recorded fallback on pure python.
+
+Done 2026-11-10, the clip remainder: the window's depth controls open on the
+recipe's band (60 to 250, `DepthBand.recipe()`) when the config states none, so
+a new capture records the recipe; the window's Reconstruct uses the band a
+capture recorded, as the command line already did, and the controls only for a
+capture that recorded none (the log line says which). The sensor default (60
+to 300) stays for the command line on captures with no record, so no older
+capture is silently re-clipped. Tests in `tests/test_gui_depth_band.py`.
 
 Closed 2026-11-10 (agent, owner may override): a cancel point for a running
 search (review item 13's remainder) is not worth its code. The latency half was

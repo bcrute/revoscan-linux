@@ -21,6 +21,7 @@ pytest.importorskip("PySide6")
 from scanner3d import gui
 from scanner3d.config import config_path, configured_depth_band
 from scanner3d.preparation import DepthBand, DepthBandUnusable
+from scanner3d.project import adopt_capture, update_capture
 from scanner3d.reconstruction_export import OUTPUT_PREFIX, RECORD_NAME
 from tests.gui_harness import (
     CaptureWindow,
@@ -80,7 +81,10 @@ def test_the_band_typed_in_the_window_reaches_every_reconstructed_frame_and_the_
     start_reconstruct(window, frames_dir, monkeypatch)
 
     assert seen == [DepthBand(near=80.0, far=200.0)] * 4
-    assert "Registering depths from 80-200 mm only." in window.logged
+    assert (
+        "Registering depths from 80-200 mm only, from the depth controls (this capture "
+        "recorded no band)." in window.logged
+    )
     (directory,) = [path for path in frames_dir.iterdir() if path.name.startswith(OUTPUT_PREFIX)]
     record = json.loads((directory / RECORD_NAME).read_bytes())
     depth = record["mesh"]["tsdf"]["integration"]["config"]["depth"]
@@ -91,10 +95,45 @@ def test_the_band_typed_in_the_window_reaches_every_reconstructed_frame_and_the_
     assert "coherence: " in window.report
 
 
+def test_a_capture_is_reconstructed_with_the_band_it_recorded_not_the_controls(
+    tmp_path: Path, monkeypatch, meshable_clouds: list[int], registration, mesh_budget: int
+) -> None:
+    frames_dir = capture_of(tmp_path, frames=4)
+    update_capture(
+        adopt_capture(frames_dir), depth_band={"near": 80.0, "far": 200.0, "source": "test"}
+    )
+    registration()
+    seen = _spy_prepare(monkeypatch)
+    window = CaptureWindow(frames=1, depth_near=60, depth_far=150)
+
+    start_reconstruct(window, frames_dir, monkeypatch)
+
+    assert seen == [DepthBand(near=80.0, far=200.0)] * 4
+    assert (
+        "Registering depths from 80-200 mm only, the band this capture recorded." in window.logged
+    )
+
+
+def test_a_capture_whose_recorded_band_is_unusable_is_refused(
+    tmp_path: Path, monkeypatch, warnings: list[str]
+) -> None:
+    frames_dir = capture_of(tmp_path, frames=4)
+    update_capture(adopt_capture(frames_dir), depth_band={"near": 200.0, "far": 80.0})
+    seen = _spy_prepare(monkeypatch)
+    window = CaptureWindow(frames=1)
+
+    start_reconstruct(window, frames_dir, monkeypatch)
+
+    assert seen == []
+    assert len(warnings) == 1
+    assert "records a depth band that is not two numbers in order" in warnings[0]
+
+
 def test_the_window_opens_on_the_band_the_config_file_states() -> None:
     window = CaptureWindow(frames=1)
     window._load_depth_band()
-    assert window._depth_band() == DepthBand.default()
+    # With no band stated, the frozen recipe's (Stage 1, 60 to 250 mm).
+    assert window._depth_band() == DepthBand.recipe() == DepthBand(near=60.0, far=250.0)
 
     path = config_path()
     path.parent.mkdir(parents=True, exist_ok=True)
