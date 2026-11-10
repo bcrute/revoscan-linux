@@ -44,6 +44,15 @@ because that is the raw evidence and fusing it would be an opinion; the mesh is
 the fused field, because a surface is an opinion either way and this is the
 better-founded one. The record says which is which.
 
+One exception to "sample for sample", and the file and the record both say when
+it applies: placed clouds that together pass the cloud writer's ceiling are
+written thinned, every n-th point of each frame and the same share of every
+frame (:func:`thin_to_fit`). A long capture of a subject that fills the picture
+passes it (2026-11-10: 1950 frames, 3,866,451 points), and refusing the whole
+export over the size of its least-used file threw away a sound mesh. Only the
+written cloud is thinned: the extent, the readiness gates and the fusion read
+what they always read.
+
 Whole or absent, never half
 ---------------------------
 Every file is written into a private staging directory that is hidden, created
@@ -775,6 +784,58 @@ def choose_tsdf_resolution(
 # --- provenance ---------------------------------------------------------------
 
 
+@dataclass(frozen=True, slots=True)
+class CloudThinning:
+    """How the written registered cloud was thinned to fit the writer's ceiling."""
+
+    ceiling: int
+    points_before: int
+    points_after: int
+
+    def statement(self) -> str:
+        return (
+            f"the placed clouds held {self.points_before} points, past the cloud writer's "
+            f"{self.ceiling}-point ceiling, so this file keeps every n-th point of each frame, "
+            f"the same share of every frame: {self.points_after} points. Nothing else was "
+            "thinned: the mesh was fused from the full frames"
+        )
+
+    def as_dict(self) -> dict[str, object]:
+        return {
+            "ceiling": self.ceiling,
+            "points_before": self.points_before,
+            "points_after": self.points_after,
+            "rule": "every n-th point of each frame, the same share of every frame",
+        }
+
+
+def thin_to_fit(
+    clouds: Sequence[Sequence[Point]], ceiling: int
+) -> tuple[Sequence[Sequence[Point]], CloudThinning | None]:
+    """The clouds, each thinned by one common share so that together they fit ``ceiling``.
+
+    Every n-th point of each cloud, the same share of every frame, so no frame
+    loses its place in the cloud to another. Clouds that already fit are
+    returned as they are, with None for the account.
+    """
+    total = sum(len(cloud) for cloud in clouds)
+    if total <= ceiling:
+        return clouds, None
+    thinned: list[Sequence[Point]] = []
+    for cloud in clouds:
+        keep = len(cloud) * ceiling // total
+        if keep <= 0:
+            thinned.append(cloud[:0])
+            continue
+        step = len(cloud) / keep
+        thinned.append([cloud[int(index * step)] for index in range(keep)])
+    return thinned, CloudThinning(
+        ceiling=ceiling,
+        points_before=total,
+        points_after=sum(len(cloud) for cloud in thinned),
+    )
+
+
 def registered_provenance(
     *,
     unit: DepthUnitAssumption,
@@ -786,6 +847,7 @@ def registered_provenance(
     points_per_frame_target: int | None,
     per_frame_filter: str | None = None,
     registration_limitations: Sequence[str] = (),
+    thinning: CloudThinning | None = None,
 ) -> CloudProvenance:
     """Everything the registered PLY cannot say about itself.
 
@@ -811,6 +873,10 @@ def registered_provenance(
             "the capture folder still hold every sample the scanner returned"
         )
     )
+    if thinning is not None:
+        # The sentence above would otherwise claim every registered point is
+        # here, and a reader counting points per frame would find it false.
+        per_frame = f"{per_frame}. NOT ALL OF THEM, though: {thinning.statement()}"
     # Two separate sentences about two separate things, because a reader
     # deciding whether to trust a thin patch of this cloud needs to know which
     # of them thinned it: decimation drops samples with no regard for what they
@@ -883,6 +949,9 @@ class ReconstructionExport:
     #: built the mesh rather than inferred from the mesh afterwards. Immutable
     #: for the same reason.
     extraction: SurfaceEvidence | TiledExtraction
+    #: How the written cloud was thinned to fit the writer's ceiling, or None
+    #: when every placed point is in it - which is the ordinary case.
+    cloud_thinning: CloudThinning | None = None
 
     @property
     def point_count(self) -> int:
@@ -1168,7 +1237,11 @@ def export_reconstruction(
 
     ``voxel_budget`` and ``max_points`` may be LOWERED by a caller and never
     raised past the TSDF and cloud modules' own ceilings, which is the same rule
-    every bound in this repository follows.
+    every bound in this repository follows. Placed clouds past ``max_points``
+    do not refuse the export: the WRITTEN cloud is thinned to it
+    (:func:`thin_to_fit`), and the cloud's provenance, the record
+    (``point_cloud_thinning``) and the result (``cloud_thinning``) say so. The
+    extent, the readiness gates and the fusion are not thinned.
 
     ``tiled_above_voxel``, when given (the window passes
     :data:`TILED_ABOVE_VOXEL`), is the dense voxel past which the field is fused
@@ -1190,8 +1263,8 @@ def export_reconstruction(
 
     Every refusal - counts that do not pair, a registration that is not the
     record of these poses, a frame of the wrong length, unusable intrinsics or
-    scale, no geometry, a cloud past the writers' ceiling, an extent with no
-    size, a field past a ceiling or a backend that is not installed, a field
+    scale, no geometry, a cloud that cannot be thinned to the writers' ceiling, an
+    extent with no size, a field past a ceiling or a backend that is not installed, a field
     with no zero crossing - happens before the output name is reserved, and the
     last three of them happen before a byte of field is allocated. A refused
     export leaves the capture folder untouched, and none of them falls back to
@@ -1236,17 +1309,27 @@ def export_reconstruction(
             f"the capture inputs cannot be fused: {exc}. Nothing was exported"
         ) from exc
 
-    points = tuple(registered_points(clouds, poses))
+    # Only what is WRITTEN as the registered cloud is thinned to the writer's
+    # ceiling. Everything below that reads ``clouds`` - the extent, the
+    # readiness gates - reads all of it.
+    written_clouds, thinning = thin_to_fit(clouds, max_points)
+    points = tuple(registered_points(written_clouds, poses))
     if not points:
+        if thinning is not None:
+            raise GeometryNotExportable(
+                f"{thinning.points_before} registered points from {len(clouds)} frames cannot "
+                f"be thinned evenly to the {max_points}-point ceiling the cloud writer enforces "
+                "and keep a point of any frame; nothing was written"
+            )
         raise NoGeometryOffered(
             f"{len(clouds)} frames were offered and none of them carried a point, so there is "
             "nothing to export"
         )
-    if len(points) > max_points:
-        raise GeometryNotExportable(
-            f"{len(points)} registered points is past the {max_points}-point ceiling the cloud "
-            "writer enforces; nothing was written. Capture fewer frames, or decimate them "
-            "further before registering"
+    if thinning is not None:
+        report(
+            f"  {thinning.points_before} registered points pass the cloud writer's "
+            f"{thinning.ceiling}-point ceiling; the written cloud keeps the same share of "
+            f"every frame, {thinning.points_after} points"
         )
     report(f"  {len(points)} registered points from {len(clouds)} frames, in the upright frame")
 
@@ -1430,6 +1513,7 @@ def export_reconstruction(
         points_per_frame_target=points_per_frame_target,
         per_frame_filter=per_frame_filter,
         registration_limitations=tuple(registration.limitations),
+        thinning=thinning,
     )
     mesh_provenance = MeshProvenance(
         cloud=cloud_provenance,
@@ -1543,6 +1627,7 @@ def export_reconstruction(
             cloud=cloud,
             mesh_ply=mesh_ply,
             mesh_obj=mesh_obj,
+            thinning=thinning,
         )
         payload = json.dumps(record, indent=2, allow_nan=False).encode("ascii")
         _write_record(staging / RECORD_NAME, payload)
@@ -1579,6 +1664,7 @@ def export_reconstruction(
         surface=surface,
         integration=integration,
         extraction=extraction,
+        cloud_thinning=thinning,
     )
 
 
@@ -1702,6 +1788,7 @@ def _record(
     cloud: EncodedCloud,
     mesh_ply: MeshExport,
     mesh_obj: MeshExport,
+    thinning: CloudThinning | None = None,
 ) -> dict[str, object]:
     """The JSON document written beside the geometry.
 
@@ -1769,6 +1856,9 @@ def _record(
         # that let these files be written, not a warning beside them.
         "readiness": readiness.as_dict(),
         "point_cloud": cloud_record,
+        # None when every placed point is in the cloud file, which is the
+        # ordinary case; otherwise how many there were and how many it keeps.
+        "point_cloud_thinning": None if thinning is None else thinning.as_dict(),
         "mesh": {
             "method": MESH_METHOD,
             "method_family": str(MeshMethod.TSDF),

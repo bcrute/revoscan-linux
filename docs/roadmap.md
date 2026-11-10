@@ -287,8 +287,8 @@ recorded here even when it is negative.
 | # | Question | Cheapest test | Decides | State |
 | --- | --- | --- | --- | --- |
 | R1 | Noise and return fraction against distance at 10 ms | tilted surface in one capture; sitting for 120 mm | working distance | answered for the recipe: noise flat 140-200 mm (p25 0.025 mm), rising past 200; about 160 mm chosen (2026-11-09). Return fraction and <140 mm moved to Stage 5 |
-| R2 | Is the metric correction valid in range? | cue ball at the chosen range | keep, refit or drop | open |
-| R3 | Does the turntable model hold at range and 10 ms? | capture of at least 2.2 laps (230 s at the current speed) | Stage 2 | open; a 1.3-lap capture came back incoherent on 2026-11-09 |
+| R2 | Is the metric correction valid in range? | cue ball at the chosen range | keep, refit or drop | answered 2026-11-10 (Sitting 2): kept and frozen; the ball reads +0.078% corrected against -0.452% factory at about 165 mm |
+| R3 | Does the turntable model hold at range and 10 ms? | capture of at least 2.2 laps (230 s at the current speed) | Stage 2 | answered 2026-11-10: yes; ten acquisitions of 2.4 turns coherent at 99.6 to 99.9% and in tolerance (a 1.3-lap capture came back incoherent on 2026-11-09, which is why the recipe asks for 2.2 turns or more) |
 | R4 | Do alias phantoms persist in range? | scene statistics; empty background | band and background rule | none in the current setup at 163 mm (2026-11-09); re-check per scene |
 | R5 | How much accuracy does fusion cost? ("fusion inflates, never shrinks") | synthetic, then ball | fusion settings | synthetic answered (2026-11-09): the mesh holds the points within 0.07 mm up to 0.84 mm voxels; at 1.05 (the whole chassis in one field) short faces alias by up to 0.33 mm, so a finer field for large parts is a Stage 4 item (done 2026-11-09: the export and the window fuse such parts in blocks at 0.45 mm); random 0.5 degree pose error inflates the ball 0.07 mm. Real ball: Sitting 2 |
 | R6 | Does a 10 ms frame time (about 9 fps; exposure alone leaves 4.6) cost anything in noise, and does it improve hand-held tracking? | live turntable A/B; then a hand-held sitting | Stage 1 recipe, Stage 3 | step 1 passed (2026-11-09): no cost, recipe takes it; step 2a passed on replay (every frame may be offered; mid-turn drift grows as a random walk, 5.5 degrees at stride 1 against 3.7 at 2); step 2b hand-held open (Stage 3) |
@@ -326,8 +326,8 @@ works on defaults that can be undone.
 | Sitting | Needed | Default if unanswered |
 | --- | --- | --- |
 | 1. Done 2026-11-09 | Merge approved. Chassis about 610 x 150 mm, steel and aluminium. Bars accepted (5 of 5 turntable, 8 of 10 hand-held). Chalk spray on the chassis approved. The USB stays on the powered hub. Picking the chassis dimensions to score is still to come. | score length, width and the hole patterns the agent proposes at Stage 6 |
-| 2. Stage 1 to 2 | Ready: [sitting-2.md](sitting-2.md). About an hour beside the turntable, mostly waiting: six ball acquisitions (the first is R2's) and five of the target, lifted and replaced on the script's prompt | Stage 2 waits; agent works Stage 3 replay and simulation |
-| 3. Stage 3 | About ten hand-held captures: [sitting-3.md](sitting-3.md), drafted 2026-11-09, ready once Stage 2 passes; its first capture checks the window runs at 9 fps | Stage 3 waits; agent works replay and Stage 4 simulation |
+| 2. Done 2026-11-10 | [sitting-2.md](sitting-2.md): the ball and target acquisitions, the moved-subject capture, and the truck bed at the owner's request. Stage 2's exit is met | none |
+| 3. Stage 3 | About ten hand-held captures: [sitting-3.md](sitting-3.md), drafted 2026-11-09, Stage 2 passed 2026-11-10, so it is ready when the replay count below is read; its first capture checks the window runs at 9 fps | Stage 3 waits; agent works replay and Stage 4 simulation |
 | 4. Stage 4 | Offer or print a detailed test part; caliper its dimensions; hand-held captures | simulation only |
 | 5. Stage 5 | Coat and measure a spare metal part | Stage 5 waits |
 | 6. Stage 6 | The chassis, and the CAD import | none |
@@ -1218,3 +1218,306 @@ settled is not called settled. `TurntableRegistration.settled`, with a test.
   specks around it. No dimension of the bed has been checked against a
   caliper. Mesh, record, poses and preview:
   `/home/ben/scans/diagnostics/20261110-truck-bed/fleet/bed-01-mesh/`.
+- 2026-11-10, the first of the two missing checks, written before its code.
+  Rule: a turntable fit is refused as a turntable fit
+  (`TurntableUnusable`, so every caller hands the capture to the
+  frame-by-frame chain, as it already does for a seed that finds no circle)
+  when its own card shows frames 60 degrees apart landing more than 0.75 mm
+  apart (median point-to-plane distance, the card's existing measure). Basis:
+  every turntable fit logged under `/home/ben/scans` was read. Sound fits
+  (today's ten, the bed at full rate, the two controls, the September
+  captures): 0.06 to 0.23 mm at 60 degrees. Fits known to be wrong (the bed
+  at half rate, the wrong band, every sixteenth frame, the two-ball run
+  `ball-04`): 2.43 to 2.58. The limit is the geometric mean of 0.23 and 2.43.
+  The 90 degree lag is not used: sound target fits read up to 0.54 there at
+  47% overlap, so it separates less. Whether the rounds settled is not used
+  either: four September fits did not settle and were sound (0.22-0.23).
+  The 60 degree lag is where a one-axis model is not right by construction,
+  which the one-turn lag is. Pass: (1) by the recorded cards, none of the
+  sound fits above is refused (arithmetic on numbers already on disk, no
+  re-run); (2) the wrong-band replay no longer writes a mesh from the
+  turntable model: it is refused, or the chain's result is refused, or the
+  chain writes a mesh that the preview shows to be sound; (3) the turntable,
+  coherence and export tests pass on the fleet with a new test of the rule.
+  A smear published by the chain instead is a fail of (2) and goes to the
+  second check.
+- 2026-11-10, the second missing check, written before its code. The
+  coherence check asks whether frames with the same image got the same pose;
+  the converse is not asked anywhere: whether frames given the same pose hold
+  the same image. A subject moved part-way, or a surface fused twice, breaks
+  the second and not the first (the image never repeats, so the first has
+  nothing to say and reports "not checkable"). Rule, inside
+  `check_coherence` so that every caller gets it: for 25 frames spread over
+  the sweep, the later frame whose pose has left (more than 30 degrees of
+  rotation away) and come back nearest (within 5 degrees) is projected into
+  the sampled frame exactly as an image-matched revisit is, and judged by
+  the same line with no new number: the weakest pair needs 75% of its points
+  within 1.5 mm. A failure refuses publication as an incoherent registration
+  does. A sweep where no pose comes back is not judged by it. Captures
+  scanned in pieces are left out for now (frames of different pieces share
+  the object and not the table under it). Pass: (1) the moved-subject replay
+  is refused; (2) the sound replays (`target-02` at every other and every
+  eighth frame) and the bed at full rate are not, and the ten Stage 2
+  captures are not when re-checked from their recorded poses; (3) the
+  coherence, turntable, export, CLI and window reconstruct tests pass on the
+  fleet with new tests of the rule. If (1) fails because the share of
+  disagreeing points is under a quarter (the table agrees, the part does
+  not), the rule as written is not enough and that is reported, not tuned.
+- 2026-11-10, the period finder's first-revisit rule, written before its
+  code. Fault: `image_period` takes, for each sampled frame, the best match
+  among ALL later frames. A sweep of more than two turns holds two revisits
+  of an early frame, and the second can match better than the first: on the
+  bed at every other frame the turn is 462.5 frames, so the one-turn match is
+  half a frame off and the two-turn match (925) is exact, and the finder read
+  two turns for one (refused INCOHERENT, the capture was sound). Survey
+  before the rule, on 17 sequences (the ten Stage 2 captures, `ball-01`,
+  `ball-04`, the bed at full rate and every other frame, `target-02` at
+  every 2nd, 8th and 16th frame), eight sampled frames each, the match score
+  at every lag: scores dip below the neighbour's only at whole turns (one
+  to three frames wide), with no dip anywhere else, the rectangular target's
+  half turn included; at FULL rate the global best is already the two-turn
+  match for one or two samples of eight in eleven of thirteen captures, so the
+  frozen recipe was passing on the median alone. Rule: for each sampled
+  frame, the first later frame (at least the minimum lag away) that matches
+  better than the frame's own neighbour starts the revisit, and the best
+  match within the minimum lag after it is the revisit; a sample with no
+  such frame keeps its global best and stays not credible, as now. No new
+  number. Pass: (1) on the survey's 17 sequences the rule's pick is the
+  one-turn dip for at least seven samples of eight, and the bed at every
+  other frame reads 462 or 463 (the survey applied the rule as it scored,
+  so this one was read before it was written: it is the basis, and the
+  lines that follow are the test); (2) the bed at every other frame, through
+  the headless tool on the fleet, is no longer refused and registers
+  coherently, and `target-02` at every other frame still does; (3) the
+  period the new rule reads on each of the ten Stage 2 captures is within
+  two frames of the one recorded in its reconstruct log, so their seeds do
+  not move; (4) new tests at a half-integer period and at three turns pass
+  on the fleet with the coherence and turntable tests.
+- 2026-11-10, the export's cloud ceiling, written before its code. Fault:
+  the export writes the placed registration clouds as one point cloud and
+  refuses past the writer's 2,048,000 points. At about 2000 points a frame
+  that is about 1000 frames, so the window cannot export a capture taken
+  under the frozen recipe (2300 frames) whenever the subject fills the
+  picture (the bed, 1950 frames: 3,866,451 points, refused). The headless
+  tool got an opt-in flag for it on the fleet; the window has nothing. Rule,
+  in `export_reconstruction` so that every caller gets it: when the placed
+  points pass the ceiling, the WRITTEN cloud keeps every n-th point of each
+  frame, the same share of every frame, down to the ceiling. Nothing else
+  changes: the extent, the readiness gates and the fusion read the full
+  clouds and the full frames, as now. The cloud file's own provenance and
+  the record say what was thinned, from how many points to how many. The
+  ceiling itself is not raised. The tool's flag goes. Pass: (1) the bed at
+  full rate (1950 frames) exports through the headless tool with no flag,
+  ready, with a cloud of at most 2,048,000 points and a record that names
+  the thinning; (2) a capture under the ceiling is written exactly as
+  before: the existing export tests pass with one change, the test that
+  asserted the refusal; (3) by a new test, an export thinned by a lowered
+  ceiling has the same mesh, vertex for vertex, as the same export
+  unthinned; (4) the export, tool and window export tests pass on the fleet.
+- 2026-11-10, the joint solve's angle limit, written before its change.
+  Fault: `converged` on a turntable fit is false for every real capture,
+  sound or not, so it says nothing. The joint solve calls itself converged
+  when a step at the last gate moves no angle by more than 0.0001 degrees
+  and the centre by no more than 0.001 mm; those were set on synthetic
+  sweeps, whose steps shrink six to eight times each. Every joint solve
+  logged under `/home/ben/scans` with its last step on record was read:
+  the eleven sound fits (the ten Stage 2 captures and the bed at full rate)
+  end with the centre moving 0.0000 to 0.0002 mm (inside its limit) and the
+  angles 0.0003 to 0.0024 degrees (3 to 24 times over theirs), halving each
+  step; the three wrong fits (`ball-04`, the bed at half rate, the wrong
+  band) end at 0.41 to 3.96 degrees and 0.019 to 1.19 mm. Change: the angle
+  limit becomes 0.01 degrees, set by what it moves and not by the gap: 0.01
+  degrees turns a point 60 mm from the axis by 0.010 mm, a twentieth of the
+  0.2 mm tolerance, and with steps halving about as much again is left. It
+  is 4 times the worst sound fit and a fortieth of the best wrong one. The
+  centre limit stays. The limit is only a label: the solve takes all eight
+  steps either way (the early stop is off), so no pose can change. Pass:
+  (1) by the logged last steps, the eleven sound fits read converged and
+  the three wrong ones do not (arithmetic on numbers on disk); (2)
+  `target-02` at every other frame, run on the fleet before and after,
+  returns the same poses to the last digit; (3) the turntable tests pass on
+  the fleet, the test of a start too far out moved from 10 mm (which now
+  settles inside the limit, 0.002 degrees) to 25 mm (3.1 degrees).
+- 2026-11-10, a consequence of the second check, noted before Stage 3 and
+  not measured. The pose-matched check runs on every capture that is not
+  scanned in pieces, so a hand-held pass in one piece gets it too. Hand-held
+  poses are known to drift by millimetres (docs/tracking.md), and a pass that
+  comes back to a view after drifting will now be refused where it used to
+  be published with the surface in it twice. That is the check doing what it
+  is for, but how often it refuses the hand-held captures on disk is unknown,
+  and the owner's rule for hand-held is to drop what cannot be placed and
+  keep the rest, not to refuse the scan. Stage 3 starts by replaying the
+  hand-held captures through it and counting; if it refuses sound-looking
+  passes, the remedy to try first is dropping the frames of the stretch that
+  disagrees, not loosening the line.
+- 2026-11-10, the first check's result: PASS on its three lines. (1) By the
+  recorded cards every sound fit reads 0.06 to 0.23 mm at 60 degrees, under
+  0.75. (2) The wrong-band replay (`target-02`, every other frame, band
+  60-168) on the fleet: the turntable fit is refused ("frames 60 degrees
+  apart (79 frames) land 2.49 mm apart"), the frame-by-frame chain places
+  all 1150 frames, and the coherence check then refuses the chain's result
+  (weakest image-matched pair 3% within 1.5 mm, frames 48 and 523). No mesh
+  is written, where one of 70,629 vertices was. (3) 161 passed, 1 skipped
+  (the turntable, coherence, tool, CLI and window reconstruct and export
+  tests). The run took 997 s, the chain most of it. Evidence:
+  `/home/ben/scans/diagnostics/20261110-stage2/fleet/checks/gate1/`.
+- 2026-11-10, the period rule on the fleet, and what it changes in the
+  bad-capture record. Pass line (2), first half: the bed at every other frame
+  (1150 frames) is no longer refused. Period 463, turntable model settled in
+  2 rounds, coherent (weakest image-matched pair 99.8%, weakest pose-matched
+  pair 99.8% of 15), 60 degrees 0.18 mm, mesh 243,535 vertices, ribs and
+  arches sharp in the preview. Its placed clouds held 2,269,384 points and
+  the export thinned the written cloud to 2,047,406 by itself, which is the
+  cloud-ceiling change working with no flag. 163 passed, 1 skipped (the
+  turntable, coherence, tool and export tests with the new ones). Pass lines
+  (1) and (3) were read locally: the ten Stage 2 captures read within one
+  frame of their recorded periods (`checks/period-recheck-new-rule.txt`).
+  Not expected: `target-02` at every sixteenth frame, which the bad-capture
+  record above calls refused, now registers (period 59 where the old finder
+  read 119, two turns for one), is coherent (99.1%, pose-matched 99.3%),
+  reads 0.10 mm at 60 degrees and writes a sound-looking mesh (151,194
+  vertices, `checks/fix-c/preview-x16.png`). So that refusal was the period
+  finder's fault and not the speed, and the 2.43 mm quoted for it in the
+  first check's basis was a fit at half the true rate: a wrong fit, as the
+  basis used it, but wrong for that reason. By the exception written in the
+  bad-capture line, 6.1 degrees a frame is then not too fast either, and the
+  replay is repeated, written here before it is run: `target-02` at every
+  32nd frame (72 frames, 12 degrees a frame) and every 64th (36 frames, 24
+  degrees, under the period finder's 20-frame minimum lag, so no turntable
+  model is expected). Pass for each, as the line has it: refused, or a mesh
+  with the fault named, or sound. Sound is judged this time by numbers and
+  not by a preview alone: against the full-rate poses of the same frames
+  (`target-02/poses.json`), both taken relative to their first frame, a
+  point 170 mm in front of the camera lands within 0.5 mm at the median and
+  1.5 mm at the worst (the coherence check's own tolerance). The every
+  sixteenth and every eighth replays are held to the same numbers.
+  Evidence: `/home/ben/scans/diagnostics/20261110-stage2/fleet/checks/fix-c/`.
+- 2026-11-10, the cloud ceiling's result: PASS on its four lines, and two
+  lines of other changes read from the same run. The bed at full rate (1950
+  frames) through the headless tool with no flag, on the tree with all five
+  changes: exported, ready, the written cloud 2,047,034 points of 3,866,451
+  placed, the record's `point_cloud_thinning` and the cloud's own provenance
+  both saying so. The mesh is the earlier one line for line (247,961
+  vertices, 473,136 faces; the two OBJ files differ only in the header
+  comment that now names the thinning), and all 1950 poses equal the earlier
+  run's to the last digit, so neither the period rule nor the joint limit
+  moved a pose (the joint limit's line (2), on the bed; `target-02` at every
+  other frame follows). The joint solve now reads "converged at step 7" on
+  it (last step 0.0024 degrees, 0.00004 mm), as it does on the bed at every
+  other frame (0.0017) and `target-02` at every sixteenth (0.0018). The
+  pose-matched check does not refuse it: 13 pairs, the weakest 99.7% (the
+  second check's line (2) for the bed). The bed at every other frame gives
+  the full-rate poses back: a point 170 mm in front of the camera lands
+  0.028 mm away at the median and 0.096 mm at the worst over the 975 frames
+  the two share. Lines (2) to (4): the export, tool and window export tests
+  passed in the run recorded above (163), with the new test that a thinned
+  export has the unthinned mesh vertex for vertex. Evidence:
+  `/home/ben/scans/diagnostics/20261110-truck-bed/fleet/bed-01-full-no-flag/`.
+- 2026-11-10, the faster replays, read against the lines written before
+  them. Against the full-rate poses of the same frames (a point 170 mm in
+  front of the camera; lines: 0.5 mm at the median, 1.5 mm at the worst):
+  every sixteenth frame (6.1 degrees a frame) 0.030 and 0.137 mm, sound;
+  every 32nd (12.1 degrees, 72 frames) 0.033 and 0.125 mm, sound, coherent
+  (99.6% image-matched and pose-matched), 0.11 mm at 60 degrees, mesh
+  143,021 vertices; every 64th (24 degrees, 36 frames) **refused**: the
+  period finder cannot hold a 14.8-frame turn under its 20-frame minimum lag
+  and reads 25, the turntable fit made from that is refused by the first
+  check (2.28 mm at 60 degrees), the chain places 29 frames and drops 7, and
+  the coherence check refuses what it placed (image-matched 0%,
+  pose-matched 5%; its poses are 75 mm from the full-rate ones at the
+  median). So for frame spacing alone the registration holds to 12 degrees a
+  frame and what is past it is refused: (b) of the bad-capture line passes,
+  by refusal at 24 degrees and soundness below. A real fast turn adds motion
+  blur, which no replay has. Evidence:
+  `/home/ben/scans/diagnostics/20261110-stage2/fleet/checks/fix-d/`.
+- 2026-11-10, the second check's result: PASS on its three lines. On the
+  fleet, through the headless tool with both checks in the tree: (1) the
+  moved-subject replay is **refused**. No period, so no turntable model; the
+  chain places 1128 of 1150 frames as before; the image-matched check has
+  nothing to compare, as before; the pose-matched check finds 14 pairs and
+  the weakest holds 13% of its points within 1.5 mm (frames 235 and 722,
+  median offset 5.85 mm). The refusal says "Frames that were given the same
+  pose hold depth images that disagree" and "The subject moved during the
+  capture, or the registration put two views of it in one place", with the
+  advice to capture again without touching the subject or to scan in
+  pieces. No mesh, where one of 310,598 vertices with the part in it twice
+  was. (2) The sound replays are not refused: `target-02` at every other
+  frame (pose-matched weakest 99.7% of 15 pairs) and every eighth (99.8%),
+  the bed at full rate (99.7% of 13, entry above), and the ten Stage 2
+  captures from their recorded poses (99.6 to 100%, 15 pairs each, read
+  locally before the fleet run, `checks/pose_recheck.py`). (3) 165 passed, 1
+  skipped. The wrong-band replay is refused on both counts in the same run
+  (the first check, then image-matched 3% and pose-matched 2% on the
+  chain's result). Against the full-rate poses, every other frame lands
+  0.017 mm at the median and 0.094 at the worst, every eighth 0.020 and
+  0.113. Evidence:
+  `/home/ben/scans/diagnostics/20261110-stage2/fleet/checks/pose-a/`.
+- 2026-11-10, the full suite, once, with the five changes in the tree (the
+  owner's rule: targeted tests while developing, the whole suite when the
+  work is done). On the fleet (heavy, 1903 s): 5560 passed, 45 skipped (the
+  USB nodes, the Tk display and fixtures the guest does not have), ruff
+  check and ruff format clean, mypy clean on `src`. Nothing failed, so
+  nothing was fixed after it. Evidence:
+  `/home/ben/scans/diagnostics/20261110-stage2/fleet/checks/full-suite.log`
+  and `full-suite.receipt.json` beside it.
+- 2026-11-10, Stage 3's first count, written before it is run (it is run
+  only once Stage 2 is recorded as met). What: the 51 saved application
+  captures of the 2026-09-24 replay (12,277 frames; none scanned in pieces),
+  each through the window's registration (the turntable model, else the
+  frame-by-frame chain) and both coherence checks, with the 60-300 band they
+  were captured under, on the fleet, with no export. Every one of them is
+  outside the range and at 20 ms, so this is a count of what the new check
+  does to them and **nothing is tuned on it**. Counted per capture: turntable
+  or chain, frames placed and dropped, the image-matched verdict, the
+  pose-matched verdict with its pairs. New refusals are captures the
+  pose-matched check refuses and the image-matched check does not (those are
+  the ones the window used to publish, readiness allowing). Recorded per
+  pose-matched pair, for telling a real refusal from a false one: how far
+  apart the two cameras stand in the model (the check pairs frames by
+  rotation alone, within 5 degrees; on a turntable the same rotation is the
+  same place, in the hand it need not be), the rotation between them, and
+  the share within 1.5 mm. What each outcome means, fixed now:
+  (1) no new refusals: the check stays as it is for a hand-held pass in one
+  piece; (2) new refusals whose refused pairs have the cameras in the same
+  place: the surface really is in the model twice by more than 1.5 mm, the
+  refusal is right, and the work is Stage 3's first item (drift of accepted
+  poses) with the owner's rule as the remedy, dropping the stretch that
+  disagrees and keeping the rest; (3) new refusals whose refused pairs have
+  the cameras standing apart while pairs with the cameras together agree:
+  the pair rule is comparing views that are not the same view (one hides
+  from the other what it sees past an edge), and it gets a position
+  condition, set from geometry and not from this bank, written down with its
+  own lines first, one of which is that no turntable result recorded above
+  changes. No outcome loosens the 1.5 mm / 75% line.
+- 2026-11-10, the last two open lines, and the bad captures once more on the
+  final tree (all five changes; fleet, heavy, 2753 s). `target-02` at every
+  other frame: registered by the turntable model (period 475, 3 rounds),
+  coherent (image-matched 99.8% of 25 pairs, pose-matched 99.7% of 15),
+  exported (170,161 vertices, the cloud thinned 2,373,869 to 2,047,440), so
+  the period rule's line (2) holds on it as on the bed. Its 1150 poses equal
+  the run before the joint limit changed to the last digit (1150 of 1150
+  entries identical, as are the 288 of every eighth frame), and the solve
+  now reads "converged at step 7" (last step 0.0012 degrees): the joint
+  limit's line (2). **Both PASS; all five changes have met every line
+  written for them.** The moved subject is refused (pose-matched, 13% in the
+  weakest of 14 pairs, frames 235 and 722), the wrong band is refused (the
+  first check at 2.49 mm, then both coherence checks on the chain's result,
+  3% and 2%), every eighth frame is exported coherent. Evidence:
+  `/home/ben/scans/diagnostics/20261110-stage2/fleet/checks/fix-a/`.
+- 2026-11-10, **Stage 2's exit is met.** No pass line was changed. On all ten
+  acquisitions (five of the ball, five of the target, lifted and replaced):
+  every dimension in tolerance (ball 57.278 to 57.336 against 57.265 within
+  0.372; target X 91.673 to 91.843 against 91.77 within 0.475, Y 81.695 to
+  81.811 against 81.74 within 0.445); the spread across each five inside
+  half the tolerance; registration coherent by the image period (99.6 to
+  99.9%) and, since today, by the pose-matched check as well (99.6 to
+  100%); the readiness verdict agreeing with the score. The deliberately bad
+  captures: wrong band refused; subject moved refused; too fast refused at
+  24 degrees a frame and sound by numbers at 3, 6, 12 degrees a frame
+  (0.02 to 0.03 mm at the median from the full-rate poses). Two of the
+  three came out as a mesh with no warning when first replayed; that was the
+  failure the line exists to find, and the two checks, the period rule, the
+  cloud ceiling and the joint limit above are what it cost. What the line
+  does not cover: every "too fast" is a replay with frames left out, so
+  motion blur at a real fast turn is untested, and the bad captures are one
+  of each. Stage 3 may start.

@@ -3483,6 +3483,9 @@ def _cmd_reconstruct(args: argparse.Namespace) -> int:
         intrinsics=intrinsics,
         depth_scale=depth_scale,
         depth_band=band,
+        # Pieces share the object and not the table under it, so two of their
+        # frames can rightly hold one pose and different images.
+        pose_matched=not in_pieces,
     )
     if not args.json:
         print(f"coherence: {coherence.statement()}", flush=True)

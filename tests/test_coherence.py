@@ -76,6 +76,43 @@ def test_a_sweep_that_comes_back_around_has_its_period_read_from_the_images(swee
         assert sample.match < 0.05
 
 
+#: Distinct views in two turns of the off-step sweep: 16.5 frames a turn.
+OFF_STEP = 33
+
+
+@pytest.fixture(scope="module")
+def off_step_views() -> list[bytes]:
+    """Thirty-three views round one turn; every second one is a 16.5-frame turn.
+
+    A sweep that steps through them two at a time comes back to within half a
+    step of a view after one turn and exactly onto it after two - a real
+    turntable's case whenever the turn is not a whole number of frames.
+    """
+    shapes: list[Shape] = [
+        Box(half_extents=(20.0, 10.0, 12.0), pose=Rigid.of(IDENTITY, (60.0, 8.0, 175.0))),
+        Sphere(centre=(35.0, -6.0, 185.0), radius=12.0),
+    ]
+    frames, _ = turntable_sweep(shapes, frames=OFF_STEP, axis=AXIS, through=THROUGH)
+    return [frame.raw for frame in frames]
+
+
+@pytest.mark.parametrize("count", [40, 56], ids=["past two turns", "past three turns"])
+def test_the_period_is_the_first_revisit_though_a_later_turn_matches_better(off_step_views, count):
+    raws = [off_step_views[(2 * index) % OFF_STEP] for index in range(count)]
+    # The two-turn match is the same image, so it is the best match there is
+    # for every sampled frame that can reach it ...
+    assert raws[0] == raws[OFF_STEP]
+    estimate = image_period(raws, depth_scale=DEPTH_SCALE_METRES, min_lag=8)
+    assert estimate is not None
+    # ... and the period is still one turn, read from every sample.
+    assert estimate.period in (16, 17)
+    assert len(estimate.samples) == 5
+    for sample in estimate.samples:
+        assert sample.credible
+        assert sample.lag in (16, 17)
+        assert sample.best_frame == sample.frame + sample.lag
+
+
 def test_consistent_poses_agree_across_one_period(sweep):
     raws, poses = sweep
     report = period_agreement(
@@ -221,6 +258,89 @@ def test_a_sweep_under_one_turn_has_no_period_and_is_not_checkable(sweep):
     assert report.agreement is None
     assert "not checkable" in report.statement()
     assert report.as_dict()["coherent"] is None
+
+
+def _moved(sweep: tuple[list[bytes], list[Rigid]], by: float) -> list[bytes]:
+    """The sweep with the subject lifted and put back ``by`` mm nearer after the first turn."""
+    raws, _ = sweep
+    shapes: list[Shape] = [
+        Box(half_extents=(20.0, 10.0, 12.0), pose=Rigid.of(IDENTITY, (60.0, 8.0, 175.0 - by))),
+        Sphere(centre=(35.0, -6.0, 185.0 - by), radius=12.0),
+    ]
+    frames, _ = turntable_sweep(shapes, frames=TURN, axis=AXIS, through=THROUGH)
+    return raws[:TURN] + [frame.raw for frame in frames[:EXTRA]]
+
+
+def test_poses_that_leave_and_come_back_are_paired_and_neighbours_are_not(sweep):
+    _, poses = sweep
+    # 22.5 degrees a frame: two frames on the view has left, sixteen on it is back.
+    assert coherence.pose_revisits(poses) == [(k, k + TURN) for k in range(EXTRA)]
+    # Under one turn nothing comes back, and frames that never left do not count.
+    assert coherence.pose_revisits(poses[: TURN - 4]) == []
+    assert coherence.pose_revisits([Rigid.identity() for _ in range(30)]) == []
+
+
+def test_frames_given_the_same_pose_and_holding_the_same_image_agree(sweep):
+    raws, poses = sweep
+    report = coherence.pose_agreement(
+        raws, poses, intrinsics=FACTORY_INTRINSICS, depth_scale=DEPTH_SCALE_METRES, depth_band=BAND
+    )
+    assert report.pair_selection == "pose_match"
+    assert len(report.pairs) == EXTRA
+    assert report.agreement is not None and report.agreement > 0.95
+    assert report.coherent is True
+    assert report.statement().startswith("frames given the same pose hold the same image")
+
+
+def test_a_subject_moved_part_way_is_incoherent_though_no_image_repeats(sweep):
+    _, poses = sweep
+    raws = _moved(sweep, 8.0)
+    # The image-matched check has nothing to compare: the moved subject never
+    # shows the first turn's image again.
+    blind = check_coherence(
+        raws,
+        poses,
+        intrinsics=FACTORY_INTRINSICS,
+        depth_scale=DEPTH_SCALE_METRES,
+        depth_band=BAND,
+        pose_matched=False,
+    )
+    assert blind.coherent is None
+    assert blind.pose_matched is None
+    assert blind.as_dict()["pose_matched"] is None
+
+    report = check_coherence(
+        raws, poses, intrinsics=FACTORY_INTRINSICS, depth_scale=DEPTH_SCALE_METRES, depth_band=BAND
+    )
+    assert report.coherent is False
+    assert report.pose_matched is not None
+    assert report.pose_matched.agreement is not None and report.pose_matched.agreement < 0.5
+    assert report.statement().startswith(
+        "INCOHERENT: frames given the same pose hold different images"
+    )
+    text = report.refusal_text()
+    assert text.startswith("RECONSTRUCTION REFUSED. Frames that were given the same pose")
+    assert coherence.MOVED_ADVICE in text
+    assert coherence.INCOHERENT_ADVICE not in text
+    saved = report.as_dict()
+    assert saved["coherent"] is False
+    converse = saved["pose_matched"]
+    assert isinstance(converse, dict)
+    assert converse["pair_selection"] == "pose_match"
+    assert converse["coherent"] is False
+
+
+def test_pose_matched_pairs_that_agree_do_not_make_an_unchecked_sweep_coherent(sweep):
+    raws, poses = sweep
+    report = check_coherence(
+        raws, poses, intrinsics=FACTORY_INTRINSICS, depth_scale=DEPTH_SCALE_METRES, depth_band=BAND
+    )
+    if report.period is not None:
+        pytest.skip("this synthetic sweep's period was found at the default minimum lag")
+    assert report.pose_matched is not None and report.pose_matched.coherent is True
+    assert report.coherent is None
+    assert "not checkable" in report.statement()
+    assert "frames given the same pose hold the same image too" in report.statement()
 
 
 def test_frames_and_poses_that_do_not_pair_are_refused(sweep):

@@ -132,46 +132,37 @@ def test_a_registered_capture_is_exported_into_a_new_folder_inside_it(
     ]
 
 
-def test_clouds_past_the_writers_ceiling_are_refused_unless_thinning_is_asked_for(
+def test_clouds_past_the_writers_ceiling_are_thinned_by_the_export_and_the_summary_says_so(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, sphere_raw: bytes
 ) -> None:
+    import functools
+
     tool = _tool()
     _stand_in(tool, monkeypatch)
     capture = _capture(tmp_path / "capture", sphere_raw)
     summary_path = tmp_path / "summary.json"
     assert tool.main([str(capture), str(summary_path)]) == 0
-    placed = json.loads(summary_path.read_text())["export"]["points"]
+    whole = json.loads(summary_path.read_text())
+    assert "cloud_thinned" not in whole
+    placed = whole["export"]["points"]
     ceiling = placed // 2
-    monkeypatch.setattr(tool, "CLOUD_CEILING", ceiling)
+    # The writer's ceiling is the export's own; lowering it there is the same
+    # arithmetic a capture past the real one meets.
+    monkeypatch.setattr(
+        tool,
+        "export_reconstruction",
+        functools.partial(tool.export_reconstruction, max_points=ceiling),
+    )
 
-    code = tool.main([str(capture), str(summary_path), "--thin-cloud-to-fit"])
+    code = tool.main([str(capture), str(summary_path)])
 
     summary = json.loads(summary_path.read_text())
     assert code == 0, summary
     assert summary["cloud_thinned"]["points_before"] == placed
     assert ceiling - VIEWS <= summary["cloud_thinned"]["points_after"] <= ceiling
     assert summary["export"]["points"] == summary["cloud_thinned"]["points_after"]
-    assert summary["export"]["vertices"] > 0
-
-
-def test_clouds_that_fit_are_left_alone_when_thinning_is_asked_for() -> None:
-    tool = _tool()
-    clouds = [[(float(index), 0.0, 0.0) for index in range(10)] for _ in range(3)]
-
-    kept, account = tool.thin_to_fit(clouds, 30)
-    assert account is None
-    assert kept == clouds
-
-    kept, account = tool.thin_to_fit(clouds, 15)
-    assert account == {"ceiling": 15, "points_before": 30, "points_after": 15}
-    assert [len(cloud) for cloud in kept] == [5, 5, 5]
-    assert kept[0] == [
-        (0.0, 0.0, 0.0),
-        (2.0, 0.0, 0.0),
-        (4.0, 0.0, 0.0),
-        (6.0, 0.0, 0.0),
-        (8.0, 0.0, 0.0),
-    ]
+    assert summary["export"]["vertices"] == whole["export"]["vertices"]
+    assert summary["export"]["faces"] == whole["export"]["faces"]
 
 
 def test_an_incoherent_registration_exports_nothing_and_says_what_refused_it(

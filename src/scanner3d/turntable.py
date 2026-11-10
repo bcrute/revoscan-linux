@@ -155,6 +155,18 @@ MIN_PAIRS: Final = 8
 #: Gate, in millimetres, for the agreement report's nearest-neighbour search.
 AGREEMENT_GATE_MM: Final = 6.0
 
+#: Frames PAIR_DEGREES apart may land this far apart (median point-to-plane
+#: distance, the report card's measure) before the fit is refused. Every
+#: turntable fit logged up to 2026-11-10 was read: the sound ones land 0.06 to
+#: 0.23 mm apart there and the ones known to be wrong 2.43 to 2.58 (a period
+#: taken as two turns, a depth band cutting the subject in half, 6 degrees a
+#: frame, a second ball half out of view). This is the geometric mean of 0.23
+#: and 2.43. The lag one turn apart cannot stand in for it: a one-axis model
+#: gives those frames the same pose whatever its axis, so they agree on a
+#: wrong fit too (2026-11-10: 0.06 mm, and 96% on the coherence check, under
+#: an axis fitted along the line of sight).
+PAIR_AGREEMENT_LIMIT_MM: Final = 0.75
+
 #: Frames a seed chain aligns: about a quarter turn, never fewer than this.
 MIN_CHAIN: Final = 12
 
@@ -204,7 +216,18 @@ JOINT_GATES_MM: Final = (2.0, 1.5, 1.0, 1.0, 0.8, 0.8, 0.8, 0.8)
 #: residual is not the test: it is flat from the third step, while the angles
 #: and the centre - the weakly determined directions this stage exists to
 #: measure - are still moving.
-JOINT_STOP_DEGREES: Final = 1e-4
+#:
+#: The angle limit was 1e-4 degrees, from those synthetic sweeps, until
+#: 2026-11-10. Real captures only halve their steps: the eleven sound fits on
+#: record ended at 0.0003 to 0.0024 degrees (the centre at 0.0000 to 0.0002 mm)
+#: and every one was called out of steps, exactly as the three wrong fits on
+#: record were (0.41 to 3.96 degrees, 0.019 to 1.19 mm), so the label said
+#: nothing. 0.01 degrees is set by what it moves: a point 60 mm from the axis
+#: by 0.010 mm, a twentieth of the 0.2 mm tolerance, with about as much again
+#: left at halving steps. It is 4 times the worst sound fit and a fortieth of
+#: the best wrong one. A label only, while JOINT_EARLY_STOP is off: every step
+#: is taken either way.
+JOINT_STOP_DEGREES: Final = 1e-2
 JOINT_STOP_MM: Final = 1e-3
 
 #: Whether the solve ends at its first converged step. Off, as it has always
@@ -780,6 +803,26 @@ def frame_angles(times: Sequence[float] | None, frames: int) -> tuple[float, ...
 def detect_period(raws: Sequence[bytes], *, depth_scale: float) -> PeriodEstimate | None:
     """The image period of a capture, or None when its frames never repeat."""
     return image_period(raws, depth_scale=depth_scale)
+
+
+def pair_lag_fault(agreement: Sequence[LagAgreement], rate: float) -> str | None:
+    """Why a fit's own card refuses it, or None: frames PAIR_DEGREES apart must land together.
+
+    Read off the card of the poses about to be returned. A card without that
+    lag, or with no overlap there to measure, is not judged.
+    """
+    lag = max(2, round(PAIR_DEGREES / abs(rate)))
+    for entry in agreement:
+        if entry.lag != lag or entry.median_mm is None:
+            continue
+        if entry.median_mm > PAIR_AGREEMENT_LIMIT_MM:
+            return (
+                f"frames {PAIR_DEGREES:.0f} degrees apart ({lag} frames) land "
+                f"{entry.median_mm:.2f} mm apart under the fitted model, past the "
+                f"{PAIR_AGREEMENT_LIMIT_MM} mm a sound fit stays inside (0.06 to 0.23 measured); "
+                "the axis, the centre or the rate is wrong, whatever frames one turn apart say"
+            )
+    return None
 
 
 # --- the fit ----------------------------------------------------------------------
@@ -1986,7 +2029,8 @@ def register_turntable(
 
     Raises :class:`TurntableUnusable` when the frames repeat but too few pairs
     align, or the seed chain finds no circle: the frames are then not a rigid
-    object on a turntable, or overlap on one flat panel only.
+    object on a turntable, or overlap on one flat panel only. It is raised as
+    well when the finished fit's own card refuses it (:func:`pair_lag_fault`).
     """
 
     def report(message: str) -> None:
@@ -2062,6 +2106,10 @@ def register_turntable(
             f"  frames {entry.lag} apart: overlap {entry.overlap:.2f}, median "
             + (f"{entry.median_mm:.2f} mm" if entry.median_mm is not None else "n/a")
         )
+    fault = pair_lag_fault(agreement, model.rate)
+    if fault is not None:
+        report(f"  refused as a turntable fit: {fault}")
+        raise TurntableUnusable(fault)
     return TurntableRegistration(
         poses=tuple(model.pose(k) for k in range(frames)),
         axis=model.axis,

@@ -28,8 +28,8 @@ not the goal). The parts are mostly metal.
 
 | Criterion | Evidence | Status |
 | --- | --- | --- |
-| Dimensions | Three 2026-09-10 turns of the printed platform under the 2026-09-24 joint refinement read +0.10 to +0.24 mm against 91.77 / 81.74 mm calipers, inside both limits. The fused full-turn cue ball reads 57.174 mm against 57.265 (-0.16%). All three turns are one stream and the platform rests on one caliper reading per wall. | Passing on reanalysis; fresh acquisitions owed |
-| Repeatability | No independent acquisitions under the current registration; no second component. | Not met |
+| Dimensions | 2026-11-10, Stage 2, under the frozen recipe: five acquisitions of the printed platform read X -0.097 to +0.073 mm and Y -0.045 to +0.071 mm against 91.77 / 81.74 mm calipers (limits 0.475 / 0.445); five of the cue ball read +0.013 to +0.071 mm against 57.265 (limit 0.372). The platform still rests on one caliper reading per wall. | Passing on fresh acquisitions of two easy shapes, on the turntable |
+| Repeatability | The same ten: each object lifted off and put back between runs. Spread 0.170 mm (X) and 0.116 mm (Y) on the platform, 0.058 mm on the ball, each inside half its tolerance. Both platform widths rise from the first run to the fifth, inside the spread, cause not established (warm-up suspected). Nothing hand-held, no chassis part. | Met on the turntable for two easy shapes |
 | Geometry | About 95% of CAD points observed on the platform; pocket floor visibility depends on pose and exposure. Nothing scanned on a real chassis part. | Not qualified |
 | Workflow | Capture, reconstruct and export run from the application; `scanner3d sweep --exposure-ms` sets exposure in-stream. No capture-to-CAD delivery has been made with the current registration. | Partially demonstrated |
 
@@ -114,7 +114,7 @@ blamed on the sensor turned out to be registration.
 ## Next steps, in order
 
 The plan with stages and exit criteria is [roadmap.md](roadmap.md), and its
-status log is the running record. In brief, as of 2026-11-09:
+status log is the running record. In brief, as of 2026-11-10:
 
 1. Done: Stage 0 (the application runs the in-range code) and the Stage 1
    measurements. The scanner sits at about 172 mm pooled over a turn of the
@@ -122,13 +122,27 @@ status log is the running record. In brief, as of 2026-11-09:
    10 ms frame time gives 9.04 fps at no measured cost. The recipe is frozen in
    [capture-guide.md](capture-guide.md) and the instrument report heads
    [metric-accuracy.md](metric-accuracy.md).
-2. Next, with the owner: Sitting 2 ([sitting-2.md](sitting-2.md)), about an
-   hour of lifting and replacing the cue ball and the target on the turntable.
-   The first ball acquisition decides the metric correction (R2); the other ten
-   are Stage 2's consistency test.
-3. Then hand-held (Stage 3) at 9 fps, after replay checks of the speed readout
-   and the tracker at the higher rate, a detailed printed part (Stage 4), chalk
-   on metal (Stage 5), and the chassis (Stage 6).
+2. Done 2026-11-10: Sitting 2 ([sitting-2.md](sitting-2.md)). The metric
+   correction is kept (R2: +0.078% corrected against -0.452% factory on the
+   ball at about 165 mm). The ten Stage 2 acquisitions pass the size, spread
+   and coherence lines (scorecard above).
+   The bad-capture line found two captures that used to come out as a mesh
+   with no warning, and both are now refused: a wrong depth band (the
+   turntable fit is refused at 60 degrees, 2.49 mm against 0.75, and the
+   chain's result is refused as incoherent) and a subject moved part way
+   (frames given the same pose hold depth images that disagree; the message
+   names the fault). Frame spacing alone holds to 12 degrees a frame on
+   replay and 24 degrees is refused; no replay has motion blur. The checks,
+   their written lines and results are in the roadmap's status log.
+   Outside the stages, the owner's 1/18 truck bed registers at full rate and
+   has a mesh (`/home/ben/scans/diagnostics/20261110-truck-bed/fleet/`); no
+   bed dimension is checked against calipers yet.
+3. Then hand-held (Stage 3) at 9 fps. It starts by replaying the hand-held
+   captures through the pose-matched check and counting what it refuses
+   (the check is off for scans in pieces until it knows about pieces), then
+   replay checks of the speed readout and the tracker at the higher rate.
+   After it: a detailed printed part (Stage 4), chalk on metal (Stage 5),
+   and the chassis (Stage 6).
 
 ## Housekeeping
 

@@ -8499,6 +8499,9 @@ class ScannerWindow(QMainWindow):
                 intrinsics=intrinsics,
                 depth_scale=depth_scale,
                 depth_band=band,
+                # Pieces share the object and not the table under it, so two
+                # of their frames can rightly hold one pose and different images.
+                pose_matched=not in_pieces,
             )
             report_progress(f"coherence: {coherence.statement()}")
             # Readiness judges the poses against themselves and has passed a

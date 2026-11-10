@@ -15,17 +15,11 @@ order with the window's own settings:
 A capture scanned in pieces is not handled here (the window is, for that).
 
     .venv/bin/python tools/headless_export.py CAPTURE SUMMARY.json \
-        [--depth-band 60 250] [--poses-out POSES.json] [--workers N] \
-        [--thin-cloud-to-fit]
+        [--depth-band 60 250] [--poses-out POSES.json] [--workers N]
 
-One thing the window does not do, and only when asked: the export writes the
-placed registration clouds as one point cloud, and its writer stops at
-2,048,000 points. A subject that fills the picture keeps about 2000 points a
-frame, so about 1030 frames of it are refused (2026-11-10, the truck bed: 1950
-frames, 3,866,451 points). ``--thin-cloud-to-fit`` then keeps every n-th point
-of each placed cloud, after registration and the coherence check and for the
-export only. The mesh is fused from the full frames either way; the summary
-and the export's own record say what was thinned.
+Placed clouds past the cloud writer's 2,048,000 points are written thinned by
+the export itself, for the window as for this tool; the summary repeats the
+export's account of it (``cloud_thinned``).
 
 The export lands in a new folder inside CAPTURE, as the window's does. The
 summary names it, with the registration, the coherence statement and the mesh's
@@ -38,7 +32,6 @@ import argparse
 import json
 import sys
 import time
-from collections.abc import Sequence
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -48,13 +41,11 @@ from scanner3d.capture_sequence import read_capture_sequence  # noqa: E402
 from scanner3d.coherence import check_coherence  # noqa: E402
 from scanner3d.compute import AUTO_BACKEND  # noqa: E402
 from scanner3d.errors import ScannerError  # noqa: E402
-from scanner3d.geometry import Point  # noqa: E402
 from scanner3d.metric_correction import (  # noqa: E402
     calibrated_deprojection,
     calibration_source_statement,
 )
 from scanner3d.pipeline import reconstruct_sweep  # noqa: E402
-from scanner3d.pointcloud import MAX_POINTS  # noqa: E402
 from scanner3d.preparation import (  # noqa: E402
     RECONSTRUCT_POINTS,
     DepthBand,
@@ -84,39 +75,8 @@ from scanner3d.turntable import (  # noqa: E402
 WINDOW_BUDGET = 128 * 128 * 128
 
 
-#: The cloud writer's ceiling, the one the export refuses past.
-CLOUD_CEILING = MAX_POINTS
-
-
 def say(message: str) -> None:
     print(message, flush=True)
-
-
-def thin_to_fit(
-    clouds: Sequence[Sequence[Point]], ceiling: int
-) -> tuple[list[Sequence[Point]], dict[str, int] | None]:
-    """The clouds, each thinned by one common share so that together they fit ``ceiling``.
-
-    Every n-th point of each cloud, the same share of every frame, so no frame
-    loses its place in the cloud to another. Clouds that already fit are
-    returned as they are, with None for the account.
-    """
-    total = sum(len(cloud) for cloud in clouds)
-    if total <= ceiling:
-        return list(clouds), None
-    thinned: list[Sequence[Point]] = []
-    for cloud in clouds:
-        keep = len(cloud) * ceiling // total
-        if keep <= 0:
-            thinned.append(cloud[:0])
-            continue
-        step = len(cloud) / keep
-        thinned.append([cloud[int(index * step)] for index in range(keep)])
-    return thinned, {
-        "ceiling": ceiling,
-        "points_before": total,
-        "points_after": sum(len(cloud) for cloud in thinned),
-    }
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -126,11 +86,6 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--depth-band", type=float, nargs=2, default=(60.0, 250.0))
     parser.add_argument("--poses-out", type=Path, default=None)
     parser.add_argument("--workers", type=int, default=8)
-    parser.add_argument(
-        "--thin-cloud-to-fit",
-        action="store_true",
-        help="thin the placed clouds evenly when they pass the cloud writer's ceiling",
-    )
     args = parser.parse_args(argv)
 
     began = time.time()
@@ -262,20 +217,6 @@ def main(argv: list[str] | None = None) -> int:
         say(coherence.refusal_text())
         return finish(1)
 
-    per_frame_filter = filter_statement(preparation, fusion)
-    if args.thin_cloud_to_fit:
-        clouds, thinned = thin_to_fit(clouds, CLOUD_CEILING)
-        if thinned is not None:
-            summary["cloud_thinned"] = thinned
-            statement = (
-                f"the placed clouds were thinned evenly after registration, from "
-                f"{thinned['points_before']} to {thinned['points_after']} points, to fit the "
-                f"cloud writer's {thinned['ceiling']}-point ceiling; the mesh is fused from "
-                "the full frames"
-            )
-            say(statement)
-            per_frame_filter = f"{per_frame_filter}; {statement}"
-
     try:
         export = export_reconstruction(
             frames_dir,
@@ -288,7 +229,7 @@ def main(argv: list[str] | None = None) -> int:
             depth_scale=depth_scale,
             calibration_source=calibration_source_statement(),
             points_per_frame_target=RECONSTRUCT_POINTS,
-            per_frame_filter=per_frame_filter,
+            per_frame_filter=filter_statement(preparation, fusion),
             preparation=preparation.as_dict(fusion),
             voxel_budget=WINDOW_BUDGET,
             on_progress=say,
@@ -307,6 +248,8 @@ def main(argv: list[str] | None = None) -> int:
         say(f"export refused: {exc}")
         return finish(1)
 
+    if export.cloud_thinning is not None:
+        summary["cloud_thinned"] = export.cloud_thinning.as_dict()
     summary["export"] = {
         "directory": str(export.directory),
         "field": type(export.resolution).__name__,

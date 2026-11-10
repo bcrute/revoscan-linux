@@ -99,6 +99,18 @@ COHERENCE_IMAGE_SAMPLES: Final = 25
 #: have one.
 AGREEMENT_SAMPLES: Final = 4
 
+#: Pose-matched revisits (:func:`pose_revisits`). A later frame has LEFT a
+#: sampled frame once their poses differ by more than this much rotation ...
+POSE_DEPARTURE_DEGREES: Final = 30.0
+
+#: ... and has COME BACK when they differ by no more than this. Loose on
+#: purpose: the comparison carries the points through both poses, so the two
+#: views need to see the same side of the subject, not coincide.
+POSE_RETURN_DEGREES: Final = 5.0
+
+#: Frames the pose-matched check samples, spread over the whole sweep.
+POSE_REVISIT_SAMPLES: Final = 25
+
 #: A circle needs this many camera centres before its fit means anything.
 MIN_ORBIT_POSES: Final = 12
 
@@ -115,6 +127,14 @@ INCOHERENT_ADVICE: Final = (
     "capture at least two full turns at a steady speed with the subject inside the depth "
     "band, and reconstruct again; if a sound capture is refused again, the registration is "
     "at fault rather than the capture"
+)
+
+
+#: What an operator does when frames given the same pose hold different images.
+MOVED_ADVICE: Final = (
+    "capture again without touching the subject or the scanner's stand between the first "
+    "frame and the last; to scan a part in more than one position, use Pause and scan it in "
+    "pieces. If nothing moved, the registration is at fault rather than the capture"
 )
 
 
@@ -215,13 +235,24 @@ def image_period(
 ) -> PeriodEstimate | None:
     """The lag, in frames, at which the sweep's images repeat - or None.
 
-    For each sampled frame in the first third of the sweep, every later frame
-    at least ``min_lag`` away is compared by median absolute depth difference
-    over the pixels both returned. The best one is a revisit only if it
+    For each sampled frame in the first third of the sweep, later frames at
+    least ``min_lag`` away are compared by median absolute depth difference
+    over the pixels both returned. A later frame is a revisit only if it
     matches better than the sampled frame's own neighbour; a sweep that never
     comes back around always has a best match, and it is always worse than
     the neighbour. The period is the median credible lag, and it needs at
     least two credible samples, or half of them, whichever is more.
+
+    The revisit taken is the FIRST one: the first later frame that beats the
+    neighbour, and the best match within ``min_lag`` after it. A sweep of more
+    than two turns holds two revisits of an early frame, and the second can
+    match better than the first - always, when the turn is not a whole number
+    of frames and two turns are (2026-11-10: the bed at every other frame,
+    462.5 frames a turn, read as 925 and refused; at full rate the best match
+    of one or two samples in eight was already the two-turn one). Measured on
+    17 sequences, the match beats the neighbour only at whole turns, so the
+    first frame that does is the first turn. A sample with no such frame
+    keeps its best match overall, for the record, and is not credible.
     """
     scale = ensure_scale_usable(depth_scale)
     if min_lag < 1:
@@ -233,9 +264,19 @@ def image_period(
     for frame in _spread(samples, len(frames) // 3):
         adjacent = _median_difference(grids[frame], grids[frame + 1])
         best: tuple[int, float] | None = None
+        revisit_from: int | None = None
         for later in range(frame + min_lag, len(frames)):
+            if revisit_from is not None and later > revisit_from + min_lag:
+                break
             score = _median_difference(grids[frame], grids[later])
-            if score is not None and (best is None or score < best[1]):
+            if score is None:
+                continue
+            if revisit_from is None and adjacent is not None and score < adjacent:
+                # The first frame to beat the neighbour: the revisit starts
+                # here, and whatever matched best before it was not one.
+                revisit_from = later
+                best = (later, score)
+            elif best is None or score < best[1]:
                 best = (later, score)
         if best is None:
             continue
@@ -294,6 +335,9 @@ class CoherenceReport:
     pair_selection: str = "fixed_lag"
     requested_image_samples: int | None = None
     uncheckable_pairs: tuple[tuple[int, int], ...] = ()
+    #: The converse check, on pairs chosen by pose (:func:`pose_revisits`), or
+    #: None where it was not run. A definite failure there is a failure here.
+    pose_matched: CoherenceReport | None = None
 
     @property
     def agreement(self) -> float | None:
@@ -303,7 +347,8 @@ class CoherenceReport:
         return min(pair.within_tolerance for pair in self.pairs)
 
     @property
-    def coherent(self) -> bool | None:
+    def _own(self) -> bool | None:
+        """The verdict of this report's own pairs, the pose-matched ones aside."""
         agreement = self.agreement
         if agreement is not None and agreement < self.required_agreement:
             return False
@@ -311,8 +356,47 @@ class CoherenceReport:
             return None
         return True
 
+    @property
+    def _pose_refusal(self) -> CoherenceReport | None:
+        """The pose-matched report when it, and not this report's own pairs, refuses."""
+        other = self.pose_matched
+        if self._own is not False and other is not None and other._own is False:
+            return other
+        return None
+
+    @property
+    def coherent(self) -> bool | None:
+        """False on a definite disagreement of either kind; True only on this report's own pairs.
+
+        Pose-matched pairs that agree do not turn "not checkable" into True:
+        they are frames the registration itself put together, so their
+        agreeing shows no fault and proves less than an image match does.
+        """
+        if self._pose_refusal is not None:
+            return False
+        return self._own
+
     def statement(self) -> str:
         """One sentence for a progress line, saying which of the three outcomes this is."""
+        refusing = self._pose_refusal
+        if refusing is not None:
+            return refusing.statement()
+        own = self._own_statement()
+        other = self.pose_matched
+        if other is None or self.pair_selection == "pose_match":
+            return own
+        if other.pairs:
+            weakest = min(other.pairs, key=lambda pair: pair.within_tolerance)
+            return (
+                f"{own}; frames given the same pose hold the same image too (weakest of "
+                f"{len(other.pairs)}: frames {weakest.frame} and {weakest.revisit}, "
+                f"{weakest.within_tolerance:.0%})"
+            )
+        return f"{own}; no pose came back to an earlier one, so that converse was not checked"
+
+    def _own_statement(self) -> str:
+        if self.pair_selection == "pose_match":
+            return self._pose_statement()
         if self.period is None:
             return (
                 "not checkable: no sampled frame's depth image matched a later one better "
@@ -349,8 +433,36 @@ class CoherenceReport:
             "registration is measured on a smear of misplaced frames"
         )
 
+    def _pose_statement(self) -> str:
+        """The sentence for a report whose pairs were chosen by pose."""
+        if not self.pairs:
+            return "not checkable: no frame's pose came back to an earlier frame's"
+        weakest = min(self.pairs, key=lambda pair: pair.within_tolerance)
+        detail = (
+            f"weakest sampled pair (frames {weakest.frame} and {weakest.revisit}) "
+            f"{weakest.within_tolerance:.0%} of points within {self.tolerance:g}, "
+            f"median offset {weakest.median_offset:+.2f}; required {self.required_agreement:.0%}"
+        )
+        if self._own is False:
+            return (
+                "INCOHERENT: frames given the same pose hold different images; "
+                f"{detail}. The subject moved during the capture, or the registration put "
+                "two views of it in one place"
+            )
+        return f"frames given the same pose hold the same image; {detail}"
+
     def refusal_text(self) -> str:
         """The refusal an incoherent registration gets, the advice last."""
+        if self._pose_refusal is not None or self.pair_selection == "pose_match":
+            return "\n".join(
+                [
+                    "RECONSTRUCTION REFUSED. Frames that were given the same pose hold depth "
+                    "images that disagree, so nothing was published.",
+                    f"  - coherence: {self.statement()}",
+                    "",
+                    f"What to do: {MOVED_ADVICE}.",
+                ]
+            )
         return "\n".join(
             [
                 "RECONSTRUCTION REFUSED. Frames with the same depth image were given poses "
@@ -374,6 +486,7 @@ class CoherenceReport:
             "coherent": self.coherent,
             "pairs": [pair.as_dict() for pair in self.pairs],
             "period_estimate": None if self.estimate is None else self.estimate.as_dict(),
+            "pose_matched": None if self.pose_matched is None else self.pose_matched.as_dict(),
             "statement": self.statement(),
         }
 
@@ -489,7 +602,41 @@ def period_agreement(
     )
 
 
-def check_coherence(
+def pose_revisits(
+    poses: Sequence[Rigid],
+    *,
+    samples: int = POSE_REVISIT_SAMPLES,
+    departure_degrees: float = POSE_DEPARTURE_DEGREES,
+    return_degrees: float = POSE_RETURN_DEGREES,
+) -> list[tuple[int, int]]:
+    """Pairs ``(frame, later)`` whose poses left each other and came back.
+
+    For each sampled frame, the later frames are walked in order; once one is
+    more than ``departure_degrees`` of rotation away the view has left, and of
+    the frames after that the one nearest in rotation is the revisit, if it is
+    within ``return_degrees``. Neighbours never qualify, because they have not
+    left; a sweep that never comes round has no pairs.
+    """
+    departure = math.radians(departure_degrees)
+    near = math.radians(return_degrees)
+    pairs: list[tuple[int, int]] = []
+    for frame in _spread(samples, len(poses) - 2):
+        from_frame = poses[frame].inverse()
+        left = False
+        best: tuple[float, int] | None = None
+        for later in range(frame + 1, len(poses)):
+            angle = from_frame.compose(poses[later]).rotation_angle
+            if not left:
+                left = angle > departure
+                continue
+            if angle <= near and (best is None or angle < best[0]):
+                best = (angle, later)
+        if best is not None:
+            pairs.append((frame, best[1]))
+    return pairs
+
+
+def pose_agreement(
     frames: Sequence[bytes],
     poses: Sequence[Rigid],
     *,
@@ -499,16 +646,87 @@ def check_coherence(
     tolerance: float = DEFAULT_TOLERANCE,
     required_agreement: float = DEFAULT_REQUIRED_AGREEMENT,
 ) -> CoherenceReport:
-    """Project every credible actual image match, with broader angular sampling.
+    """Whether frames given the same pose hold the same image: the converse check.
 
-    A sweep with no image period gets a report whose ``coherent`` is None and
-    whose statement says so. The median lag remains a descriptive estimate,
-    never a substitute for the actual pairs that established the revisits.
+    :func:`check_coherence` starts from images that match and asks about their
+    poses. A subject moved part-way through a capture never shows the same
+    image again, so that check has nothing to compare, and the registration
+    can still put the views before and after the move in one place (2026-11-10:
+    a mesh with the part in it twice, published as ready). This starts from
+    poses that match (:func:`pose_revisits`) and projects one frame into the
+    other exactly as :func:`period_agreement` does, judged by the same line.
     """
     if len(frames) != len(poses):
         raise CoherenceNotAllowed(
             f"{len(frames)} frames were offered with {len(poses)} poses; nothing was judged"
         )
+    pairs: list[PeriodPair] = []
+    uncheckable: list[tuple[int, int]] = []
+    for first, later in pose_revisits(poses):
+        checked = period_agreement(
+            (frames[first], frames[later]),
+            (poses[first], poses[later]),
+            intrinsics=intrinsics,
+            depth_scale=depth_scale,
+            period=1,
+            depth_band=depth_band,
+            samples=1,
+            tolerance=tolerance,
+            required_agreement=required_agreement,
+        )
+        if not checked.pairs:
+            uncheckable.append((first, later))
+        pairs.extend(replace(pair, frame=first, revisit=later) for pair in checked.pairs)
+    return CoherenceReport(
+        period=None,
+        tolerance=tolerance,
+        required_agreement=required_agreement,
+        pairs=tuple(pairs),
+        pair_selection="pose_match",
+        uncheckable_pairs=tuple(uncheckable),
+    )
+
+
+def check_coherence(
+    frames: Sequence[bytes],
+    poses: Sequence[Rigid],
+    *,
+    intrinsics: IntrinsicsRecord,
+    depth_scale: float,
+    depth_band: DepthBand | None = None,
+    tolerance: float = DEFAULT_TOLERANCE,
+    required_agreement: float = DEFAULT_REQUIRED_AGREEMENT,
+    pose_matched: bool = True,
+) -> CoherenceReport:
+    """Project every credible actual image match, with broader angular sampling.
+
+    A sweep with no image period gets a report whose ``coherent`` is None and
+    whose statement says so. The median lag remains a descriptive estimate,
+    never a substitute for the actual pairs that established the revisits.
+
+    The converse (:func:`pose_agreement`) is checked as well and carried on
+    the report, where a definite failure of it makes the report incoherent.
+    ``pose_matched=False`` leaves it out: a capture scanned in pieces shares
+    the object between pieces and not the table under it, so two of its frames
+    can rightly hold one pose and different images.
+    """
+    if len(frames) != len(poses):
+        raise CoherenceNotAllowed(
+            f"{len(frames)} frames were offered with {len(poses)} poses; nothing was judged"
+        )
+    converse = (
+        pose_agreement(
+            frames,
+            poses,
+            intrinsics=intrinsics,
+            depth_scale=depth_scale,
+            depth_band=depth_band,
+            tolerance=tolerance,
+            required_agreement=required_agreement,
+        )
+        if pose_matched
+        else None
+    )
     estimate = image_period(frames, depth_scale=depth_scale, samples=COHERENCE_IMAGE_SAMPLES)
     if estimate is None:
         return CoherenceReport(
@@ -518,6 +736,7 @@ def check_coherence(
             pairs=(),
             pair_selection="actual_image_match",
             requested_image_samples=COHERENCE_IMAGE_SAMPLES,
+            pose_matched=converse,
         )
     pairs: list[PeriodPair] = []
     uncheckable: list[tuple[int, int]] = []
@@ -548,6 +767,7 @@ def check_coherence(
         pair_selection="actual_image_match",
         requested_image_samples=COHERENCE_IMAGE_SAMPLES,
         uncheckable_pairs=tuple(uncheckable),
+        pose_matched=converse,
     )
 
 

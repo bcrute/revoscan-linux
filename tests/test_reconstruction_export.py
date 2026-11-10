@@ -73,6 +73,7 @@ from scanner3d.reconstruction_export import (
     export_reconstruction,
     model_points,
     registered_points,
+    thin_to_fit,
     upright_mesh,
 )
 from scanner3d.simulate import Sphere, intrinsics_of, render
@@ -1225,19 +1226,76 @@ def test_a_budget_past_the_tsdf_modules_own_is_refused_before_anything_is_create
     assert leftovers(frames_dir) == []
 
 
-def test_more_points_than_the_writer_will_take_is_a_refusal_before_anything_is_created(
+def test_the_cloud_writers_ceiling_is_never_widened_and_a_cloud_it_cannot_hold_is_refused(
     tmp_path: Path, capture: Capture
 ) -> None:
     """The cloud writer's ceiling binds the export, and is never widened here."""
     frames_dir = tmp_path / "capture"
     frames_dir.mkdir()
 
-    with pytest.raises(GeometryNotExportable, match="point ceiling"):
-        run(frames_dir, capture, max_points=10)
     with pytest.raises(GeometryNotExportable, match="never widened"):
         run(frames_dir, capture, max_points=MAX_POINTS + 1)
+    # Fewer points than frames: no even share keeps a point of any frame.
+    assert len(capture.clouds) > 4
+    with pytest.raises(GeometryNotExportable, match="cannot be thinned evenly"):
+        run(frames_dir, capture, max_points=4)
 
     assert leftovers(frames_dir) == []
+
+
+def test_clouds_past_the_writers_ceiling_are_written_thinned_and_the_mesh_is_untouched(
+    tmp_path: Path, capture: Capture
+) -> None:
+    """Only the written cloud is thinned: same share of every frame, same mesh, and it says so."""
+    whole_dir = tmp_path / "whole"
+    whole_dir.mkdir()
+    whole = run(whole_dir, capture)
+    assert whole.cloud_thinning is None
+    assert whole.record["point_cloud_thinning"] is None
+    placed = whole.point_count
+    assert placed == sum(len(cloud) for cloud in capture.clouds)
+
+    ceiling = placed // 3
+    thin_dir = tmp_path / "thin"
+    thin_dir.mkdir()
+    thin = run(thin_dir, capture, max_points=ceiling)
+
+    account = thin.cloud_thinning
+    assert account is not None
+    assert account.points_before == placed
+    assert account.ceiling == ceiling
+    assert ceiling - len(capture.clouds) <= account.points_after <= ceiling
+    assert thin.point_count == account.points_after
+    assert thin.record["point_cloud_thinning"] == account.as_dict()
+    # The file says it of itself, where the sentence about its points is.
+    said = [line for line in thin.cloud.provenance.limitations if "NOT ALL OF THEM" in line]
+    assert len(said) == 1
+    assert str(placed) in said[0] and str(account.points_after) in said[0]
+    assert not any("NOT ALL OF THEM" in line for line in whole.cloud.provenance.limitations)
+    # The mesh never saw the thinning: vertex for vertex, face for face.
+    assert thin.surface.vertices == whole.surface.vertices
+    assert thin.surface.faces == whole.surface.faces
+    assert thin.resolution == whole.resolution
+
+
+def test_thinning_keeps_the_same_share_of_every_frame_and_leaves_fitting_clouds_alone() -> None:
+    clouds = [[(float(index), 0.0, 0.0) for index in range(10)] for _ in range(3)]
+
+    kept, account = thin_to_fit(clouds, 30)
+    assert account is None
+    assert kept is clouds
+
+    kept, account = thin_to_fit(clouds, 15)
+    assert account is not None
+    assert (account.ceiling, account.points_before, account.points_after) == (15, 30, 15)
+    assert [len(cloud) for cloud in kept] == [5, 5, 5]
+    assert kept[0] == [
+        (0.0, 0.0, 0.0),
+        (2.0, 0.0, 0.0),
+        (4.0, 0.0, 0.0),
+        (6.0, 0.0, 0.0),
+        (8.0, 0.0, 0.0),
+    ]
 
 
 # -- the registered points -------------------------------------------------

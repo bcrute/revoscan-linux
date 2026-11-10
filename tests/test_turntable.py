@@ -31,6 +31,7 @@ from scanner3d.compute import BackendSelection, select_backend
 from scanner3d.geometry import Point, Rigid, add, cross, dot, normalize, scaled, subtract
 from scanner3d.pipeline import SweepReconstruction
 from scanner3d.turntable import (
+    LagAgreement,
     TurntableModel,
     TurntableNotDetected,
     TurntableRegistration,
@@ -364,6 +365,55 @@ def test_a_fit_that_runs_out_of_rounds_says_it_did_not_converge(monkeypatch) -> 
     assert "NOT converged" in capped.statement()
     assert capped.as_dict()["converged"] is False
     assert any("not converged" in line for line in lines)
+
+
+def test_a_card_whose_sixty_degree_frames_land_apart_refuses_the_fit() -> None:
+    import scanner3d.turntable as turntable_module
+
+    def card(pair_mm: float | None) -> list[LagAgreement]:
+        # 4 degrees a frame: the pair lag is 15 frames, the quarter 22, the turn 90.
+        return [
+            LagAgreement(lag=1, overlap=1.0, median_mm=0.04),
+            LagAgreement(lag=15, overlap=0.5, median_mm=pair_mm),
+            LagAgreement(lag=22, overlap=0.3, median_mm=2.4),
+            LagAgreement(lag=90, overlap=1.0, median_mm=0.05),
+        ]
+
+    fault = turntable_module.pair_lag_fault(card(2.49), 4.0)
+    assert fault is not None
+    assert "60 degrees apart (15 frames) land 2.49 mm apart" in fault
+    # The turn the other way round has the same lag.
+    assert turntable_module.pair_lag_fault(card(2.49), -4.0) is not None
+    # A sound fit's worst, the limit itself, and a lag with nothing to measure.
+    assert turntable_module.pair_lag_fault(card(0.23), 4.0) is None
+    assert (
+        turntable_module.pair_lag_fault(card(turntable_module.PAIR_AGREEMENT_LIMIT_MM), 4.0) is None
+    )
+    assert turntable_module.pair_lag_fault(card(None), 4.0) is None
+    # Only the pair lag is judged: the quarter turn above reads 2.4 throughout.
+    assert turntable_module.pair_lag_fault(card(0.1)[2:], 4.0) is None
+
+
+def test_a_fit_its_own_card_refuses_is_not_returned(monkeypatch) -> None:
+    import scanner3d.turntable as turntable_module
+
+    frames = _sweep([float(k) for k in range(100)])
+    sound = register_turntable(frames, period=90)
+    assert turntable_module.pair_lag_fault(sound.agreement, sound.rate_degrees) is None
+
+    measured = turntable_module._agreement
+
+    def apart(*args: Any, **options: Any) -> tuple[LagAgreement, ...]:
+        return tuple(
+            dataclasses.replace(entry, median_mm=2.5) if entry.lag not in (1, 90) else entry
+            for entry in measured(*args, **options)
+        )
+
+    monkeypatch.setattr(turntable_module, "_agreement", apart)
+    lines: list[str] = []
+    with pytest.raises(TurntableUnusable, match="60 degrees apart"):
+        register_turntable(frames, period=90, on_progress=lines.append)
+    assert any("refused as a turntable fit" in line for line in lines)
 
 
 def test_a_pair_that_loses_its_correspondences_is_skipped_not_fatal(monkeypatch) -> None:
@@ -804,11 +854,11 @@ def test_a_start_too_far_out_to_settle_in_the_steps_is_called_a_cap(standard_sce
     surfaces, _centre, start, _truth, per_turn = standard_scene
     cap = len(turntable_module.JOINT_GATES_MM)
     lines: list[str] = []
-    far = _off_centre(10.0, 0.0)
+    far = _off_centre(25.0, 0.0)
     solve = turntable_module._joint(surfaces, AXIS, far, start, per_turn, lines.append)
-    # Ten millimetres out, the eighth step still moves the angles by more than the limit
-    # (about 0.002 degrees against 0.0001): all the steps were taken and it says it had
-    # not settled, though the centre is where it should be to within a few microns.
+    # Twenty-five millimetres out, the eighth step still moves the angles by far more
+    # than the limit (about 3 degrees against 0.01): all the steps were taken and it says
+    # it had not settled. Ten millimetres out it ends at 0.002 degrees, which settles.
     assert solve.outcome == "cap"
     assert solve.steps == cap
     assert solve.kept_step == cap
