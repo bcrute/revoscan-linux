@@ -1,18 +1,49 @@
 # Capture guide: distance, exposure, background, subject, speed, and what the app tells you
 
 Consolidates capture-checklist.md, coverage-and-subject.md, practical-component-scanning.md, scanner-validation-plan.md and the still-valid advice of handheld-reliability-plan.md (all now under docs/archive/).
-Current as of 2026-10-15; every number carries its date and evidence root, and the registration and tracking mechanics live in docs/tracking.md.
+Current as of 2026-11-09 (the frozen turntable recipe); every number carries its date and evidence root, and the registration and tracking mechanics live in docs/tracking.md.
 
 ## The recipe
+
+### The frozen turntable recipe (Stage 1 of docs/roadmap.md, 2026-11-09)
+
+Stage 2 runs every acquisition under this recipe and changes nothing in it. Each
+line carries the measurement that chose it; the evidence root is
+`/home/ben/scans/diagnostics/20261109-setup-check/`.
+
+| Setting | Value | Chosen on |
+| --- | --- | --- |
+| Distance | subject about 160-165 mm from the sensor (median depth of the turntable frames, read on the window's distance readout or in the capture's report) | R1: plane noise is flat from 140 to 200 mm (p25 patch RMS 0.024-0.028 mm, about a tenth of the smallest tolerance) and rises past 200; inside that span, farther shows more of the part, which a 610 mm chassis needs |
+| Exposure | 10 ms | 20 ms saturates white PLA (about 0.5 mm fringe ripple); unchanged since 2026-09 |
+| Frame time | 10 ms (about 9 frames a second) | R6 step 1: 9.04 fps live; noise 0.99x and returns 0.94x the 20 ms frame time, inside the run-to-run spread; the turntable model coherent, 944.1 frames a turn against an image period of 945 |
+| Depth band | 60-250 mm | R4: 99.93% of returns at 140-250 mm, none below 135 mm, 0.06% at 250-300; R3d and R6 registered coherently with it |
+| Background | nothing within 50 cm behind the turntable, or matte black cloth | R4 found no alias phantoms in this setup; re-check on any new scene |
+| Turntable | as it is: about 104 s a turn, about 945 frames a turn | the turntable model registered it coherently at this rate (R3d at 4.6 fps, R6 at 9) |
+| Length | at least 2.2 turns per acquisition (about 230 s, about 2100 frames) | R3: a 1.3-turn capture came back incoherent before the timing fix; R3d and R6 used 2.45 and 2.3 turns |
+| Registration | `scanner3d reconstruct` with the turntable model, `--depth-band 60 250` | R3d, R6 |
+| Metric correction | decided by R2 on a dedicated cue-ball acquisition before the five held-out runs; until then every result is scored with and without it | criterion 2 in metric-accuracy.md: a calibration is frozen before the held-out check |
+
+From the command line: `scanner3d sweep OUT --exposure-ms 10 --frame-time-ms 10
+--decimate 1 --frames N --duration S`, or set `[captures] depth_exposure_ms = 10`
+and `depth_frame_time_ms = 10` once for the window and the sweep. The window's
+frame-time path has been tested against a fake scanner only.
+
+The earlier advice of 120-150 mm stood on the vendor range and on a 2026-09
+comparison of 140 against 250 mm. R1 measured the range in between and found no
+reason to give up view size for it. Closer than 140 mm has not been measured at
+this setup; it stays open as a Stage 5 question for small features, not a
+recipe item.
+
+### The three settings that matter anywhere
 
 Three settings decide whether a capture is worth processing. The rest of this
 guide is detail on them, or on what follows from them.
 
-1. **Subject 120 to 150 mm from the sensor.** The MINI is specified for
-   100-200 mm and every capture on disk to date sat at 200-273 mm, at or past
-   the end of that range. The application shows the median depth beside the
-   rotation readout, under the preview: move the scanner or the subject until
-   it reads 120 to 150.
+1. **Subject 140 to 200 mm from the sensor, about 160 by preference.** The
+   MINI is specified for 100-200 mm and every capture on disk before
+   2026-11-09 sat at 200-273 mm, at or past the end of that range, where the
+   noise rises. The application shows the median depth beside the rotation
+   readout, under the preview.
 2. **10 ms exposure for white or matte subjects.** That is the default for the
    window and for `scanner3d sweep`. Use 20 ms only for a dark or metallic
    subject you have not chalked: `depth_exposure_ms = 20` in the config file,
@@ -25,12 +56,13 @@ guide is detail on them, or on what follows from them.
 
 | Decision | Do this | Why |
 | --- | --- | --- |
-| Working distance | 120-150 mm from the sensor to the subject; never past 200 mm | the MINI's published range is 100-200 mm; closer measured 1.7x more self-consistent than 250 mm; every capture on disk to date sat at 200-273 mm (audit 2026-10-15) |
-| Exposure | 10 ms (the default) for white or matte subjects; 20 ms for dark or metallic ones | 20 ms saturates white PLA and bends every frame by about 0.5 mm; the frame rate stays at about 4.6 fps either way |
+| Working distance | 140-200 mm from the sensor to the subject, about 160 for the recipe; never past 200 mm | noise flat 140-200 mm and rising past 200 (R1, 2026-11-09); 140 mm measured 1.7x more self-consistent than 250 mm (2026-09); every capture before 2026-11-09 sat at 200-273 mm |
+| Exposure | 10 ms (the default) for white or matte subjects; 20 ms for dark or metallic ones | 20 ms saturates white PLA and bends every frame by about 0.5 mm; exposure alone leaves the frame rate at about 4.6 fps |
+| Frame time | 10 ms (`--frame-time-ms 10`, or `depth_frame_time_ms = 10`) | sets the delivery rate: 9.04 fps live at no measured cost in noise or returns (R6, 2026-11-09) |
 | Background | matte, dark cloth hung at least 30 cm behind the subject, or nothing within 50 cm | a surface about 26 cm behind the turntable aliases to 60-130 mm and lands inside the near clip as phantoms |
 | Subject | matte, light, asymmetric; chalk spray on metal and dark plastic | anodised aluminium and black plastic returned about 2% depth (2026-10-01); 63-98% of samples on an unprepared part were empty |
 | Scale reference | a sphere (the cue ball) or an upright cylinder on the platform | the one shape whose fit tells you about shear and scale; a lying cylinder does not |
-| Turntable speed | one lap in 45-60 s at 10 ms (90-120 s at 20 ms); two laps | the app's speed readout wants 3-9 noise floors of travel per frame, and 10 ms delivers twice the frames; two laps closed the held-out loop from 14.4 to 0.9 degrees |
+| Turntable speed | the turntable as it is, about 104 s a lap; at least 2.2 laps | the turntable model registered this speed coherently at 4.6 and 9 fps (R3d, R6, 2026-11-09); the app's speed readout was drawn for the frame-to-frame chain at 4.6 fps and calls it too slow at 9 fps, a Stage 3 item; two laps closed the held-out loop from 14.4 to 0.9 degrees |
 | Hand-held speed | 2-3 cm/s, every frame kept, pause over scanned surface for 2 s after a loss | 2-5 cm/s with one frame in three was the limiter on 2026-09-04 |
 | USB | a powered hub is fine; check `dropped_by_sequence` is 0 | the link is USB 2 at any port, so a root port adds no bandwidth; 641 frames through the powered hub had no drops (2026-11-09), though one earlier lap on a Realtek hub logged 28 |
 | After a capture | the scanner is idle when the stream is closed; the preview is not restarted | there is no host-side emitter-off |
@@ -67,10 +99,10 @@ a frame outside it), and the clip `DEPTH_CLIP_NEAR` / `DEPTH_CLIP_FAR` of
 depth band (the window's "depth band" control, replacing the sensor's 60-300;
 its default is that same 60-300) is the band the registration uses; with a
 subject 215 mm out, 130-275 made every frame agree where 60-300 did not. Set
-it to bracket the subject with a margin, not to the clip: for a subject at
-120-150 mm that is about 60-230. A new capture is meant to default to 60-230
-once every capture records its band and Reconstruct reads it back; until then
-set the far end by hand. The near end is not raised: raising it would hide the
+it to bracket the subject with a margin, not to the clip: for the turntable
+recipe at about 160 mm it is 60-250 (R4, 2026-11-09). Every capture records
+its band and Reconstruct reads it back; the default stays 60-300, so set the
+far end by hand. The near end is not raised: raising it would hide the
 near-field phantoms.
 
 Field of view at median depth: about 33 degrees across and 25 degrees down,
@@ -81,7 +113,7 @@ view at 150 mm; larger parts need the hand-held piece-by-piece workflow.
 
 The application shows the median depth beside the rotation readout, under
 the preview, so the distance is on screen before Capture is pressed; keep it
-between 120 and 150 mm. (Before 2026-10-15 there was no distance readout, and
+between 140 and 200 mm, about 160 for the recipe. (Before 2026-10-15 there was no distance readout, and
 the median had to be read from the log or from `scanner3d reconstruct`
 afterwards.) For a wall or bench mount at 45 degrees, a 12 inch mount height
 puts the platform at about 431 mm, beyond what the sensor can represent; 8
@@ -220,13 +252,16 @@ be scanned in pieces.
   "rotation speed: waiting for motion" until the subject moves, then good,
   too slow or too fast with "Speed the rotation up." or "Slow the rotation
   down." It measures travel per frame against the 3-9 noise-floor band the
-  registration works in. At the 4.5 fps of 20 ms a lap in 90-120 s gives about
-  2 degrees per frame; at 10 ms (the default) the scanner delivers twice the
-  frames, so the lap can be half as long, 45-60 s. Discrete steps over about
+  registration works in. At the 4.5 fps of a 20 ms frame time a lap in
+  90-120 s gives about 2 degrees per frame. The band belongs to the
+  frame-to-frame chain; the turntable model registered the owner's turntable
+  at about 104 s a lap coherently at 4.6 and at 9 fps (0.38 degrees a frame at
+  9; R6, 2026-11-09), where the readout says too slow. Whether the readout
+  should scale with the frame rate is a Stage 3 question. Discrete steps over about
   20 degrees fail; 24 frames at 15 degrees work but drift 65 degrees over a lap
   at 7.8 degrees per frame against 23 at 3.9 (2026-09-02).
-- Two laps. The second lap closed the held-out loop from 14.4 to 0.9 degrees
-  and gives the joint refinement its revisit pairs.
+- At least 2.2 laps. The second lap closed the held-out loop from 14.4 to 0.9
+  degrees and gives the joint refinement its revisit pairs.
 - The frame-spacing controller ("hold spacing", off by default) is for the
   turntable, where every-frame travel sits below the band; leave it off
   hand-held.
@@ -243,7 +278,7 @@ be scanned in pieces.
 - Keep every frame (the default since 2026-09-06). At one frame in three a
   hand moving at 2-5 cm/s put 6-36 mm and up to 11 degrees between kept
   frames and lost the object (2026-09-04).
-- Move at 2-3 cm/s and keep the subject 120-150 mm away. Start slowly: the
+- Move at 2-3 cm/s and keep the subject 140-200 mm away, about 160. Start slowly: the
   tracker's first fast step with nothing measured before it is a jump.
 - Scan across a corner so the next face shares surface with this one.
 - When the card says `TRACKING LOST - SEARCHING` or `Found it - confirming,
@@ -264,7 +299,7 @@ be scanned in pieces.
 
 | Shown | Where | Meaning |
 | --- | --- | --- |
-| Median depth | beside the rotation readout, under the preview | the median distance of the valid returns in the live frame, in mm; keep it at 120-150 |
+| Median depth | beside the rotation readout, under the preview | the median distance of the valid returns in the live frame, in mm; keep it at 140-200, about 160 |
 | Rotation speed verdict | under the preview | travel per frame against the registration band; turntable only |
 | Tracking status | the card | `TRACKING LOST - SEARCHING`, `Found it - confirming, hold still`, `PIECE n - NOT JOINED YET` with "keep scanning"; a piece is joined live only when two searches agree |
 | Frames kept, accepted and dropped | the card and the capture ending | the ending counts frames and says how many times the spacing moved |
@@ -323,8 +358,8 @@ install and must be restarted to pick up a change.
 
 1. Subject chalked if metal or dark; asymmetric feature in view; cue ball or
    upright cylinder on the platform if the scan is to be measured.
-2. Median depth readout at 120-150 mm; depth band bracketing the subject (far
-   end about 230).
+2. Median depth readout at 140-200 mm, about 160; depth band bracketing the
+   subject (60-250 at the recipe's distance).
 3. Empty room or matte black cloth behind; no sunlight or screens.
 4. Exposure 10 ms (the default) for a white or matte part; 20 ms only for a dark
    or metallic one you have not chalked.

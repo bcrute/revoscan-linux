@@ -138,10 +138,14 @@ Nothing is tuned here; it is measured.
   (median depth of the turntable captures), inside the published 100 to 200 mm
   but past the recipe. Closer is less noisy but shows less of the part
   per frame, and a 610 mm chassis rewards a large view, so the choice is a
-  trade-off to measure rather than a move to 120 mm by default.
+  trade-off to measure rather than a move to 120 mm by default. Decided
+  2026-11-09 on R1: about 160 mm (noise flat from 140 to 200 mm). Below 140 mm
+  moves to Stage 5 as a small-feature question; it is no longer a recipe item.
 - **Metric correction.** The baked-in correction (fy x 0.996, depth x 1.0015)
   was fitted at 186 to 216 mm with saturated data. Measure the cue ball at the
-  chosen range and keep, refit or drop it, on this data only.
+  chosen range and keep, refit or drop it, on this data only. R2's lines are in
+  the status log (2026-11-09); its acquisition opens Sitting 2 and is held out of
+  the five Stage 2 runs.
 - **Phantoms.** Do the fringe-order aliases persist inside the range with the
   current background? (Question R4 below.)
 - **Frame rate.** Delivery follows the frame-time register, not the exposure
@@ -158,10 +162,18 @@ Nothing is tuned here; it is measured.
   the result. Record `capture.depth_band` in every capture and read it back
   (the open item from Phase 1.5; done 2026-11-09 for the sweep and the command
   line, the window already recorded it); the default far clip can now follow the
-  recipe.
+  recipe. Done 2026-11-09: `tools/turntable_sitting.py` is the owner's whole part
+  (prompt, lift, Enter, one recipe sweep per acquisition, refusing while the
+  window holds the scanner); `tools/turntable_campaign.py` reconstructs and
+  `score`s each one through `tools/stage2_score.py` (the September ball and
+  width scorers, kept in the repository and capped in memory), with and
+  without the correction.
 
 Exit: a one-page instrument report in [metric-accuracy.md](metric-accuracy.md);
 one written recipe of distance, exposure, band and speed, frozen for Stage 2.
+State 2026-11-09: the report and the recipe are written
+([capture-guide.md](capture-guide.md#the-frozen-turntable-recipe-stage-1-of-docsroadmapmd-2026-11-09));
+the correction line waits on R2, the first acquisition of Sitting 2.
 
 ### Stage 2: easy shapes on the turntable, consistently
 
@@ -269,12 +281,12 @@ recorded here even when it is negative.
 
 | # | Question | Cheapest test | Decides | State |
 | --- | --- | --- | --- | --- |
-| R1 | Noise and return fraction against distance at 10 ms | tilted surface in one capture; sitting for 120 mm | working distance | noise flat 140-200 mm (p25 0.025 mm), rising past 200 (2026-11-09); return fraction and <140 mm open |
+| R1 | Noise and return fraction against distance at 10 ms | tilted surface in one capture; sitting for 120 mm | working distance | answered for the recipe: noise flat 140-200 mm (p25 0.025 mm), rising past 200; about 160 mm chosen (2026-11-09). Return fraction and <140 mm moved to Stage 5 |
 | R2 | Is the metric correction valid in range? | cue ball at the chosen range | keep, refit or drop | open |
 | R3 | Does the turntable model hold at range and 10 ms? | capture of at least 2.2 laps (230 s at the current speed) | Stage 2 | open; a 1.3-lap capture came back incoherent on 2026-11-09 |
 | R4 | Do alias phantoms persist in range? | scene statistics; empty background | band and background rule | none in the current setup at 163 mm (2026-11-09); re-check per scene |
 | R5 | How much accuracy does fusion cost? ("fusion inflates, never shrinks") | synthetic, then ball | fusion settings | open |
-| R6 | Does a 10 ms frame time (about 9 fps; exposure alone leaves 4.6) cost anything in noise, and does it improve hand-held tracking? | live turntable A/B; then a hand-held sitting | Stage 1 recipe, Stage 3 | open |
+| R6 | Does a 10 ms frame time (about 9 fps; exposure alone leaves 4.6) cost anything in noise, and does it improve hand-held tracking? | live turntable A/B; then a hand-held sitting | Stage 1 recipe, Stage 3 | step 1 passed (2026-11-09): no cost, recipe takes it; hand-held open (Stage 3) |
 | R7 | Can a conditioning gate catch small-patch drift without refusing good frames on small objects? | replay bank with drift ground truth | tracker | open |
 | R8 | How much error accumulates across several views of a detailed part? | synthetic detailed part (the simulator needs a mesh shape and a hand-held path), then real | Stage 4 | open |
 | R9 | How much of a detailed part is actually observed, and from which angles? | synthetic visibility, then printed part | viewing recipe | open |
@@ -309,7 +321,7 @@ works on defaults that can be undone.
 | Sitting | Needed | Default if unanswered |
 | --- | --- | --- |
 | 1. Done 2026-11-09 | Merge approved. Chassis about 610 x 150 mm, steel and aluminium. Bars accepted (5 of 5 turntable, 8 of 10 hand-held). Chalk spray on the chassis approved. The USB stays on the powered hub. Picking the chassis dimensions to score is still to come. | score length, width and the hole patterns the agent proposes at Stage 6 |
-| 2. Stage 1 to 2 | Place the cue ball and target for the campaign; lift and replace on the runner's cue; move to 120 mm once for R1 | agent uses whatever is on the turntable |
+| 2. Stage 1 to 2 | Ready: [sitting-2.md](sitting-2.md). About an hour beside the turntable, mostly waiting: six ball acquisitions (the first is R2's) and five of the target, lifted and replaced on the script's prompt | Stage 2 waits; agent works Stage 3 replay and simulation |
 | 3. Stage 3 | About ten hand-held captures from a written script | Stage 3 waits; agent works replay and Stage 4 simulation |
 | 4. Stage 4 | Offer or print a detailed test part; caliper its dimensions; hand-held captures | simulation only |
 | 5. Stage 5 | Coat and measure a spare metal part | Stage 5 waits |
@@ -474,3 +486,22 @@ the application (Stage 0 or 1; the CLI's was made on 2026-11-09).
   (`reconstruct-r6b.json`, `poses-r6b.json`): ready, no failures, 548 of 2191
   steps counted as moving (the surface travels the floor about every fourth
   frame), and the same registration (944.12 frames per turn).
+- 2026-11-09, the Stage 1 recipe frozen (capture-guide.md) and the instrument
+  report written (metric-accuracy.md, first section): about 160 mm, 10 ms
+  exposure, 10 ms frame time, band 60-250, the turntable as it is (about 104 s
+  a turn), at least 2.2 turns. Plan change: the 120 mm step leaves Sitting 2.
+  R1 found the noise flat from 140 to 200 mm at about a tenth of the smallest
+  tolerance, so a closer recipe would give up view for nothing measurable; the
+  question returns in Stage 5 for small holes. Return fraction against distance
+  moves there too, since only metal is short of returns.
+- 2026-11-09, R2 written before the data. Acquisition: the first ball
+  acquisition of Sitting 2 (`ball-01`), recipe as frozen, held out of the five
+  Stage 2 ball runs (`ball-02` to `ball-06`). Measure: the median single-frame
+  sphere diameter from `tools/stage2_score.py ball` (no registration or fusion
+  in it, as the correction was fitted), corrected and factory; the fused
+  diameter reported beside. Lines, against 57.265 mm: keep the correction if
+  the corrected median is within 0.15% (0.086 mm, half the bare criterion);
+  drop it if the factory median is within 0.15% and the corrected is not;
+  otherwise refit one global scale on the three factors so the corrected median
+  reads 57.265, and freeze that before any of `ball-02` to `ball-06` is
+  scored. The correction is not touched again in Stage 2 whatever the five say.

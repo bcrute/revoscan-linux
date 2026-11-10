@@ -1,7 +1,31 @@
 # Metric accuracy: references, sensor measurements, the correction, and what is still open
 
 This document consolidates the 2026-08 to 2026-09 metric records (can, principal point, platform, staircase, pocket, cue ball, turntable widths) now in `docs/archive/`.
-It is the current statement of the dimensional accuracy of this unit (Revopoint MINI, serial A22704522A6F00A64) and the pipeline that reads it, as of 2026-10-15.
+It is the current statement of the dimensional accuracy of this unit (Revopoint MINI, serial A22704522A6F00A64) and the pipeline that reads it, as of 2026-10-15, with the Stage 1 instrument report of 2026-11-09 first.
+
+## Instrument report at the working range (Stage 1, 2026-11-09)
+
+The first measurements inside the MINI's published 100-200 mm range. Everything
+below this section was measured at 186-273 mm unless it says otherwise. Setup:
+the printed platform target on the owner's turntable, median depth about 163 mm,
+scanner on the powered hub (USB 2, no sequence drops on any capture), 10 ms
+exposure. Evidence root `/home/ben/scans/diagnostics/20261109-setup-check/`;
+the pass lines for each question were written in docs/roadmap.md before the data.
+
+| Question | Result | Evidence | Decides |
+| --- | --- | --- | --- |
+| Noise against distance (R1) | Plane-patch RMS (8 x 8 px, p25 per 5 mm bin): 0.024-0.028 mm from 140 to 200 mm, then 0.028 at 200-205, 0.033 at 205-210, 0.044 at 220-225. The bin medians, where steep walls confound incidence with depth, are 0.030-0.035 mm at 165-200 and 0.047-0.055 at 140-155. About a tenth of the smallest tolerance (0.372 mm on the ball). | `turn-10ms-r3-163mm/r1-noise.json`, 118 frames, 161787 patches | Distance chosen on view size inside 140-200 mm: about 160 |
+| Alias phantoms (R4) | None: 99.93% of 6.1 M returns at 140-250 mm, 0.00% below 135 mm, 0.06% at 250-300, nothing beyond. | 59 frames of `turn-10ms-r3-163mm` | Band 60-250; background rule kept |
+| Frame rate (R6) | Delivery follows the frame time, not the exposure: 4.61 fps at 20 ms, 9.04 fps at 10 ms (2205 deliveries in 245 s). Timing read back 10000/10000/0 at delivery 0, restored in the stream and verified. | `r6-a1-20ft-10ms`, `r6-b-10ft-10ms`, `r6-a2-20ft-10ms`, `r6-step1.json` | 10 ms frame time |
+| Cost of the faster rate (R6) | Noise (p25, 150-200 mm): 0.0243 mm at 9 fps against 0.0251 and 0.0241 at 4.6 fps, ratio 0.99 (A to A 0.96). Median returns in band: 0.944 of the 4.6 fps mean (A to A 1.09). Both inside the run-to-run spread. | as above | none measurable |
+| Delivery timing | Frames arrive in pairs: 58/376 ms gaps at a 20 ms frame time, 60/162 ms at 10 ms, while the object turns near-evenly between them. `turntable.frame_angles` detects the pairing and unpairs it. | step test on `turn-10ms`; R6 | angles never from raw delivery times |
+| Registration at range (R3d, R6) | Turntable model coherent (weakest image-matched pair 100% within 1.5 mm) at both rates: 478.35 frames a turn against an image period of 478 at 4.6 fps, 944.12 against 945 at 9 fps; axis scatter 0.12 and 0.11 degrees. | `reconstruct-r3d.json`, `r6-b-10ft-10ms/reconstruct-r6.json` | Stage 2 can start |
+| Return fraction against distance | Not measured: no frame says what should have returned. On the white target, returns are not the limit; on metal they are (about 2%), and that is Stage 5's question. | none | moved to Stage 5 |
+| Below 140 mm | Not measured at this setup. Nothing in R1 points to a gain worth the smaller view. | none | open, for small features (Stage 5) |
+| Metric correction (R2) | Not yet measured at the working range: needs the cue ball on the turntable. Decided on a dedicated acquisition before the Stage 2 runs, which are held out from it. | Sitting 2 | keep, refit or drop |
+| Thermal state | No capture records time since power-on; the R6 runs ran warm, one after another. | | uncontrolled, as in section 3 |
+
+The recipe these choose is frozen in [capture-guide.md](capture-guide.md#the-frozen-turntable-recipe-stage-1-of-docsroadmapmd-2026-11-09).
 
 ## 1. Acceptance criteria, owner tolerance, scorecard
 
