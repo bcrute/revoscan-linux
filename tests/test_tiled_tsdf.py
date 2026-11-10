@@ -1,0 +1,104 @@
+"""scanner3d.tiled_tsdf: the same field as the dense export, cut into blocks."""
+
+from __future__ import annotations
+
+import functools
+
+import numpy as np
+import pytest
+
+from scanner3d.geometry import Rigid
+from scanner3d.simulate import FACTORY_INTRINSICS, Sphere, turntable_sweep
+from scanner3d.tiled_tsdf import BLOCK_VOXELS, TiledTsdfNotAllowed, tiled_surface
+from scanner3d.tsdf import TsdfConfig, TsdfVolume, VolumeBounds
+from scanner3d.tsdf_surface import extract_surface
+
+SCALE = 0.004999999888241291
+BALL = Sphere(centre=(10.0, 0.0, 175.0), radius=20.0)
+#: Coarse enough that the dense field is small and the ball spans several
+#: blocks of BLOCK_VOXELS: 0.25 mm x 64 is a 16 mm block against a 40 mm ball.
+VOXEL = 0.25
+BAND = (60.0, 250.0)
+
+
+@functools.cache
+def _sweep() -> tuple[tuple[bytes, ...], tuple[Rigid, ...]]:
+    frames, poses = turntable_sweep(
+        [BALL], frames=4, axis=(0.0, 1.0, 0.0), through=(0.0, 0.0, 175.0), jitter=0.05, seed=3
+    )
+    return tuple(frame.raw for frame in frames), tuple(pose.inverse() for pose in poses)
+
+
+def _tiled(frames, poses, **options):
+    return tiled_surface(
+        frames,
+        poses,
+        intrinsics=FACTORY_INTRINSICS,
+        depth_scale=SCALE,
+        voxel_size=VOXEL,
+        truncation=3 * VOXEL,
+        min_depth=BAND[0],
+        max_depth=BAND[1],
+        **options,
+    )
+
+
+def test_the_tiled_mesh_is_the_dense_mesh_on_one_lattice() -> None:
+    frames, poses = _sweep()
+    low = (-15.0, -25.0, 150.0)
+    high = (40.0, 25.0, 205.0)
+    config = TsdfConfig.of(
+        bounds=VolumeBounds.of(low, high),
+        voxel_size=VOXEL,
+        truncation=3 * VOXEL,
+        min_depth=BAND[0],
+        max_depth=BAND[1],
+    )
+    volume = TsdfVolume(config, backend="numpy")
+    for frame, pose in zip(frames, poses, strict=True):
+        volume.integrate([frame], [pose], intrinsics=FACTORY_INTRINSICS, depth_scale=SCALE)
+    dense = extract_surface(volume).mesh
+
+    tiled = _tiled(frames, poses, lattice_origin=low)
+
+    assert tiled.blocks > 1
+    assert tiled.mesh.face_count == dense.face_count
+    assert tiled.mesh.vertex_count == dense.vertex_count
+    ours = np.asarray(sorted(tiled.mesh.vertices))
+    theirs = np.asarray(sorted(dense.vertices))
+    assert np.abs(ours - theirs).max() < 1e-9
+
+
+def test_every_vertex_lies_on_an_edge_of_the_one_lattice() -> None:
+    """Blocks placed off the lattice would put vertices between its edges."""
+    frames, poses = _sweep()
+    tiled = _tiled(frames, poses)
+    origin = np.asarray(tiled.lattice_origin)
+    vertices = np.asarray(tiled.mesh.vertices)
+    on_lattice = (vertices - origin) / VOXEL - 0.5
+    # A marching-cubes vertex lies on a lattice edge: two of its three
+    # coordinates are whole voxel indices.
+    whole = np.isclose(on_lattice, np.round(on_lattice), atol=1e-6).sum(axis=1)
+    assert (whole >= 2).all()
+    assert tiled.blocks_with_surface > 1
+
+
+def test_merging_leaves_no_vertex_twice() -> None:
+    """A shared sample plane is marched from both sides; its vertices merge."""
+    frames, poses = _sweep()
+    tiled = _tiled(frames, poses)
+    keys = np.round(np.asarray(tiled.mesh.vertices) / (1e-3 * VOXEL)).astype(np.int64)
+    assert len(np.unique(keys, axis=0)) == len(keys)
+    assert 2 * BALL.radius > BLOCK_VOXELS * VOXEL
+
+
+def test_mismatched_frames_and_poses_are_refused() -> None:
+    frames, poses = _sweep()
+    with pytest.raises(TiledTsdfNotAllowed, match="frames and"):
+        _tiled(frames, poses[:-1])
+
+
+def test_a_field_past_its_block_ceiling_is_refused_before_fusing() -> None:
+    frames, poses = _sweep()
+    with pytest.raises(TiledTsdfNotAllowed, match="blocks"):
+        _tiled(frames, poses, max_blocks=1)
