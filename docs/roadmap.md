@@ -613,3 +613,16 @@ the application (Stage 0 or 1; the CLI's was made on 2026-11-09).
   starts at Stage 4, and it is wired in together with the R12 answers (time
   per frame, mesh size) so the export changes once, with the record of its
   integration and extraction evidence carried over.
+- 2026-11-09, R12 step 1 written before the data. Does the mesh need every
+  frame of a 9 fps acquisition? Data: the dry-run target acquisition
+  (`20261109-sitting-dryrun/target/target-01`, 2300 frames, 2.46 turns, coherent
+  poses from the turntable model), corrected deprojection, band 60-250, tiled
+  field at 0.45 mm (the target's own dense voxel). Fused from every frame, every
+  4th (575) and every 8th (288). Measure: each stride's mesh against the
+  all-frames mesh, as the distance of its vertices along the all-frames
+  surface normal, over the vertices within 1 mm of the all-frames surface
+  (what lies farther is coverage, reported apart); plus seconds per frame and
+  peak memory. Pass (the export may fuse a subset): stride 4 within a median
+  0.02 mm and a 95th percentile of 0.05 mm, with no more than 1% of its
+  vertices farther than 1 mm. Fail: every frame is fused, and the time is
+  R12's to cut another way. Stride 8 is reported, not judged.

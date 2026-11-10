@@ -42,7 +42,7 @@ from __future__ import annotations
 
 import itertools
 import math
-from collections.abc import Sequence
+from collections.abc import Iterator, Sequence
 from dataclasses import dataclass
 from typing import Final
 
@@ -225,30 +225,31 @@ def tiled_surface(
     reach = truncation + voxel_size
     block_size = BLOCK_VOXELS * voxel_size
 
-    placed = [
-        _samples(
-            frame,
-            pose,
-            intrinsics=intrinsics,
-            depth_scale=depth_scale,
-            min_depth=min_depth,
-            max_depth=max_depth,
-        )
-        for frame, pose in zip(frames, poses, strict=True)
-    ]
-    if not any(len(samples) for samples in placed):
-        raise TiledTsdfNotAllowed("no frame has a depth sample in the band")
-    low = np.min([samples.min(axis=0) for samples in placed if len(samples)], axis=0)
-    origin = (
-        np.asarray(lattice_origin, dtype=np.float64)
-        if lattice_origin is not None
-        else low - (reach + voxel_size)
-    )
+    def placed() -> Iterator[np.ndarray]:
+        # Streamed, one frame at a time: a few thousand frames of placed
+        # samples would otherwise be gigabytes held only to be counted.
+        for frame, pose in zip(frames, poses, strict=True):
+            samples = _samples(
+                frame,
+                pose,
+                intrinsics=intrinsics,
+                depth_scale=depth_scale,
+                min_depth=min_depth,
+                max_depth=max_depth,
+            )
+            if len(samples):
+                yield samples
+
+    if lattice_origin is not None:
+        origin = np.asarray(lattice_origin, dtype=np.float64)
+    else:
+        lows = [samples.min(axis=0) for samples in placed()]
+        if not lows:
+            raise TiledTsdfNotAllowed("no frame has a depth sample in the band")
+        origin = np.min(lows, axis=0) - (reach + voxel_size)
 
     occupied: set[tuple[int, int, int]] = set()
-    for samples in placed:
-        if not len(samples):
-            continue
+    for samples in placed():
         for signs in itertools.product((-1.0, 1.0), repeat=3):
             shifted = samples + reach * np.asarray(signs)
             index = np.floor((shifted - origin) / block_size).astype(np.int64)
@@ -258,8 +259,9 @@ def tiled_surface(
                 f"more than {max_blocks} blocks of {block_size:.1f} mm would be needed at "
                 f"{voxel_size} mm; nothing was fused"
             )
+    if not occupied:
+        raise TiledTsdfNotAllowed("no frame has a depth sample in the band")
     blocks = sorted(occupied)
-    del placed
 
     volumes: dict[tuple[int, int, int], TsdfVolume] = {}
     corners: dict[tuple[int, int, int], np.ndarray] = {}
