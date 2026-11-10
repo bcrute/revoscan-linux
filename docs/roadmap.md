@@ -733,3 +733,44 @@ the application (Stage 0 or 1; the CLI's was made on 2026-11-09).
   now meshes any part whose 128^3 dense voxel would pass 0.84 mm at 0.45 mm in
   blocks; the 1M-vertex mesh ceiling for a whole chassis is still open (R12).
   Evidence: `/home/ben/scans/diagnostics/20261109-tiled-export/`.
+- 2026-11-09, R9 step 1 (synthetic visibility), written before the code that
+  measures it. Question: under the written recipes, how much of a detailed
+  part is observed, from which angles, and what would close the gap? Part: the
+  printed target v1 at print scale; its 12,000 reference points with normals
+  and surface IDs (bed face excluded) are the surface. Views: the image centre
+  on the part's bounding-box centre at 170 mm camera depth (the recipe), the
+  factory intrinsics, band 60-250 mm. Plan A, turntable: one ring at 30 degrees
+  elevation, 36 views. Plan B, the Sitting 3 hand-held recipe: rings at 30 and
+  60 degrees, 24 views each. A point is observed from a view when it is in the
+  frame and the band, faces the camera at no more than 70 degrees incidence,
+  and is not hidden (z-buffer of the part's own mesh, 0.5 mm plus the depth
+  change across one pixel). Measures: the fraction of reference points seen by
+  at least 2 views, overall and per surface; the incidence of the best view
+  per point; then single rings from 10 to 90 degrees to say which elevation
+  each surface needs. Pass for plan B (the recipe covers a detailed part):
+  at least 97% of points overall and at least 90% on every surface seen by 2
+  or more views. Fail: the surfaces short of 90% and the ring that closes them
+  go into the Stage 4 viewing recipe and Sitting 3's notes before either is
+  used. Plan A has no pass line; Stage 2 scores the bases, which it is expected
+  to see. Limits: no projector-camera shadowing (the MINI's baseline is not
+  known here), no reflectance, so this is an upper bound on what is returned.
+- 2026-11-09, R9 step 1 result: FAIL as registered, and the method is at fault.
+  Plan B saw 87.0% of points from 2 or more views (plan A 86.1%); 11 surfaces
+  were short of 90%, led by the outer walls (east 9%, west 6%). Those walls are
+  the base slab's 6 mm edges: at 170 mm the frame is about 121 x 76 mm, so a
+  view aimed at the bounding-box centre crops the near base edge out of the
+  picture (the view square-on to the east wall had it 0% in frame and 100%
+  facing). An operator sweeps across the part, which one aim point does not
+  model. What does stand: the 60 degree ring takes the pocket floor from 0%
+  (plan A) to 95% and its walls to 91%; tops, the ramp and the bump are 97-100%
+  in both plans. Evidence: `/home/ben/scans/diagnostics/20261109-r9-visibility/`
+  (r9-step1.json; the roadmap as it stood before the run).
+- 2026-11-09, R9 step 2, written before it is run. Step 1 unchanged except the
+  aim: each view direction is aimed at 9 points, a 3 x 3 grid at x = -30, 0,
+  30 mm, y = -27, 0, 27 mm and mid-height (z = 28 mm), standing for the sweep
+  across the part; a point counts as seen from a DIRECTION if any of its aims
+  sees it, and "2 or more views" counts directions. The single-ring sweep uses
+  12 directions a ring. Same pass lines (plan B: 97% overall, 90% on every
+  surface). Fail: the surfaces short of 90% are named, with the ring that
+  closes each (from the sweep) or "not seen from any ring" (geometric
+  occlusion, to be scanned with the part turned or reported as inferred).
