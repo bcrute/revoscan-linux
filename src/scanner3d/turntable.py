@@ -662,13 +662,30 @@ class TurntableRegistration:
             "backend": self.backend,
         }
 
+    @property
+    def settled(self) -> bool:
+        """Whether the whole fit settled: the model's rounds, and the joint solve.
+
+        A joint solve that took every step without meeting its limits ("cap"),
+        or whose residual rose ("diverged", best iterate kept), returned poses
+        that were measured not to be settled, as a capped round budget does;
+        the poses are still exported, and are not called converged. A solve
+        that held the angles because they were unobservable ("unobservable",
+        the cue ball's centre-only case) is not a failure and does not count
+        against it.
+        """
+        refinement = self.refinement
+        unsettled = refinement is not None and refinement.joint_outcome in ("cap", "diverged")
+        return self.converged and not unsettled
+
     def as_reconstruction(self) -> SweepReconstruction:
         """The shape the export and its record take: the poses, and what is NOT claimed.
 
         No closure score, because there is no chain to close; the model's own
         evidence, and what the refinement changed or why it did not run, go
         into the limitations, where the record's reader will find them beside
-        the frame count.
+        the frame count. ``converged`` is :attr:`settled`, the rounds and the
+        joint solve together.
         """
         return SweepReconstruction(
             poses=self.poses,
@@ -677,7 +694,7 @@ class TurntableRegistration:
             chained_score=None,
             optimised_score=None,
             optimised=False,
-            converged=self.converged,
+            converged=self.settled,
             limitations=(self.statement(),),
         )
 

@@ -335,9 +335,16 @@ works on defaults that can be undone.
 ## Carried over from Phase 1
 
 The clip remainder (Stage 1); review item 7 (Stage 3); a cancel point for a
-running search; the policy on whether a joint solve that hit its cap or diverged
-should flip `as_reconstruction().converged`; the first live 10 ms capture from
+running search; the first live 10 ms capture from
 the application (Stage 0 or 1; the CLI's was made on 2026-11-09).
+
+Decided 2026-11-10 (agent, reversible, owner may override): a turntable fit
+whose joint solve hit its step cap or diverged is exported with
+`converged: false`, as a fit whose round budget ran out already was; one whose
+angles were unobservable (the ball's centre-only solve) is not counted against
+it. Only the record reads the flag; no gate does. Basis: claims stay in step
+with the evidence, and the model's own rule that a fit measured not to be
+settled is not called settled. `TurntableRegistration.settled`, with a test.
 
 ## Status log
 

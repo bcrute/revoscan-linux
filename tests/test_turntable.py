@@ -1196,6 +1196,39 @@ def test_the_record_names_how_the_joint_solve_ended_and_keeps_its_old_fields() -
     assert held.as_dict()["unpaired_frame_indices"] == [11]
 
 
+@pytest.mark.parametrize(
+    ("outcome", "settled"),
+    [
+        (None, True),
+        ("converged", True),
+        ("unobservable", True),
+        ("cap", False),
+        ("diverged", False),
+    ],
+)
+def test_a_joint_solve_that_did_not_settle_is_not_exported_as_converged(
+    outcome: str | None, settled: bool
+) -> None:
+    import scanner3d.turntable as turntable_module
+
+    frames = _sweep([float(k) for k in range(100)])
+    model = register_turntable(frames, period=90)
+    assert model.converged is True
+    refinement = turntable_module.TurntableRefinement(
+        refined=True,
+        reason=None,
+        model_centre=CENTRE,
+        weighted_rms_mm=0.066,
+        iterations=8,
+        joint_outcome=outcome,
+    )
+    ended = dataclasses.replace(model, refinement=refinement)
+    assert ended.settled is settled
+    assert ended.as_reconstruction().converged is settled
+    # The model's own field still says only whether its rounds settled.
+    assert ended.as_dict()["converged"] is True
+
+
 def test_the_registration_records_how_its_joint_solve_ended(monkeypatch) -> None:
     import scanner3d.turntable as turntable_module
 
