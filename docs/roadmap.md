@@ -448,3 +448,29 @@ the application (Stage 0 or 1; the CLI's was made on 2026-11-09).
   (3) or (4) fails and the recipe stays at 20 ms; hand-held at 10 ms is then
   judged on its own in Stage 3. (5) alone failing is a registration defect at the
   higher rate, not an instrument one, and is worked on before the recipe freezes.
+- 2026-11-09, R6 step 1 result (`r6-a1-20ft-10ms`, `r6-b-10ft-10ms`,
+  `r6-a2-20ft-10ms`, `r6-step1.json`; code at b1f6ac9): pass on all five lines.
+  (1) B read back 10000 / 10000 / 0 at delivery 0 and restored in the stream; A2's
+  baseline read 20000 / 20000 / 0. (2) 9.04 frames a second (2205 deliveries in
+  245 s; A 4.61). (3) p25 patch RMS over 150-200 mm: B 0.0243 mm against A
+  0.0251 and 0.0241, ratio 0.99 (A to A 0.96). (4) median returns in band: B 0.944
+  of the A mean (A to A 1.09). (5) turntable model on B (`reconstruct-r6.json`):
+  coherent (weakest pair 100% within 1.5), 944.12 frames per turn against an image
+  period of 945 (0.09%), 5 rounds, axis scatter 0.11 degrees, refinement 0.56
+  degrees RMS from rate x tau. Delivery stays paired at 10 ms (60 / 162 ms gaps),
+  and `paired_delivery` detects it. The recipe takes the 10 ms frame time. Found on
+  the way: the product then refused to publish B on `pose_motion_below_noise`,
+  "0 of 2191 adjacent steps moved by more than the 0.65 noise floor (median
+  travel 0.227)". The gate counted adjacent steps, so the same motion passed at 4.6
+  frames a second and failed at 9. It now counts a step as moving when the surface
+  has travelled the floor since the last moving step, so finely sampled motion
+  counts as the motion it is, and jitter about one place still counts nothing.
+  The same rate dependence sits in `pipeline.travel_verdict` (the speed readout:
+  "too slow" under 1.95 per frame, so at 9 frames a second it would ask for twice
+  the speed) and may sit in the live tracker's frame-to-frame alignment, whose
+  per-step noise the band in pipeline.py was drawn against. Both are Stage 3
+  questions, to settle on replay before the hand-held sitting; the turntable
+  model does not use either. B reconstructed again with the fix
+  (`reconstruct-r6b.json`, `poses-r6b.json`): ready, no failures, 548 of 2191
+  steps counted as moving (the surface travels the floor about every fourth
+  frame), and the same registration (944.12 frames per turn).

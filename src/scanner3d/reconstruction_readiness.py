@@ -320,8 +320,9 @@ class ReadinessPolicy:
     #: How many points of the first non-empty cloud stand in for the object
     #: when motion is measured. A fixed deterministic stride, not a sample.
     probe_points: int = 128
-    #: How many adjacent steps must have moved the surface by more than the
-    #: noise floor. Deliberately a small absolute count rather than a fraction,
+    #: How many steps must have taken the surface at least the noise floor from
+    #: the last step that did (see :func:`pose_evidence`), which makes the count
+    #: independent of the frame rate. Deliberately a small absolute count rather than a fraction,
     #: so that an ordinary pause - which is a legitimate thing to do mid-scan -
     #: costs nothing.
     min_moving_steps: int = 2
@@ -841,7 +842,9 @@ class PoseEvidence:
     #: And how many adjacent steps that gives - always ``poses - 1`` when there
     #: is anything to measure.
     adjacent_steps: int
-    #: Steps whose surface travel exceeded the noise floor.
+    #: Steps that took the surface at least the noise floor from the pose of
+    #: the last such step (the first pose to begin with). Adjacent travel when
+    #: steps are large; accumulated travel when the frame rate makes them small.
     moving_steps: int
     #: And the ones that did not. The two always sum to :attr:`adjacent_steps`.
     stationary_steps: int
@@ -1888,8 +1891,9 @@ def pose_evidence(
 
     * how far the surface moved between ADJACENT frames, which is exactly
       :func:`scanner3d.pipeline.frame_travel` - the same quantity the live
-      tracker gates on - judged against
-      :data:`scanner3d.pipeline.NOISE_FLOOR`;
+      tracker gates on - reported as a distribution, and how many steps took
+      it at least :data:`scanner3d.pipeline.NOISE_FLOOR` from the last step
+      that did (so a finely sampled motion counts as the motion it is);
     * how far it moved over the WHOLE sweep, measured as the extent of each
       probe point's track rather than the distance between the first and last
       pose, so an orbit that comes back to its starting view is not mistaken
@@ -1942,7 +1946,25 @@ def pose_evidence(
         frame_travel(probe, poses[index].inverse().compose(poses[index + 1]))
         for index in range(len(poses) - 1)
     ]
-    moving = sum(1 for travel in travels if travel >= policy.noise_floor)
+    # A step is MOVING when the surface has travelled at least the noise floor
+    # since the last moving step's pose (the anchor), not merely since the
+    # frame before. A step that clears the floor on its own counts exactly as
+    # it always did; a smooth motion sampled finely enough that no single step
+    # clears it - a turntable at 9 frames a second moves 0.23 between frames
+    # against the 0.65 floor - is still counted once per floor of real travel,
+    # so the count no longer depends on the frame rate. A trajectory that
+    # never gets a floor away from where it was still counts nothing, and a
+    # pause still costs nothing.
+    moving = 0
+    anchor = 0
+    for index in range(1, len(poses)):
+        if index - 1 == anchor:
+            travelled = travels[index - 1]
+        else:
+            travelled = frame_travel(probe, poses[anchor].inverse().compose(poses[index]))
+        if travelled >= policy.noise_floor:
+            moving += 1
+            anchor = index
 
     # Excursion: the extent of each probe point's own track, then the median of
     # those. Linear, and insensitive to where the sweep happens to end.
@@ -2004,8 +2026,9 @@ def pose_evidence(
         failures.append(
             _failure(
                 POSE_MOTION_BELOW_NOISE,
-                f"{moving} of {len(travels)} adjacent step(s) moved the surface by more than the "
-                f"{policy.noise_floor:g} noise floor (median travel {evidence.travel_median:.3f}, "
+                f"{moving} of {len(travels)} step(s) took the surface the {policy.noise_floor:g} "
+                f"noise floor or more from the last one that did (median adjacent travel "
+                f"{evidence.travel_median:.3f}, "
                 f"worst {evidence.travel_worst:.3f}); policy requires at least "
                 f"{policy.min_moving_steps}",
             )

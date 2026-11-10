@@ -233,6 +233,37 @@ def test_a_trajectory_that_only_jitters_below_the_noise_floor_is_refused() -> No
     assert evidence.stationary_steps == evidence.adjacent_steps
 
 
+def test_a_finely_sampled_orbit_passes_although_no_single_step_clears_the_floor() -> None:
+    """The motion is counted, not the frame rate it was sampled at.
+
+    A turntable at 9 frames a second moves the surface about 0.23 between
+    frames against the 0.65 floor (2026-11-09, R6 in docs/roadmap.md), and it
+    is the same motion a 4.6 frame-a-second capture passes with. Every step
+    here is under the floor; the steps still add up to a real orbit.
+    """
+    coarse, _ = pose_evidence(*orbit(24, span=math.pi / 2))
+    count = math.ceil(24 * coarse.travel_worst / (0.4 * NOISE_FLOOR))
+    clouds, poses = orbit(count, span=math.pi / 2)
+
+    evidence, failures = pose_evidence(clouds, poses)
+
+    assert evidence.travel_worst < NOISE_FLOOR
+    assert failures == ()
+    assert DEFAULT_POLICY.min_moving_steps <= evidence.moving_steps < evidence.adjacent_steps
+    assert evidence.moving_steps + evidence.stationary_steps == evidence.adjacent_steps
+
+
+def test_small_steps_that_wander_back_and_forth_never_add_up_to_motion() -> None:
+    """Accumulation is from the last counted pose, so jitter about one place counts nothing."""
+    clouds, poses = sweep([(0.002 if index % 2 else -0.002) for index in range(40)])
+
+    evidence, failures = pose_evidence(clouds, poses)
+
+    assert evidence.travel_worst < NOISE_FLOOR
+    assert evidence.moving_steps == 0
+    assert POSE_MOTION_BELOW_NOISE in {failure.reason for failure in failures}
+
+
 def test_a_trajectory_stuck_between_two_viewpoints_is_refused() -> None:
     """Plenty of motion, and still only two places to have seen it from.
 
