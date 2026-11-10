@@ -225,7 +225,10 @@ def fit_plane(points: np.ndarray, rounds: int = 3) -> tuple[np.ndarray, float]:
     for _ in range(rounds):
         q = points[keep]
         centred = q - q.mean(0)
-        normal = np.linalg.svd(centred, compute_uv=True)[2][2]
+        # Reduced SVD here and in the two normal fits below: the right singular
+        # vectors are the same, and the full N x N left matrix of a fused cloud
+        # ran to tens of GB (2026-09 and 2026-11-09) without ever being used.
+        normal = np.linalg.svd(centred, full_matrices=False)[2][2]
         residual = (points - q.mean(0)) @ normal
         keep = np.abs(residual) < 2.0 * float(np.sqrt((residual[keep] ** 2).mean()))
         if keep.sum() < MIN_FACE_POINTS:
@@ -247,7 +250,7 @@ def local_normals(points: np.ndarray, radius: float = 2.0, min_n: int = 10) -> n
         if len(neighbours) < min_n:
             continue
         q = points[neighbours]
-        out[i] = np.linalg.svd(q - q.mean(0), compute_uv=True)[2][2]
+        out[i] = np.linalg.svd(q - q.mean(0), full_matrices=False)[2][2]
     return out
 
 
@@ -312,7 +315,7 @@ def face_plane(
             "flatness_ratio": flatness,
             "verdict": "not_resolvable",
         }
-    normal = np.linalg.svd(q - q.mean(0))[2][2]
+    normal = np.linalg.svd(q - q.mean(0), full_matrices=False)[2][2]
     return {
         "scan_points": len(q),
         "flatness_ratio": flatness,

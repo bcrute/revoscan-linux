@@ -27,13 +27,18 @@ to 76 and nothing else; the period method placed the move at 68 to 78.
 
 What it writes
 --------------
-``split`` writes one folder per acquisition holding links to the frames, renumbered
-from zero, and a ``scan.scanner3d`` carrying that piece's delivery times and the
-parent capture's depth band, so ``scanner3d reconstruct`` treats each as an
-ordinary capture. ``campaign.json`` beside them says what was cut and why.
+``adopt`` takes a folder of acquisitions captured one sweep each (what
+``tools/turntable_sitting.py`` writes) and checks each the same way, without
+cutting anything. ``split`` writes one folder per acquisition holding links to
+the frames, renumbered from zero, and a ``scan.scanner3d`` carrying that
+piece's delivery times and the parent capture's depth band, so ``scanner3d
+reconstruct`` treats each as an ordinary capture. ``campaign.json`` beside
+them says what was cut and why.
 ``reconstruct`` runs ``scanner3d reconstruct`` on each piece in turn - never two
 at once, since one 1180-frame registration and its scoring take most of this
-machine's memory - and ``summary`` tabulates coherence and the turntable model.
+machine's memory - ``score`` runs ``tools/stage2_score.py`` on each, with and
+without the metric correction, and ``summary`` tabulates coherence, the
+turntable model and the scores.
 Nothing here opens a device.
 """
 
@@ -244,6 +249,64 @@ def split(
     return pieces
 
 
+def adopt(
+    folder: Path,
+    *,
+    band: tuple[float, float],
+    min_laps: float,
+    min_lag: int | None = None,
+) -> list[Piece]:
+    """Take a folder of separate acquisitions (one sweep each) as a campaign.
+
+    ``tools/turntable_sitting.py`` captures one sweep per acquisition, the
+    object lifted between them, so there is nothing to cut. Each sweep is still
+    checked the way ``split`` checks a piece: it must repeat and hold
+    ``min_laps`` turns, and a disruption inside it (a bump, a hand, the scanner
+    moved) leaves it unused with the frames named, to be captured again rather
+    than scored. The frames stay where they are; ``campaign.json`` lists them.
+    """
+    _src()
+    from scanner3d.cli import DEPTH_SCALE_METRES
+    from scanner3d.coherence import DEFAULT_MIN_LAG, image_period
+
+    acquisitions = sorted(
+        path for path in folder.iterdir() if path.is_dir() and any(path.glob("frame_*.raw"))
+    )
+    pieces: list[Piece] = []
+    for capture in acquisitions:
+        paths = sorted(capture.glob("frame_*.raw"))
+        last = len(paths) - 1
+        grids, valid = _load(paths, band, DEPTH_SCALE_METRES)
+        events = disruptions(neighbour_differences(grids, valid))
+        if events:
+            where = ", ".join(f"{first}-{end}" for first, end in events)
+            pieces.append(
+                Piece(0, last, None, None, False, f"disturbed at frames {where}", capture.name)
+            )
+            continue
+        estimate = image_period(
+            [path.read_bytes() for path in paths],
+            depth_scale=DEPTH_SCALE_METRES,
+            min_lag=min_lag or DEFAULT_MIN_LAG,
+        )
+        if estimate is None:
+            pieces.append(
+                Piece(0, last, None, None, False, "no image period: under one turn", capture.name)
+            )
+            continue
+        laps = len(paths) / estimate.period
+        used = laps >= min_laps
+        reason = "used" if used else f"{laps:.2f} laps < {min_laps}"
+        pieces.append(Piece(0, last, estimate.period, laps, used, reason, capture.name))
+    report = {
+        "adopted": str(folder.resolve()),
+        "min_laps": min_laps,
+        "pieces": [asdict(piece) for piece in pieces],
+    }
+    (folder / CAMPAIGN_NAME).write_text(json.dumps(report, indent=1) + "\n")
+    return pieces
+
+
 def reconstruct(out: Path, band: Sequence[float] | None, workers: int) -> int:
     """``scanner3d reconstruct`` on each used piece, one at a time; the worst exit code."""
     report = json.loads((out / CAMPAIGN_NAME).read_text())
@@ -276,6 +339,69 @@ def reconstruct(out: Path, band: Sequence[float] | None, workers: int) -> int:
     return worst
 
 
+#: What ``score`` writes in each piece: the product's deprojection, and the
+#: factory one as the control every size result is reported beside.
+SCORE_NAMES: Final = {False: "score-{subject}.json", True: "score-{subject}-factory.json"}
+
+
+def score(out: Path, subject: str, band: Sequence[float], stride: int | None) -> int:
+    """``tools/stage2_score.py`` on each reconstructed piece, corrected and factory, in turn.
+
+    One at a time, in its own process, because the width placement takes
+    gigabytes and two together have run this machine out of memory. A piece
+    reconstruct refused has no poses and is skipped. The exit code is the
+    worst one: 1 when anything scored is out of tolerance, 2 when something
+    could not be scored.
+    """
+    report = json.loads((out / CAMPAIGN_NAME).read_text())
+    worst = 0
+    for piece in report["pieces"]:
+        folder = out / str(piece["folder"])
+        poses = folder / "poses.json"
+        if not piece["used"] or not poses.exists():
+            continue
+        for factory in (False, True):
+            command = [
+                sys.executable,
+                str(ROOT / "tools" / "stage2_score.py"),
+                subject,
+                str(folder),
+                str(poses),
+                str(folder / SCORE_NAMES[factory].format(subject=subject)),
+                "--band",
+                str(band[0]),
+                str(band[1]),
+            ]
+            if stride is not None:
+                command += ["--stride", str(stride)]
+            if factory:
+                command.append("--no-metric-correction")
+            label = "factory" if factory else "corrected"
+            print(f"{piece['folder']} {label}:", flush=True)
+            code = subprocess.run(command, check=False).returncode
+            worst = max(worst, code)
+    return worst
+
+
+def _score_columns(folder: Path) -> dict[str, object]:
+    """The scored dimensions of one piece, corrected and factory, as summary columns."""
+    columns: dict[str, object] = {}
+    for factory, suffix in ((False, ""), (True, "_factory")):
+        for subject in ("ball", "target"):
+            path = folder / SCORE_NAMES[factory].format(subject=subject)
+            if not path.exists():
+                continue
+            scored = json.loads(path.read_text())
+            if subject == "ball":
+                columns["ball_error_mm" + suffix] = scored["error_mm"]
+                columns["ball_inliers" + suffix] = scored["fused"]["inlier_fraction"]
+            else:
+                for width in scored.get("widths", []):
+                    columns[f"{width['axis']}_error_mm{suffix}"] = width.get("error_mm")
+            columns["in_tolerance" + suffix] = scored["in_tolerance"]
+    return columns
+
+
 def summary(out: Path) -> list[dict[str, object]]:
     """One row per piece: its frames, period, and what its reconstruction said."""
     report = json.loads((out / CAMPAIGN_NAME).read_text())
@@ -297,6 +423,7 @@ def summary(out: Path) -> list[dict[str, object]]:
             row["frames_per_turn"] = registration.get("frames_per_turn")
             row["model_converged"] = registration.get("converged")
             row["refused_by"] = payload.get("command", {}).get("refused_by")
+            row.update(_score_columns(out / str(piece["folder"])))
         rows.append(row)
     return rows
 
@@ -310,20 +437,35 @@ def main(argv: list[str] | None = None) -> int:
     cut.add_argument("--band", type=float, nargs=2, default=(60.0, 250.0), metavar=("NEAR", "FAR"))
     cut.add_argument("--min-laps", type=float, default=2.0)
     cut.add_argument("--margin", type=int, default=MARGIN_FRAMES)
+    take = commands.add_parser(
+        "adopt", help="take a folder of one-sweep acquisitions as a campaign"
+    )
+    take.add_argument("folder", type=Path)
+    take.add_argument("--band", type=float, nargs=2, default=(60.0, 250.0), metavar=("NEAR", "FAR"))
+    take.add_argument("--min-laps", type=float, default=2.0)
     run = commands.add_parser("reconstruct", help="reconstruct each acquisition, one at a time")
     run.add_argument("out", type=Path)
     run.add_argument("--depth-band", type=float, nargs=2, metavar=("NEAR", "FAR"))
     run.add_argument("--workers", type=int, default=6)
+    rate = commands.add_parser("score", help="score each reconstructed acquisition in turn")
+    rate.add_argument("out", type=Path)
+    rate.add_argument("subject", choices=("ball", "target"))
+    rate.add_argument("--band", type=float, nargs=2, default=(60.0, 250.0), metavar=("NEAR", "FAR"))
+    rate.add_argument("--stride", type=int, help="score every n-th posed frame")
     table = commands.add_parser("summary", help="tabulate the acquisitions' reconstructions")
     table.add_argument("out", type=Path)
     args = parser.parse_args(argv)
-    if args.command == "split":
-        pieces = split(
-            args.capture,
-            args.out,
-            band=tuple(args.band),
-            min_laps=args.min_laps,
-            margin=args.margin,
+    if args.command in ("split", "adopt"):
+        pieces = (
+            split(
+                args.capture,
+                args.out,
+                band=tuple(args.band),
+                min_laps=args.min_laps,
+                margin=args.margin,
+            )
+            if args.command == "split"
+            else adopt(args.folder, band=tuple(args.band), min_laps=args.min_laps)
         )
         for piece in pieces:
             laps = "-" if piece.laps is None else f"{piece.laps:.2f}"
@@ -334,6 +476,8 @@ def main(argv: list[str] | None = None) -> int:
         return 0 if any(piece.used for piece in pieces) else 1
     if args.command == "reconstruct":
         return reconstruct(args.out, args.depth_band, args.workers)
+    if args.command == "score":
+        return score(args.out, args.subject, args.band, args.stride)
     for row in summary(args.out):
         print(json.dumps(row))
     return 0

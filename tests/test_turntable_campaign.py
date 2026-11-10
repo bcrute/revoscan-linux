@@ -129,3 +129,46 @@ def test_a_piece_under_the_laps_asked_for_is_reported_and_not_used(
     assert [piece.used for piece in pieces] == [True, False]
     assert "laps" in pieces[1].reason
     assert not (tmp_path / "out" / "acquisition-01").exists()
+
+
+def test_the_summary_carries_each_pieces_scores_corrected_and_factory(tmp_path: Path) -> None:
+    campaign = _campaign()
+    folder = tmp_path / "piece-1"
+    folder.mkdir()
+    (folder / "score-ball.json").write_text(
+        json.dumps({"error_mm": 0.12, "fused": {"inlier_fraction": 0.97}, "in_tolerance": True})
+    )
+    (folder / "score-ball-factory.json").write_text(
+        json.dumps({"error_mm": -0.25, "fused": {"inlier_fraction": 0.96}, "in_tolerance": True})
+    )
+
+    columns = campaign._score_columns(folder)
+
+    assert columns == {
+        "ball_error_mm": 0.12,
+        "ball_inliers": 0.97,
+        "in_tolerance": True,
+        "ball_error_mm_factory": -0.25,
+        "ball_inliers_factory": 0.96,
+        "in_tolerance_factory": True,
+    }
+
+
+def test_adopt_takes_separate_acquisitions_and_leaves_out_a_disturbed_or_short_one(
+    tmp_path: Path, turning: list[bytes]
+) -> None:
+    campaign = _campaign()
+    empty = np.zeros(400 * 640, dtype="<u2").tobytes()
+    _write_sweep(tmp_path / "ball-01", turning * 3)
+    _write_sweep(tmp_path / "ball-02", turning * 2 + [empty] * 2 + turning)
+    _write_sweep(tmp_path / "ball-03", turning + turning[: TURN // 2])
+    (tmp_path / "sitting.json").write_text("[]")
+
+    pieces = campaign.adopt(tmp_path, band=(100.0, 260.0), min_laps=2.0, min_lag=8)
+
+    assert [piece.folder for piece in pieces] == ["ball-01", "ball-02", "ball-03"]
+    assert [piece.used for piece in pieces] == [True, False, False]
+    assert pieces[0].period == TURN and pieces[0].last == 3 * TURN - 1
+    assert pieces[1].reason.startswith("disturbed at frames")
+    report = json.loads((tmp_path / "campaign.json").read_text())
+    assert [piece["used"] for piece in report["pieces"]] == [True, False, False]
