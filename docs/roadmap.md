@@ -516,3 +516,21 @@ the application (Stage 0 or 1; the CLI's was made on 2026-11-09).
   recipe sweep through `tools/turntable_sitting.py`, live): 2300 frames kept,
   no drops, 10000 / 10000 / 0 read back and restored in the stream; `adopt`
   found a period of 936 frames, 2.46 turns.
+- 2026-11-09, R6 step 2a written before the data (replay; the hand-held sitting
+  is step 2b). Does the live tracker drift more when every frame of a 9 fps
+  stream is offered? Data: `r6-b-10ft-10ms` (9.04 fps, 0.38 degrees and a median
+  0.23 mm of surface travel per frame). The window's tracker
+  (`IncrementalTracker`, scipy backend, 900 preview points, corrected
+  deprojection, band 60-250) is offered every frame at stride 1, 2, 4 and 8
+  (9.0, 4.5, 2.3 and 1.1 fps of the same motion), with no stop at a loss.
+  Reference: the coherent turntable model's poses (`poses-r6b.json`). Measures
+  per stride: accepted of offered, terminal losses (three refusals in a row),
+  and the rotation between the tracker's pose and the reference at the accepted
+  frame nearest one turn (frame 944) and at the last. Expectation: per-step
+  errors add as a random walk, so stride 1 drifts about 1.4 times stride 2 per
+  turn. Pass (every frame may be kept at 9 fps): stride 1's drift at one turn is
+  at most 1.5 times stride 2's, or under 0.5 degrees, and stride 1 has no
+  terminal loss that stride 2 lacks. Fail: the hand-held recipe at 9 fps keeps
+  a spacing (decimate 2 or the hold-spacing controller), decided before the
+  Stage 3 sitting. A turntable's motion is smooth; what a hand does to the
+  motion prior is left to step 2b.

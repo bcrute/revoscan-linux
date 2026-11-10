@@ -85,8 +85,8 @@ and the exposure default 10 ms (`d7f26e5`), and the window gained a distance
 line above the rotation readout, the median depth in millimetres judged
 against that range (`f172141`). Since 2026-11-09 the sweep records its band as the
 window already did, and `scanner3d reconstruct` reads a capture's recorded band
-before the config. The default clip stays 60 to 300 until Stage 1 chooses the
-recipe's band (roadmap, Stage 1, tooling). The fringe-order alias law found on 2026-09-04 (one order per 0.0054
+before the config. The recipe's band is 60 to 250 (Stage 1, 2026-11-09),
+passed to `reconstruct` explicitly; the default clip stays 60 to 300. The fringe-order alias law found on 2026-09-04 (one order per 0.0054
 per mm of reciprocal depth) spans roughly 100 to 200 mm, so the phantom
 returns are what scanning beyond range looks like.
 
@@ -97,7 +97,8 @@ the frame time, which the shipped path leaves at 20 ms, so a 10 ms capture still
 delivers 4.6 fps (measured 2026-11-09). The September probes' 9 fps set the frame
 time to 10 ms as well. `sweep --frame-time-ms 10` does that since 2026-11-09 and
 delivered 9.04 fps live; the window reads the same setting from `[captures]
-depth_frame_time_ms` (fake-tested, not yet live). The
+depth_frame_time_ms` (fake-tested, not yet live), and the sweep's 9 fps is the
+Stage 1 recipe. The
 application config had never held `depth_exposure_ms` and no capture record
 carried one, so every application capture to that day ran at 20 ms. The 2026-09-10
 full-turn test rejected 10 ms as undersized; that was an unconverged
@@ -109,23 +110,22 @@ blamed on the sensor turned out to be registration.
 
 ## Next steps, in order
 
-The plan with phases and exit criteria is [roadmap.md](roadmap.md); the
-list below is its Phase 1.5 and Phase 2 in brief. The 2026-10-15 review of
-the uncommitted code is [code-review-20261015.md](code-review-20261015.md).
+The plan with stages and exit criteria is [roadmap.md](roadmap.md), and its
+status log is the running record. In brief, as of 2026-11-09:
 
-1. With the 10 ms default (since 2026-10-15; the window's exposure path is
-   fake-tested only, so have the replug procedure at hand), place the cue ball
-   and the printed platform at 120 to 150 mm, and capture both on the turntable.
-   Compare per-frame noise, valid-pixel fraction and tracking survival against
-   the existing 200+ mm captures before touching any registration code.
-2. Done 2026-10-15 for the distance readout and the envelope; the default
-   clip can now change, since captures record their band (2026-11-09); the
-   value is a Stage 1 recipe choice (roadmap).
-3. Repeat the platform at the fixed recipe three times, independently, and
-   re-score the dimensions.
-4. Chalk one real chassis part and scan it hand-held at 10 ms inside range.
-5. Only then revisit tracking gates and the metric correction, on in-range
-   data.
+1. Done: Stage 0 (the application runs the in-range code) and the Stage 1
+   measurements. The scanner sits at about 172 mm pooled over a turn of the
+   target, noise is flat from 140 to 200 mm, no alias phantoms are seen, and a
+   10 ms frame time gives 9.04 fps at no measured cost. The recipe is frozen in
+   [capture-guide.md](capture-guide.md) and the instrument report heads
+   [metric-accuracy.md](metric-accuracy.md).
+2. Next, with the owner: Sitting 2 ([sitting-2.md](sitting-2.md)), about an
+   hour of lifting and replacing the cue ball and the target on the turntable.
+   The first ball acquisition decides the metric correction (R2); the other ten
+   are Stage 2's consistency test.
+3. Then hand-held (Stage 3) at 9 fps, after replay checks of the speed readout
+   and the tracker at the higher rate, a detailed printed part (Stage 4), chalk
+   on metal (Stage 5), and the chassis (Stage 6).
 
 ## Housekeeping
 
