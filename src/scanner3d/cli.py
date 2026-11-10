@@ -2773,7 +2773,8 @@ def _sweep_capture_record(
     exposure record.
     """
     from scanner3d.capture_sequence import FRAME_GLOB, frame_times
-    from scanner3d.project import FRAME_TIMES_KEY
+    from scanner3d.preparation import DepthBandUnusable
+    from scanner3d.project import DEPTH_BAND_KEY, FRAME_TIMES_KEY
 
     capture: dict[str, object] = {
         "frames_requested": args.frames,
@@ -2797,6 +2798,15 @@ def _sweep_capture_record(
     capture["colour_frames"] = colour_written
     if session is not None:
         capture["depth_exposure"] = session.record()
+    # The band this setup is configured for, so a reconstruction of these
+    # frames months later clips them as intended rather than to whatever the
+    # config says by then. A band the config cannot state is said, not guessed.
+    try:
+        band, band_source = resolve_depth_band(None)
+    except (ConfigFileUnreadable, DepthBandUnusable) as exc:
+        capture["depth_band_unrecorded"] = str(exc)
+    else:
+        capture[DEPTH_BAND_KEY] = {**band.as_dict(), "source": band_source}
     return capture
 
 
@@ -3086,11 +3096,19 @@ def _depth_exposure_status(session: DepthExposureSession) -> int:
     return 0
 
 
-def resolve_depth_band(explicit: Sequence[float] | None) -> tuple[DepthBand, str]:
+def resolve_depth_band(
+    explicit: Sequence[float] | None,
+    *,
+    recorded: tuple[float, float] | None = None,
+    recorded_source: str = "capture record",
+) -> tuple[DepthBand, str]:
     """The depth band a registration clips to, and where it came from.
 
-    The command line wins over the config file, which wins over the sensor's
-    own interval. The source travels with the value because a band recorded
+    The command line wins over the band the capture recorded, which wins over
+    the config file, which wins over the sensor's own interval. The capture's
+    record comes before the file because it is the band the setup was
+    configured for when those frames were taken; the file says only what it is
+    configured for today. The source travels with the value because a band recorded
     in the file for one setup and forgotten looks, a month later, exactly
     like a scanner that has moved: the clip silently keeps the wrong part of
     the scene and the registration reports plausible numbers about it.
@@ -3104,6 +3122,8 @@ def resolve_depth_band(explicit: Sequence[float] | None) -> tuple[DepthBand, str
     if explicit is not None:
         near, far = explicit
         return ensure_depth_band(DepthBand(near=float(near), far=float(far))), "--depth-band"
+    if recorded is not None:
+        return ensure_depth_band(DepthBand(near=recorded[0], far=recorded[1])), recorded_source
     stated = configured_depth_band()
     if stated is not None:
         return ensure_depth_band(DepthBand(near=stated[0], far=stated[1])), (
@@ -3127,7 +3147,12 @@ def _cmd_reconstruct(args: argparse.Namespace) -> int:
         filter_statement,
         prepare_frame,
     )
-    from scanner3d.project import ProjectError, capture_frame_times, resolve_capture_input
+    from scanner3d.project import (
+        ProjectError,
+        capture_depth_band,
+        capture_frame_times,
+        resolve_capture_input,
+    )
     from scanner3d.reconstruction_readiness import ReconstructionRefused, evaluate_readiness
     from scanner3d.turntable import (
         TurntableNotDetected,
@@ -3175,8 +3200,13 @@ def _cmd_reconstruct(args: argparse.Namespace) -> int:
         return EXIT_CODES[DoctorStatus.INTERNAL_ERROR]
 
     try:
-        band, band_source = resolve_depth_band(args.depth_band)
-    except (ConfigFileUnreadable, DepthBandUnusable) as exc:
+        recorded_band = None if args.depth_band is not None else capture_depth_band(project_path)
+        band, band_source = resolve_depth_band(
+            args.depth_band,
+            recorded=recorded_band,
+            recorded_source=f"capture record ({project_path})",
+        )
+    except (ConfigFileUnreadable, DepthBandUnusable, ProjectError) as exc:
         print(f"reconstruction refused: {exc}", file=sys.stderr)
         return EXIT_CODES[exc.status]
 

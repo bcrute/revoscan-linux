@@ -710,6 +710,9 @@ def test_the_ordinary_sweep_sends_no_control_and_streams_exactly_as_before(
         "stopped_early",
         "stop_reason",
         "colour_frames",
+        # The band this setup is configured for, read back by reconstruct;
+        # recording it touches no device.
+        "depth_band",
     }
     assert not (out / depth_exposure.RECORD_NAME).exists()
     assert _requested_buffers(kernel) == [4, 0]

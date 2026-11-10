@@ -303,3 +303,87 @@ def test_no_metric_correction_registers_under_the_factory_record_and_says_so(
     assert deprojection["fy"] == FACTORY_INTRINSICS.values["fy"]
     assert deprojection["depth_scale"] == FACTORY_DEPTH_SCALE
     assert deprojection["metric_correction"] is None
+
+
+def _recorded(frames_dir: Path, band: object) -> Path:
+    from scanner3d.project import write_project
+
+    return write_project(frames_dir, source="sweep", capture={"depth_band": band})
+
+
+def test_the_band_a_capture_recorded_is_used_and_credited_to_its_record(
+    tmp_path: Path, monkeypatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    frames_dir = capture_of(tmp_path, frames=4)
+    scanning_registration(monkeypatch)
+    seen = _spy_prepare(monkeypatch)
+    project = _recorded(frames_dir, {"near": 95.0, "far": 215.0, "source": "default"})
+    # The record is the band those frames were taken for; the file says only
+    # what the setup is configured for today, and loses to it.
+    _write_config("[registration]\ndepth_band = [90, 210]\n")
+
+    code = main(["reconstruct", str(frames_dir), "--json"])
+
+    payload = json.loads(capsys.readouterr().out)
+    assert code == 0
+    assert seen == [DepthBand(near=95.0, far=215.0)] * 4
+    assert payload["command"]["depth_band"] == {
+        "near": 95.0,
+        "far": 215.0,
+        "source": f"capture record ({project})",
+    }
+
+
+def test_the_command_line_wins_over_the_capture_record(
+    tmp_path: Path, monkeypatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    frames_dir = capture_of(tmp_path, frames=4)
+    scanning_registration(monkeypatch)
+    seen = _spy_prepare(monkeypatch)
+    _recorded(frames_dir, {"near": 95.0, "far": 215.0})
+
+    code = main(["reconstruct", str(frames_dir), "--json", "--depth-band", "100", "200"])
+
+    payload = json.loads(capsys.readouterr().out)
+    assert code == 0
+    assert seen == [DepthBand(near=100.0, far=200.0)] * 4
+    assert payload["command"]["depth_band"]["source"] == "--depth-band"
+
+
+@pytest.mark.parametrize(
+    "band",
+    [{"near": 95.0}, {"near": 215.0, "far": 95.0}, {"near": "95", "far": 215.0}, [95, 215]],
+)
+def test_a_recorded_band_that_is_not_two_numbers_in_order_is_refused(
+    tmp_path: Path, monkeypatch, capsys: pytest.CaptureFixture[str], band: object
+) -> None:
+    frames_dir = capture_of(tmp_path, frames=4)
+    scanning_registration(monkeypatch)
+    seen = _spy_prepare(monkeypatch)
+    _recorded(frames_dir, band)
+
+    code = main(["reconstruct", str(frames_dir)])
+
+    err = capsys.readouterr().err
+    assert code == EXIT_CODES[DoctorStatus.UNSUPPORTED_MODE]
+    assert "reconstruction refused" in err
+    assert "--depth-band" in err
+    assert seen == []
+
+
+def test_a_sweep_records_the_band_its_setup_is_configured_for(tmp_path: Path) -> None:
+    from argparse import Namespace
+
+    from scanner3d.cli import _sweep_capture_record
+
+    args = Namespace(frames=10, decimate=1, duration=None, output=tmp_path)
+    record = _sweep_capture_record(args, written=0, colour_written=0, result=None, session=None)
+    assert record["depth_band"] == {
+        "near": DEPTH_CLIP_NEAR,
+        "far": DEPTH_CLIP_FAR,
+        "source": "default",
+    }
+
+    path = _write_config("[registration]\ndepth_band = [90, 210]\n")
+    record = _sweep_capture_record(args, written=0, colour_written=0, result=None, session=None)
+    assert record["depth_band"] == {"near": 90.0, "far": 210.0, "source": str(path)}

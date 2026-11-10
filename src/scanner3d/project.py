@@ -31,6 +31,7 @@ Rules
 from __future__ import annotations
 
 import json
+import math
 import os
 import tempfile
 from collections.abc import Mapping, Sequence
@@ -301,6 +302,44 @@ def capture_frame_times(paths: Sequence[Path], project_path: Path | None) -> tup
             first = float(recorded[0]) if recorded else 0.0
             return tuple(float(value) - first for value in recorded)
     return frame_times(paths)
+
+
+#: The capture record's depth band, ``{"near": mm, "far": mm}`` with a ``source``
+#: beside them from the sweep: the band the setup was configured for when the
+#: frames were taken, which a reconstruction of them uses unless told otherwise.
+DEPTH_BAND_KEY: Final = "depth_band"
+
+
+def capture_depth_band(project_path: Path | None) -> tuple[float, float] | None:
+    """The depth band a capture recorded, as (near, far), or None when it recorded none.
+
+    A capture taken before the record existed, or adopted, has none, and its
+    reconstruction falls back to the config as it always did. A record that is
+    there but is not two finite numbers in order raises
+    :class:`ProjectInvalid`: half a band read as no band would clip the frames
+    to whatever the config says today, which is the silent drift the record
+    exists to stop.
+    """
+    if project_path is None:
+        return None
+    recorded = read_project(project_path).capture.get(DEPTH_BAND_KEY)
+    if recorded is None:
+        return None
+    near = recorded.get("near") if isinstance(recorded, dict) else None
+    far = recorded.get("far") if isinstance(recorded, dict) else None
+    if (
+        isinstance(near, bool)
+        or isinstance(far, bool)
+        or not isinstance(near, (int, float))
+        or not isinstance(far, (int, float))
+        or not (math.isfinite(near) and math.isfinite(far))
+        or not 0.0 <= near < far
+    ):
+        raise ProjectInvalid(
+            f"{project_path} records a depth band that is not two numbers in order "
+            f"({recorded!r}); state one with --depth-band"
+        )
+    return float(near), float(far)
 
 
 def update_capture(path: Path, **fields: object) -> None:
