@@ -286,7 +286,7 @@ recorded here even when it is negative.
 | R2 | Is the metric correction valid in range? | cue ball at the chosen range | keep, refit or drop | open |
 | R3 | Does the turntable model hold at range and 10 ms? | capture of at least 2.2 laps (230 s at the current speed) | Stage 2 | open; a 1.3-lap capture came back incoherent on 2026-11-09 |
 | R4 | Do alias phantoms persist in range? | scene statistics; empty background | band and background rule | none in the current setup at 163 mm (2026-11-09); re-check per scene |
-| R5 | How much accuracy does fusion cost? ("fusion inflates, never shrinks") | synthetic, then ball | fusion settings | open |
+| R5 | How much accuracy does fusion cost? ("fusion inflates, never shrinks") | synthetic, then ball | fusion settings | synthetic answered (2026-11-09): the mesh holds the points within 0.07 mm up to 0.84 mm voxels; at 1.05 (the whole chassis in one field) short faces alias by up to 0.33 mm, so a finer field for large parts is a Stage 4 item; random 0.5 degree pose error inflates the ball 0.07 mm. Real ball: Sitting 2 |
 | R6 | Does a 10 ms frame time (about 9 fps; exposure alone leaves 4.6) cost anything in noise, and does it improve hand-held tracking? | live turntable A/B; then a hand-held sitting | Stage 1 recipe, Stage 3 | step 1 passed (2026-11-09): no cost, recipe takes it; hand-held open (Stage 3) |
 | R7 | Can a conditioning gate catch small-patch drift without refusing good frames on small objects? | replay bank with drift ground truth | tracker | open |
 | R8 | How much error accumulates across several views of a detailed part? | synthetic detailed part (the simulator needs a mesh shape and a hand-held path), then real | Stage 4 | open |
@@ -552,3 +552,23 @@ the application (Stage 0 or 1; the CLI's was made on 2026-11-09).
   a large part (tiles, or a sparse field). Separately, and with no pass line,
   how far a pose error of 0.1 to 0.5 degrees per frame inflates the fused
   ball, as the budget the registration has to meet.
+- 2026-11-09, R5 result (`/home/ben/scans/diagnostics/20261109-r5-mesh/`,
+  36 frames a turn, camera 30 degrees above the table). Passes up to 0.84 mm,
+  fails at 1.05. The ball mesh reads within 0.018 mm of the points at every
+  voxel (0.24, 0.45, 0.84, 1.05). The 6 mm target base, whose mid-height
+  faces span about six voxels at the coarsest size, reads within 0.05 mm at
+  0.29 and 0.84, and 0.28 mm wide in X at 1.05. A diagnostic run after the
+  verdict, re-fusing the box with the grid origin shifted by a quarter, a half
+  and three quarters of a voxel, shows it is systematic aliasing, not chance:
+  the error moves with where the grid falls, from -0.07 to +0.05 mm at 0.84 and
+  from -0.04 to +0.33 mm at 1.05 (`r5-grid-shift.json`). So the whole chassis
+  in one field, which the export would fuse at 1.05 mm, would put up to 0.33 mm
+  of grid error on short faces. Half the chassis, at 0.84, is just inside, but
+  with little margin. Dimensions at 1.05 mm are read from the points, and
+  Stage 4 has a work item: a finer field over a large part (tiles of the same
+  field at 0.5 mm or finer, or a sparse field), proved on the same synthetic
+  box. Pose budget, from the ball with random per-frame rotation about the
+  table centre: 0.1, 0.25 and 0.5 degrees inflate the fused points by 0.015,
+  0.036 and 0.069 mm and the 0.24 mm mesh by 0.010, 0.028 and 0.048. Random
+  per-frame error is cheap. The registration's risk is correlated error
+  (drift, a wrong axis), which this does not model.
