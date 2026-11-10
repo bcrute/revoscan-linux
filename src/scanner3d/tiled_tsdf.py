@@ -250,9 +250,22 @@ def tiled_surface(
 
     occupied: set[tuple[int, int, int]] = set()
     for samples in placed():
-        for signs in itertools.product((-1.0, 1.0), repeat=3):
-            shifted = samples + reach * np.asarray(signs)
-            index = np.floor((shifted - origin) / block_size).astype(np.int64)
+        # Samples first collapse to cells one reach wide (a 1-D key sorts
+        # fast; unique rows of a few hundred thousand samples do not). A cell
+        # grown by the reach on every side is narrower than a block, so its
+        # eight corners name every block any of its samples can write.
+        cells = np.floor((samples - origin) / reach).astype(np.int64)
+        low = cells.min(axis=0)
+        span = cells.max(axis=0) - low + 1
+        keys = np.unique(
+            ((cells[:, 0] - low[0]) * span[1] + (cells[:, 1] - low[1])) * span[2]
+            + (cells[:, 2] - low[2])
+        )
+        rest, k = np.divmod(keys, span[2])
+        i, j = np.divmod(rest, span[1])
+        cell_low = origin + reach * (np.column_stack([i, j, k]) + low)
+        for corner in itertools.product((-reach, 2.0 * reach), repeat=3):
+            index = np.floor((cell_low + np.asarray(corner) - origin) / block_size).astype(np.int64)
             occupied.update(map(tuple, np.unique(index, axis=0).tolist()))
         if len(occupied) > max_blocks:
             raise TiledTsdfNotAllowed(
