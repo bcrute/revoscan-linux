@@ -323,7 +323,7 @@ works on defaults that can be undone.
 | --- | --- | --- |
 | 1. Done 2026-11-09 | Merge approved. Chassis about 610 x 150 mm, steel and aluminium. Bars accepted (5 of 5 turntable, 8 of 10 hand-held). Chalk spray on the chassis approved. The USB stays on the powered hub. Picking the chassis dimensions to score is still to come. | score length, width and the hole patterns the agent proposes at Stage 6 |
 | 2. Stage 1 to 2 | Ready: [sitting-2.md](sitting-2.md). About an hour beside the turntable, mostly waiting: six ball acquisitions (the first is R2's) and five of the target, lifted and replaced on the script's prompt | Stage 2 waits; agent works Stage 3 replay and simulation |
-| 3. Stage 3 | About ten hand-held captures from a written script | Stage 3 waits; agent works replay and Stage 4 simulation |
+| 3. Stage 3 | About ten hand-held captures: [sitting-3.md](sitting-3.md), drafted 2026-11-09, ready once Stage 2 passes; its first capture checks the window runs at 9 fps | Stage 3 waits; agent works replay and Stage 4 simulation |
 | 4. Stage 4 | Offer or print a detailed test part; caliper its dimensions; hand-held captures | simulation only |
 | 5. Stage 5 | Coat and measure a spare metal part | Stage 5 waits |
 | 6. Stage 6 | The chassis, and the CAD import | none |

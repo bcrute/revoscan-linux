@@ -363,7 +363,8 @@ install and must be restarted to pick up a change.
 3. Empty room or matte black cloth behind; no sunlight or screens.
 4. Exposure 10 ms (the default) for a white or matte part; 20 ms only for a dark
    or metallic one you have not chalked.
-5. Scanner on a root USB port; 2 s since the last stream.
+5. Scanner on the owner's powered hub (it always runs at USB 2 speed; the hub
+   is for power, owner 2026-11-09); 2 s since the last stream.
 6. Turntable: speed readout good, two laps. Hand-held: every frame, 2-3 cm/s,
    start slow, scan across corners, pause over scanned surface after a loss.
 7. Afterwards: the preview stays off; read the log, then Reconstruct.
