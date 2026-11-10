@@ -233,7 +233,10 @@ recipe. This stage measures:
   and how small a hole comes back measured rather than guessed;
 - what the fusion does to edges, thin walls and small features;
 - a viewing path that covers a detailed part, written down as the recipe for
-  Stage 6.
+  Stage 6. It starts from R9: a low ring (about 30 degrees) and a high ring
+  (about 60 degrees, which is what reaches pocket floors), with faces that look
+  into narrow gaps either seen with the part turned on its side or reported as
+  inferred.
 
 Exit: the longest span and the preselected features in tolerance on three
 independent acquisitions.
@@ -290,7 +293,7 @@ recorded here even when it is negative.
 | R6 | Does a 10 ms frame time (about 9 fps; exposure alone leaves 4.6) cost anything in noise, and does it improve hand-held tracking? | live turntable A/B; then a hand-held sitting | Stage 1 recipe, Stage 3 | step 1 passed (2026-11-09): no cost, recipe takes it; step 2a passed on replay (every frame may be offered; mid-turn drift grows as a random walk, 5.5 degrees at stride 1 against 3.7 at 2); step 2b hand-held open (Stage 3) |
 | R7 | Can a conditioning gate catch small-patch drift without refusing good frames on small objects? | replay bank with drift ground truth | tracker | open |
 | R8 | How much error accumulates across several views of a detailed part? | synthetic detailed part (the simulator needs a mesh shape and a hand-held path), then real | Stage 4 | open |
-| R9 | How much of a detailed part is actually observed, and from which angles? | synthetic visibility, then printed part | viewing recipe | open |
+| R9 | How much of a detailed part is actually observed, and from which angles? | synthetic visibility, then printed part | viewing recipe | synthetic answered for the printed target (2026-11-09): rings at 30 and 60 degrees see 96.6% from two directions, within 0.5 points of every ring from 10 to 90 combined (97.0%); the 60 degree ring is what reaches the pocket floor (0% to 95%); about 3% (faces looking into narrow gaps) is seen from no ring. Real check: Sitting 3's target captures through the target gate |
 | R10 | Smallest hole and thinnest wall measured rather than inferred | printed hole and wall gauge | Stage 6 expectations | open |
 | R11 | Coating return and bias on steel and aluminium | spare part, one sitting | Stage 5 | open |
 | R12 | Does reconstruction scale to thousands of frames in many pieces, in acceptable time and memory? | concatenated recordings; profile the 7 minute run | Stage 4, Stage 6 | open; the tiled field (2026-11-09) fuses 574 mm at 0.45 mm in 0.61 GB, but at about 1.2 s a frame, and a whole chassis mesh will likely pass 1M vertices; step 1 (2026-11-09) failed, so every frame is fused (2300 target frames take 44 min); step 2 (2026-11-09) spreads blocks over processes with an identical mesh, 2 times faster on this loaded PC, short of its 0.3 s a frame line; the export and the window use the tiled field for large parts (2026-11-09) |
@@ -774,3 +777,22 @@ the application (Stage 0 or 1; the CLI's was made on 2026-11-09).
   surface). Fail: the surfaces short of 90% are named, with the ring that
   closes each (from the sweep) or "not seen from any ring" (geometric
   occlusion, to be scanned with the part turned or reported as inferred).
+- 2026-11-09, R9 step 2 result: FAIL by 0.4 points, and the line sat at the
+  ceiling. Plan B saw 96.6% of points from 2 or more directions (plan A 94.9%);
+  six surfaces were short of 90%: plateau side 81%, 3 mm rail side 87%, 6 mm
+  rail side 88%, step sides 2 mm 82%, 10 mm 55%, 5 mm 50%. The fail clause's
+  naming, from the union of every ring from 10 to 90 degrees (972 views): that
+  union reaches only 97.0% (97.1% from one direction), and 350 points are seen
+  from no ring at all (plateau side 237, ramp side 38, step sides 31, 21 and 9,
+  6 mm rail side 14): faces that look into the narrow gaps beside the ramp and
+  the plateau. Those five surfaces are "not seen from any ring"; the 3 mm rail
+  side closes only with several rings combined (100% in the union, no single
+  ring above 78%). The 60 degree ring is what reaches the pocket floor (0% in
+  plan A, 95% in B) and its walls (69% to over 97%). Consequence, as
+  registered: the Stage 4 viewing recipe starts from the two rings and names
+  gap-facing faces as needing the part turned on its side or reported as
+  inferred; Sitting 3's notes say the same, and none of those faces is scored
+  there. The pass line was set without knowing the geometric ceiling; R9's
+  real check is Sitting 3's target captures through the target gate. Evidence:
+  `/home/ben/scans/diagnostics/20261109-r9-visibility/` (r9-step2.json,
+  r9-step2-union.json and the script that made it).

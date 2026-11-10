@@ -75,3 +75,9 @@ within 0.475 and 0.445), and checks whether the software's own verdict agrees.
 Captures that fail are replayed through tracker changes on the whole bank, never
 one at a time, and a second sitting of the same shape is asked for only once a
 change has been proved on replay.
+
+What the two rings can see was simulated beforehand (roadmap R9, 2026-11-09):
+on the printed target they reach about 96.6% of the surface from two or more
+directions. What they miss, mostly the faces of the steps and the plateau that
+look into the gaps beside the ramp, no ring at any height sees either, so those
+faces come back filled in rather than measured. None of them is scored here.
