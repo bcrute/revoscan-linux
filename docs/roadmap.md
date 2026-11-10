@@ -297,7 +297,7 @@ recorded here even when it is negative.
 | R9 | How much of a detailed part is actually observed, and from which angles? | synthetic visibility, then printed part | viewing recipe | synthetic answered for the printed target (2026-11-09): rings at 30 and 60 degrees see 96.6% from two directions, within 0.5 points of every ring from 10 to 90 combined (97.0%); the 60 degree ring is what reaches the pocket floor (0% to 95%); about 3% (faces looking into narrow gaps) is seen from no ring. Real check: Sitting 3's target captures through the target gate |
 | R10 | Smallest hole and thinnest wall measured rather than inferred | printed hole and wall gauge | Stage 6 expectations | open |
 | R11 | Coating return and bias on steel and aluminium | spare part, one sitting | Stage 5 | open |
-| R12 | Does reconstruction scale to thousands of frames in many pieces, in acceptable time and memory? | concatenated recordings; profile the 7 minute run | Stage 4, Stage 6 | open; the tiled field (2026-11-09) fuses 574 mm at 0.45 mm in 0.61 GB, but at about 1.2 s a frame; step 1 (2026-11-09) failed, so every frame is fused (2300 target frames take 44 min); step 2 (2026-11-09) spreads blocks over processes with an identical mesh, 2 times faster on this loaded PC, short of its 0.3 s a frame line; the export and the window use the tiled field for large parts (2026-11-09); step 3 failed on the writers' 128 MiB byte ceiling and step 4 (2026-11-10) raised it and the tiled vertex ceiling to the writers' 4M/8M counts: a 2.46M-vertex surface exports in 200 s at 6.0 GB, 0.022 mm median from the truth |
+| R12 | Does reconstruction scale to thousands of frames in many pieces, in acceptable time and memory? | concatenated recordings; profile the 7 minute run | Stage 4, Stage 6 | open; the tiled field (2026-11-09) fuses 574 mm at 0.45 mm in 0.61 GB, but at about 1.2 s a frame; step 1 (2026-11-09) failed, so every frame is fused (2300 target frames take 44 min); step 2 (2026-11-09) spreads blocks over processes with an identical mesh, 2 times faster on this loaded PC, short of its 0.3 s a frame line; the export and the window use the tiled field for large parts (2026-11-09); step 3 failed on the writers' 128 MiB byte ceiling and step 4 (2026-11-10) raised it and the tiled vertex ceiling to the writers' 4M/8M counts: a 2.46M-vertex surface exports in 200 s at 6.0 GB, 0.022 mm median from the truth; step 5 (2026-11-10) cached lattice offsets, bit-identical but 19.1% faster against a 20% line, dropped. Time decided by default 2026-11-10 (agent, owner may override): about 0.5 s a frame, some 30 minutes for a chassis export on 8 processes, is accepted for Stage 6; reopened if the owner objects or Stage 4 shows exports blocking iteration. What remains is Stage 6's real run |
 
 ## Ground rules
 
@@ -335,7 +335,7 @@ works on defaults that can be undone.
 ## Carried over from Phase 1
 
 Review item 7 (Stage 3); the first live 10 ms capture from the application
-(Stage 0 or 1; the CLI's was made on 2026-11-09).
+(Sitting 3's capture 1 checks it; the CLI's was made on 2026-11-09).
 
 Looked at 2026-11-10, review item 7 (the review's items 1 and 2), left for
 Stage 3 as ordered: both change live tracking and are judged on replay of
