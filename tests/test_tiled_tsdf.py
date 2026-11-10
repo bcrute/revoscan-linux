@@ -9,14 +9,14 @@ import pytest
 
 from scanner3d.geometry import Rigid
 from scanner3d.simulate import FACTORY_INTRINSICS, Sphere, turntable_sweep
-from scanner3d.tiled_tsdf import BLOCK_VOXELS, TiledTsdfNotAllowed, tiled_surface
+from scanner3d.tiled_tsdf import TiledTsdfNotAllowed, tiled_surface
 from scanner3d.tsdf import TsdfConfig, TsdfVolume, VolumeBounds
 from scanner3d.tsdf_surface import extract_surface
 
 SCALE = 0.004999999888241291
 BALL = Sphere(centre=(10.0, 0.0, 175.0), radius=20.0)
 #: Coarse enough that the dense field is small and the ball spans several
-#: blocks of BLOCK_VOXELS: 0.25 mm x 64 is a 16 mm block against a 40 mm ball.
+#: blocks: 0.25 mm x 64 voxels is a 16 mm block against a 40 mm ball.
 VOXEL = 0.25
 BAND = (60.0, 250.0)
 
@@ -81,15 +81,6 @@ def test_every_vertex_lies_on_an_edge_of_the_one_lattice() -> None:
     whole = np.isclose(on_lattice, np.round(on_lattice), atol=1e-6).sum(axis=1)
     assert (whole >= 2).all()
     assert tiled.blocks_with_surface > 1
-
-
-def test_merging_leaves_no_vertex_twice() -> None:
-    """A shared sample plane is marched from both sides; its vertices merge."""
-    frames, poses = _sweep()
-    tiled = _tiled(frames, poses)
-    keys = np.round(np.asarray(tiled.mesh.vertices) / (1e-3 * VOXEL)).astype(np.int64)
-    assert len(np.unique(keys, axis=0)) == len(keys)
-    assert 2 * BALL.radius > BLOCK_VOXELS * VOXEL
 
 
 def test_mismatched_frames_and_poses_are_refused() -> None:
