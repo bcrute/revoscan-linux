@@ -534,3 +534,21 @@ the application (Stage 0 or 1; the CLI's was made on 2026-11-09).
   a spacing (decimate 2 or the hold-spacing controller), decided before the
   Stage 3 sitting. A turntable's motion is smooth; what a hand does to the
   motion prior is left to step 2b.
+- 2026-11-09, R5 written before the data (simulation). The mesh the owner takes
+  into CAD is the TSDF zero level set from `reconstruction_export`, at a voxel
+  size chosen from the extent to fit 256^3 cells: 0.30 mm for a 70 mm scene
+  (the ball alone), 0.45 for the target with its platform, 0.84 for half the
+  chassis and 1.05 for the whole (arithmetic, `choose_tsdf_resolution`). Does
+  the mesh hold the dimensions the points hold? Synthetic: the cue ball
+  (57.265) and a 91.77 x 81.74 x 12 box, rendered by `simulate` under exact
+  turntable poses with 0.05 mm depth jitter (twice the measured floor), fused
+  and extracted exactly as the export does, at the export's own voxel and
+  forced to 0.45, 0.84 and 1.05. Measures: sphere fit to the mesh vertices; box
+  widths by the mid-height opposing-face scorer on the vertices; the same on
+  the fused points as the control. Pass (the mesh may be scored and trusted at
+  that voxel): every dimension within 0.1 mm (a quarter of the smallest
+  tolerance) of the points' reading. Fail at a voxel: dimensions at that size
+  are read from the points, and Stage 4 gets a work item for a finer field over
+  a large part (tiles, or a sparse field). Separately, and with no pass line,
+  how far a pose error of 0.1 to 0.5 degrees per frame inflates the fused
+  ball, as the budget the registration has to meet.
