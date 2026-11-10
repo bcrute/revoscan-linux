@@ -13,8 +13,8 @@ not establish.
 ## What works today
 
 The capture side is solid. The scanner is found from sysfs string descriptors rather than
-`/dev/videoN` numbering, depth frames stream at the hardware's 4.5 fps at the power-on exposure
-and about 9 fps at 10 ms, the colour camera is pumped alongside the depth stream (it delivers
+`/dev/videoN` numbering, depth frames stream at about 4.5 fps (the frame rate follows the frame
+time, which stays at 20 ms; a 10 ms exposure alone does not raise it), the colour camera is pumped alongside the depth stream (it delivers
 nothing on its own), and every capture writes a `scan.scanner3d` project file beside its frames
 recording the depth band, frame spacing, exposure and, after each reconstruction, where the output
 went. The depth exposure defaults to 10 ms (since 2026-10-15; `depth_exposure_ms` in the config
@@ -155,7 +155,7 @@ Two recommendations follow from the 2026-10-15 audit:
 
 - **Leave the exposure at its 10 ms default for white prints.** The 20 ms power-on exposure
   saturates white PLA with a fringe-periodic bias of about 0.5 mm; 10 ms cuts plane RMS on the
-  same pixels from 0.41 to 0.039 mm and roughly doubles the frame rate. Dark parts may still want
+  same pixels from 0.41 to 0.039 mm; the frame rate stays at about 4.6 fps. Dark parts may still want
   20 ms (`depth_exposure_ms = 20`, or the window's exposure choice).
   A shorter exposure applies to the capture's own stream only, with the preview staying at
   20 ms and the colour camera off for that capture, and the window will not start another

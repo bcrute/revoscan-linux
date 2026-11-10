@@ -26,7 +26,7 @@ guide is detail on them, or on what follows from them.
 | Decision | Do this | Why |
 | --- | --- | --- |
 | Working distance | 120-150 mm from the sensor to the subject; never past 200 mm | the MINI's published range is 100-200 mm; closer measured 1.7x more self-consistent than 250 mm; every capture on disk to date sat at 200-273 mm (audit 2026-10-15) |
-| Exposure | 10 ms (the default) for white or matte subjects; 20 ms for dark or metallic ones | 20 ms saturates white PLA and bends every frame by about 0.5 mm; 10 ms also doubles the frame rate |
+| Exposure | 10 ms (the default) for white or matte subjects; 20 ms for dark or metallic ones | 20 ms saturates white PLA and bends every frame by about 0.5 mm; the frame rate stays at about 4.6 fps either way |
 | Background | matte, dark cloth hung at least 30 cm behind the subject, or nothing within 50 cm | a surface about 26 cm behind the turntable aliases to 60-130 mm and lands inside the near clip as phantoms |
 | Subject | matte, light, asymmetric; chalk spray on metal and dark plastic | anodised aluminium and black plastic returned about 2% depth (2026-10-01); 63-98% of samples on an unprepared part were empty |
 | Scale reference | a sphere (the cue ball) or an upright cylinder on the platform | the one shape whose fit tells you about shear and scale; a lying cylinder does not |

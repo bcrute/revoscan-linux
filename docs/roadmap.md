@@ -129,8 +129,9 @@ Nothing is tuned here; it is measured.
   depths in a single capture, so the curve comes from the existing setup. A
   sitting extends it toward 120 mm.
 - **Choose the working distance on evidence.** The recipe says 120 to 150 mm.
-  The setup now sits at about 174 mm, which is inside the published 100 to
-  200 mm but past the recipe. Closer is less noisy but shows less of the part
+  The setup sat at about 174 mm and was moved to about 163 mm on 2026-11-09
+  (median depth of the turntable captures), inside the published 100 to 200 mm
+  but past the recipe. Closer is less noisy but shows less of the part
   per frame, and a 610 mm chassis rewards a large view, so the choice is a
   trade-off to measure rather than a move to 120 mm by default.
 - **Metric correction.** The baked-in correction (fy x 0.996, depth x 1.0015)
@@ -140,9 +141,9 @@ Nothing is tuned here; it is measured.
   current background? (Question R4 below.)
 - **Frame rate.** Delivery follows the frame-time register, not the exposure
   (hardware.md section 5). `sweep --exposure-ms 10` holds the frame time at 20 ms,
-  and it delivered 4.61 fps on 2026-11-09, so the statements in status.md and
-  capture-guide.md that 10 ms doubles the rate are wrong for the shipped path;
-  correct them. Add a frame-time setting (10 ms gave 9 fps in the September probes),
+  and it delivered 4.61 fps on 2026-11-09, so the statements that 10 ms doubles
+  the rate were wrong for the shipped path (corrected the same day in status.md,
+  tracking.md, capture-guide.md and the README). Add a frame-time setting (a 10 ms frame time gave 9 fps in the September probes),
   verify it live, restore in the right order, and measure whether it changes the
   noise. Both the sweep and the application need it.
 - **Tooling.** A campaign runner so the owner only lifts and replaces the object:
@@ -265,7 +266,7 @@ recorded here even when it is negative.
 | R3 | Does the turntable model hold at range and 10 ms? | capture of at least 2.2 laps (230 s at the current speed) | Stage 2 | open; a 1.3-lap capture came back incoherent on 2026-11-09 |
 | R4 | Do alias phantoms persist in range? | scene statistics; empty background | band and background rule | open |
 | R5 | How much accuracy does fusion cost? ("fusion inflates, never shrinks") | synthetic, then ball | fusion settings | open |
-| R6 | Does a 10 ms frame time (9 fps) cost anything in noise, and does it improve hand-held tracking? | live turntable A/B; then a hand-held sitting | Stage 1 recipe, Stage 3 | open |
+| R6 | Does a 10 ms frame time (about 9 fps; exposure alone leaves 4.6) cost anything in noise, and does it improve hand-held tracking? | live turntable A/B; then a hand-held sitting | Stage 1 recipe, Stage 3 | open |
 | R7 | Can a conditioning gate catch small-patch drift without refusing good frames on small objects? | replay bank with drift ground truth | tracker | open |
 | R8 | How much error accumulates across several views of a detailed part? | synthetic detailed part (the simulator needs a mesh shape and a hand-held path), then real | Stage 4 | open |
 | R9 | How much of a detailed part is actually observed, and from which angles? | synthetic visibility, then printed part | viewing recipe | open |
@@ -323,3 +324,65 @@ the application (Stage 0 or 1; the CLI's was made on 2026-11-09).
   First live captures of the adjusted setup, recorded above. Owner answers the
   same day: merge approved; chassis about 610 x 150 mm, steel and aluminium;
   consistency bars accepted; chalk spray approved on the chassis; goal approved.
+- 2026-11-09, R3 written before the data. Capture: at least 2.2 laps, 10 ms, band
+  60 to 250, code unchanged from the 1.3-lap run. Pass: coherence verdict coherent
+  (at least 75% agreement), the turntable model converged, and its frames per turn
+  within 1% of the image period. Fail: any of those missing. If it fails with the
+  full laps, lap count is ruled out as the cause and the seed is next.
+- 2026-11-09, step test on the 1.3-lap capture, 400 adjacent pairs: the object
+  turned 0.96 degrees after a short delivery gap (0.058 s) and 0.56 after a long one
+  (0.376 s). Delivery times do not describe when frames were taken, and the seed's
+  rate per interval is formed from them. R3b, written before the data: replace paired
+  delivery times with times smoothed over the pair (1-2-1 weights). Pass on that same
+  capture: the seed within 2% of 360 / 485 degrees per frame, and frames per turn
+  within 1% of 485. Coherence is reported; with 1.3 laps it may still fail.
+- 2026-11-09, the first R3 capture (`turn-10ms-2p3laps`, 1112 frames, no drops,
+  10 ms read back) is void for R3. The owner moved the scanner closer during it:
+  median depth stepped from 173.5 to 162.8 mm across frames 68 to 78, and only
+  frames after 80 match their copies one turn later (0.03 to 0.1 mm, against
+  8 to 10 mm before frame 68). Its reconstruct was stopped and the capture is kept
+  as evidence. Its period at the new distance is about 481 frames. R3 is re-run
+  unchanged as `turn-10ms-r3-163mm`: 260 s, about 2.5 laps, committed code at HEAD
+  (not the uncommitted coherence gate), with the pass lines above.
+- 2026-11-09, R3b result on `turn-10ms` (628 frames, 1.3 laps), smoothed times
+  as a patch (`reconstruct-paired-tau.json`): frames per turn 485.12 against the
+  image period of 485, a pass. The seed came out at 0.822 degrees per frame against
+  0.742, 10.7% out, which fails the 2% line. The rounds recovered from it where
+  before they did not: the old seed was 31% out. Coherence went from INCOHERENT
+  (11.7% agreement) to coherent (99.6%; the weakest pair 100% within 1.5). The
+  smoothed times sit within 0.1 of the frame index, so the model used frame order.
+  Verdict: paired delivery times were the cause of this capture's incoherence. The
+  seed is still loose, and that is a separate item. The fix is now in
+  `turntable.frame_angles` (`paired_delivery`, `_unpaired`), with tests.
+  Unverified: R3 at full laps with the fix.
+- 2026-11-09, R3c written before the data. The seed's rate is taken from the image
+  period (360 degrees per period, spanned in tau). The chain keeps the axis, the
+  centre and the direction of turn. Test on `turn-10ms` with the timing fix switched
+  off, i.e. the original paired times, so that the seed alone is judged. Pass:
+  coherence coherent and frames per turn within 1% of 485. Fail: either missing,
+  in which case paired times break the model even from a right rate, and both
+  fixes are needed.
+- 2026-11-09, R3c result (`reconstruct-r3c-seed-only.json`): fail. The seed's rate
+  came from the period (0.229 degrees per tau unit; the chain read 0.513), but the
+  rounds diverged: 1975.76 frames per turn, not converged, and coherence INCOHERENT
+  at 5%. Raw paired times are scaled by the median gap, which here is the 58 ms
+  short one, so tau steps alternate about 1 and 6 and no single rate fits them. The
+  timing fix is the necessary one. The period seed only tightens a seed the rounds
+  already recover from, so it stays in on that basis and must not be credited
+  with coherence. Also seen in that run: the new coherence gate refused to publish,
+  live, with its refusal text, so criterion 5 now holds on the command line.
+- 2026-11-09, R3 result on `turn-10ms-r3-163mm` (1180 frames, 2.45 laps at
+  about 163 mm, no drops, 10 ms read back; committed code at 2d922db): fail on
+  the pre-registered line. Coherence passed (coherent, the weakest pair 99% within
+  1.5) and the model settled in 7 rounds. But it read 1573.60 frames per turn,
+  in tau units built from paired delivery times, against an image period of 478
+  frames. No round found frames one revolution apart. The refinement then moved
+  the angles 21.6 degrees RMS (38.1 at most) from rate x tau, and that is what
+  rescued coherence. Lap count is ruled out as the cause; the model's rate is
+  wrong because of the paired times, as R3b and R3c showed.
+- 2026-11-09, R3d written before the data. The code with both fixes (unpaired
+  times and the period seed), on the clean R3 capture `turn-10ms-r3-163mm`
+  (1180 frames, about 2.45 laps, period about 478). Pass: coherent, the model
+  converged, and frames per turn within 1% of the image period. Fail: any missing.
+  This is the first of the five Stage 2 turntable runs only if Stage 1's recipe
+  is frozen by then; until then it is evidence for the fix, not a Stage 2 count.

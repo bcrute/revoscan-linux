@@ -44,9 +44,13 @@ in pieces.
 
 The MINI delivers about 4.5 depth frames a second at the 20 ms power-on
 exposure (each frame needs a full fringe sequence; measured 4.49-4.51 fps on
-every capture since 2026-09-06). Shorter exposures deliver more: about 6.6 fps
-at 14 ms, 9.1 fps at 10 ms, 12.95 fps at 7 ms (acquisition only, 2026-09-07,
-`/home/ben/scans/diagnostics/20260907-thorough/`). Every app capture to
+every capture since 2026-09-06). Delivery follows the frame time, not the
+exposure: probes that shortened both delivered about 6.6 fps at 14 ms, 9.1 fps
+at 10 ms and 12.95 fps at 7 ms (acquisition only, 2026-09-07,
+`/home/ben/scans/diagnostics/20260907-thorough/`). The shipped path sets the
+exposure only and leaves the frame time at 20 ms, so a 10 ms capture still
+delivers 4.6 fps (641 frames, 2026-11-09); a frame-time setting is a Stage 1
+item of docs/roadmap.md. Every app capture to
 2026-10-15 ran at 20 ms: the config file had never held `depth_exposure_ms`
 and no `scan.scanner3d` recorded one (audit of that day). The default is 10 ms
 since then, and no live app capture at 10 ms exists yet. So the tracker has
@@ -645,7 +649,8 @@ sweep is refused only when fewer than three place.
    2026-10-15 ran at the power-on exposure that saturates white PLA
    (fringe-periodic bias of about 0.5 mm, plane RMS 0.149-0.217 mm at 20 ms
    against 0.016-0.045 mm at 10-15 ms, 20260907-thorough) and caps delivery at
-   4.5 fps. 10 ms gives 9 fps. Since 2026-10-15 it is the default for the window
+   4.5 fps. A 10 ms exposure alone does not raise that (4.6 fps on 2026-11-09;
+   the frame time sets the rate). Since 2026-10-15 it is the default for the window
    and for `scanner3d sweep` (`depth_exposure_ms = 20` under `[captures]` keeps
    the old behaviour); the sweep path was live-verified on 2026-09-24, the
    window's is fake-tested only, and the first live 10 ms app capture is a Phase
