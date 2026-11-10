@@ -236,7 +236,8 @@ recipe. This stage measures:
   Stage 6. It starts from R9: a low ring (about 30 degrees) and a high ring
   (about 60 degrees, which is what reaches pocket floors), with faces that look
   into narrow gaps either seen with the part turned on its side or reported as
-  inferred.
+  inferred. R8 (synthetic) adds that a piece need not end over its start for
+  the span, and that the joint refinement must have run and been accepted.
 
 Exit: the longest span and the preselected features in tolerance on three
 independent acquisitions.
@@ -292,7 +293,7 @@ recorded here even when it is negative.
 | R5 | How much accuracy does fusion cost? ("fusion inflates, never shrinks") | synthetic, then ball | fusion settings | synthetic answered (2026-11-09): the mesh holds the points within 0.07 mm up to 0.84 mm voxels; at 1.05 (the whole chassis in one field) short faces alias by up to 0.33 mm, so a finer field for large parts is a Stage 4 item (done 2026-11-09: the export and the window fuse such parts in blocks at 0.45 mm); random 0.5 degree pose error inflates the ball 0.07 mm. Real ball: Sitting 2 |
 | R6 | Does a 10 ms frame time (about 9 fps; exposure alone leaves 4.6) cost anything in noise, and does it improve hand-held tracking? | live turntable A/B; then a hand-held sitting | Stage 1 recipe, Stage 3 | step 1 passed (2026-11-09): no cost, recipe takes it; step 2a passed on replay (every frame may be offered; mid-turn drift grows as a random walk, 5.5 degrees at stride 1 against 3.7 at 2); step 2b hand-held open (Stage 3) |
 | R7 | Can a conditioning gate catch small-patch drift without refusing good frames on small objects? | replay bank with drift ground truth | tracker | open |
-| R8 | How much error accumulates across several views of a detailed part? | synthetic detailed part (the simulator needs a mesh shape and a hand-held path), then real | Stage 4 | open |
+| R8 | How much error accumulates across several views of a detailed part? | synthetic detailed part (the simulator needs a mesh shape and a hand-held path), then real | Stage 4 | synthetic answered (2026-11-10): on three target copies 276 mm long, the window's registration holds the span to 0.09 mm with both rings, 0.07 with one, 0.05 from half a loop with no revisit; without the joint refinement the same frames are 3.3 mm out (95th percentile) and the span up to 1.75 mm, so the refinement stays on in every recipe; the device's drift is not reproduced by clean depth. Real: Stage 4 |
 | R9 | How much of a detailed part is actually observed, and from which angles? | synthetic visibility, then printed part | viewing recipe | synthetic answered for the printed target (2026-11-09): rings at 30 and 60 degrees see 96.6% from two directions, within 0.5 points of every ring from 10 to 90 combined (97.0%); the 60 degree ring is what reaches the pocket floor (0% to 95%); about 3% (faces looking into narrow gaps) is seen from no ring. Real check: Sitting 3's target captures through the target gate |
 | R10 | Smallest hole and thinnest wall measured rather than inferred | printed hole and wall gauge | Stage 6 expectations | open |
 | R11 | Coating return and bias on steel and aluminium | spare part, one sitting | Stage 5 | open |
@@ -844,3 +845,45 @@ the application (Stage 0 or 1; the CLI's was made on 2026-11-09).
   scan must end over ground it started on (or revisit the previous piece);
   if (ii) passes 1.1 mm, a single loop is not enough and the second ring is
   required for the span, not only for visibility.
+- 2026-11-10, R8 step 2 result. Span error between the end copies over all
+  pairs of frames near them (minimum, 5th, median, 95th percentile, maximum)
+  and aim residual after the best rigid fit (median, 95th, worst):
+  (i) all 850 frames, joint refinement off: span -1.22, -0.06, +0.67, +1.15,
+  +1.75 mm; aim 0.64, 3.34, 3.77 mm. (ii) the 30 degree ring only (482
+  frames): span -0.07 to +0.04 mm; aim 0.012, 0.030, 0.088. (iii) its first
+  half only, no revisit (241 frames): span -0.05 to +0.05 mm over 352 pairs;
+  aim 0.010, 0.030, 0.080. All frames placed in every variant. Decisions, as
+  registered: (iii) is inside 1.1 mm, so a piece of a hand-held scan does not
+  have to end over its start for the span's sake; (ii) is inside 1.1 mm, so
+  the second ring is required for visibility (R9), not for the span. Outside
+  the rules, and the finding that matters: the joint refinement is what holds
+  the chain. Without it the same frames are 3.3 mm out at the 95th percentile
+  and the span is wrong by up to 1.75 mm; with it a half loop with no revisit
+  holds to 0.05 mm. The refinement is the window's default and stays on in
+  every Stage 4 recipe; a run that reports it rejected or skipped is read as
+  untrusted. As in step 1, the device's drift (about 8 mm in September) is
+  not reproduced by clean synthetic depth, so this bounds the arithmetic, not
+  the device; R8's real check is Stage 4's longest span on the real part.
+  Evidence: `r8-step2.json` and `run-step2.log` in
+  `/home/ben/scans/diagnostics/20261110-r8-span/`.
+- 2026-11-10, R12 step 3 (the mesh ceiling), written before its code. The
+  tiled field refuses a merged surface past 1,000,000 vertices (the dense
+  extractor's ceiling, set where Python tuples reach about 150 MiB). Measured
+  density: the ball mesh at 0.24 mm held 182,172 vertices on about 10,300 mm2,
+  one vertex per voxel area, so at 0.45 mm about 4.9 per mm2 and the ceiling
+  is about 0.2 m2 of observed surface; the two frame rails of a 610 mm chassis
+  alone are about 0.1 m2. Change: the tiled path's ceiling becomes the
+  writers' own (`scanner3d.mesh.MAX_VERTICES` and `MAX_FACES`, 4M and 8M,
+  about 0.8 m2); the dense path keeps its ceiling. Measured on a synthetic
+  ridged plate 600 x 300 mm (sinusoidal ridges of 5 mm amplitude, 10 mm crest
+  to trough, every 12 mm; about 0.34 m2 of surface), rendered with `simulate_mesh` at 170 mm camera depth from views
+  tilted both ways across the ridges, 0.05 mm depth noise, true poses, through
+  `export_reconstruction` with the window's tiling decision. Pass: (1) the
+  merged mesh has more than 1,000,000 vertices (if not, the scene is too
+  small and is enlarged: not a pass); (2) both mesh files are written and the
+  median distance of the mesh vertices to the true surface is at most 0.07 mm
+  (R5's line); (3) peak memory of the export and its workers under 8 GB, and
+  the whole export under an hour on this PC; (4) the existing export and tiled
+  tests pass unchanged on the fleet. Fail on (2) or (3): the ceiling stays,
+  and a whole chassis is meshed in two halves or read from the points until a
+  streaming writer exists.

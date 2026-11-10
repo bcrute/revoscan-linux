@@ -84,18 +84,24 @@ def path(reach: float) -> list[dict[str, float]]:
         arc_steps = max(1, round(math.pi * horizontal / STEP))
         line_steps = max(1, round(2 * reach / STEP))
         for i in range(line_steps):  # along the -y side, left to right
-            frames.append({"x": -reach + 2 * reach * i / line_steps, "az": 0.0, "el": elevation})
+            frames.append(
+                {"x": -reach + 2 * reach * i / line_steps, "az": 0.0, "el": elevation, "seg": 1}
+            )
         for i in range(arc_steps):  # round the right end
-            frames.append({"x": reach, "az": 180.0 * i / arc_steps, "el": elevation})
+            frames.append({"x": reach, "az": 180.0 * i / arc_steps, "el": elevation, "seg": 2})
         for i in range(line_steps):  # along the +y side, right to left
-            frames.append({"x": reach - 2 * reach * i / line_steps, "az": 180.0, "el": elevation})
+            frames.append(
+                {"x": reach - 2 * reach * i / line_steps, "az": 180.0, "el": elevation, "seg": 3}
+            )
         for i in range(arc_steps):  # round the left end
-            frames.append({"x": -reach, "az": 180.0 + 180.0 * i / arc_steps, "el": elevation})
+            frames.append(
+                {"x": -reach, "az": 180.0 + 180.0 * i / arc_steps, "el": elevation, "seg": 4}
+            )
 
     ring(30.0)
     climb = round(DEPTH * 1.05 * math.radians(30.0) / STEP)
     for i in range(climb):
-        frames.append({"x": -reach, "az": 0.0, "el": 30.0 + 30.0 * i / climb})
+        frames.append({"x": -reach, "az": 0.0, "el": 30.0 + 30.0 * i / climb, "seg": 0})
     ring(60.0)
     for index, frame in enumerate(frames):
         t = index / FPS
@@ -142,12 +148,110 @@ def kabsch(source: np.ndarray, target: np.ndarray) -> tuple[np.ndarray, np.ndarr
     return rotation, ct - rotation @ cs
 
 
+def measure(
+    frames: list[dict[str, float]],
+    truth: list[Rigid],
+    centroids: dict[str, np.ndarray],
+    subset: list[int],
+    result: object,
+) -> dict[str, object]:
+    """Step 1's measures for a registration of ``frames[subset]`` (step 2)."""
+    placed = [subset[k] for k in result.positions]  # type: ignore[attr-defined]
+    poses = dict(zip(placed, result.poses, strict=True))  # type: ignore[attr-defined]
+    aims_true = np.array([[frames[i]["x"], 0.0, AIM_HEIGHT] for i in placed])
+    aims_model = np.array(
+        [apply(poses[i], apply(truth[i], aims_true[k])) for k, i in enumerate(placed)]
+    )
+    rotation, translation = kabsch(aims_model, aims_true)
+    residual = np.linalg.norm(aims_model @ rotation.T + translation - aims_true, axis=1)
+    span_true = float(np.linalg.norm(centroids["mirrored"] - centroids["as_printed"]))
+    near_first = [i for i in placed if abs(frames[i]["x"] - centroids["as_printed"][0]) <= 3.0]
+    near_last = [i for i in placed if abs(frames[i]["x"] - centroids["mirrored"][0]) <= 3.0]
+    spans = [
+        float(
+            np.linalg.norm(
+                apply(poses[j], apply(truth[j], centroids["mirrored"]))
+                - apply(poses[i], apply(truth[i], centroids["as_printed"]))
+            )
+        )
+        - span_true
+        for i in near_first
+        for j in near_last
+    ]
+    return {
+        "frames": len(subset),
+        "placed": len(placed),
+        "span_true": round(span_true, 3),
+        "span_error_percentiles_0_5_50_95_100": [
+            round(float(x), 3) for x in np.percentile(spans, [0, 5, 50, 95, 100])
+        ]
+        if spans
+        else None,
+        "span_pairs": len(spans),
+        "aim_residual": {
+            "median": round(float(np.median(residual)), 3),
+            "p95": round(float(np.percentile(residual, 95)), 3),
+            "worst": round(float(residual.max()), 3),
+        },
+    }
+
+
+def step2(args: argparse.Namespace) -> int:
+    _mesh, centroids = build_part()
+    frames = path(float(centroids["mirrored"][0]))
+    truth = [pose_of(frame) for frame in frames]
+    with multiprocessing.get_context("spawn").Pool(args.workers) as pool:
+        raws = pool.map(_render, list(enumerate(frames)), chunksize=8)
+    band = DepthBand(near=BAND[0], far=BAND[1])
+    clouds = [
+        prepare_frame(
+            raw,
+            target_points=RECONSTRUCT_POINTS,
+            depth_band=band,
+            intrinsics=FACTORY_INTRINSICS,
+            depth_scale=DEPTH_SCALE,
+        ).points
+        for raw in raws
+    ]
+    ring_30 = [i for i, f in enumerate(frames) if f["el"] == 30.0 and f["seg"] != 0]
+    half = [i for i in ring_30 if frames[i]["seg"] in (1, 2)]
+    variants = {
+        "i_all_frames_no_refinement": (list(range(len(frames))), False),
+        "ii_ring_30_only": (ring_30, True),
+        "iii_half_ring_no_revisit": (half, True),
+    }
+    report: dict[str, object] = {
+        "pre_registration": "docs/roadmap.md, status log, 2026-11-10, R8 step 2",
+        "variants": {},
+    }
+    out = report["variants"]
+    assert isinstance(out, dict)
+    for name, (subset, refine) in variants.items():
+        began = time.time()
+        result = reconstruct_sweep(
+            [clouds[i] for i in subset],
+            backend="auto",
+            workers=args.workers,
+            joint_refinement=refine,
+        )
+        out[name] = {
+            "seconds": round(time.time() - began),
+            **measure(frames, truth, centroids, subset, result),
+        }
+        print(name, json.dumps(out[name]), flush=True)
+        (args.output / "r8-step2.json").write_text(json.dumps(report, indent=1) + "\n")
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("output", type=Path)
     parser.add_argument("--workers", type=int, default=8)
+    parser.add_argument("--step", type=int, choices=(1, 2), default=1)
     args = parser.parse_args(argv)
     args.output.mkdir(parents=True, exist_ok=True)
+    if args.step == 2:
+        return step2(args)
 
     mesh, centroids = build_part()
     reach = float(centroids["mirrored"][0])
