@@ -1180,8 +1180,8 @@ def test_the_default_depth_exposure_is_ten_milliseconds_and_one_the_control_acce
     """10 ms, not the 20 the scanner powers on with, and not a value the control would refuse.
 
     The 20 ms power-on exposure saturates white PLA (a fringe-periodic bias of
-    about 0.5 mm); 10 ms cuts plane RMS from 0.41 to 0.039 mm and doubles the
-    frame rate (docs/metric-accuracy.md).
+    about 0.5 mm); 10 ms cuts plane RMS from 0.41 to 0.039 mm
+    (docs/metric-accuracy.md). The frame rate follows the frame time, not this.
     """
     from scanner3d.depth_exposure import POWER_ON_EXPOSURE_US, requested_exposure_us
 
@@ -1273,3 +1273,30 @@ def test_a_depth_exposure_the_control_would_refuse_is_never_written(milliseconds
     with pytest.raises(ConfigWriteRefused):
         config_module.set_depth_exposure_ms(milliseconds)
     assert config_path().read_text(encoding="utf-8") == before
+
+
+# --- the capture depth frame time -------------------------------------------------
+
+
+def test_an_unstated_frame_time_is_the_power_on_20_ms():
+    assert config_module.configured_depth_frame_time_ms() is None
+    assert config_module.depth_frame_time_source() is None
+    assert config_module.effective_depth_frame_time_ms() == 20
+
+
+def test_a_stated_frame_time_is_read_set_and_cleared():
+    assert config_module.set_depth_frame_time_ms(10) is True
+    assert config_module.set_depth_frame_time_ms(10) is False
+    assert config_module.effective_depth_frame_time_ms() == 10
+    assert config_module.depth_frame_time_source() == str(config_module.config_path())
+    assert config_module.clear_depth_frame_time_ms() is True
+    assert config_module.effective_depth_frame_time_ms() == 20
+
+
+@pytest.mark.parametrize("value", [6, 21, 10.5])
+def test_a_frame_time_the_control_would_refuse_is_neither_written_nor_read(value):
+    with pytest.raises(ConfigWriteRefused):
+        config_module.set_depth_frame_time_ms(value)
+    _write_config(f"[captures]\ndepth_frame_time_ms = {value}\n")
+    with pytest.raises(ConfigFileUnreadable, match="depth_frame_time_ms"):
+        config_module.effective_depth_frame_time_ms()

@@ -182,6 +182,7 @@ from scanner3d.config import (
     configured_captures_dir,
     configured_depth_band,
     effective_depth_exposure_ms,
+    effective_depth_frame_time_ms,
     resolve_serial,
     set_captures_dir,
     set_depth_band,
@@ -189,6 +190,7 @@ from scanner3d.config import (
     validate_capture_name,
 )
 from scanner3d.coverage import coverage_map
+from scanner3d.depth_exposure import FRAME_TIME_US as POWER_ON_FRAME_TIME_US
 from scanner3d.depth_exposure import MIN_DELIVERIES as EXPOSURE_MIN_DELIVERIES
 from scanner3d.depth_exposure import (
     POWER_ON_EXPOSURE_US,
@@ -2371,6 +2373,20 @@ def stream_with_colour(
         # untouched: this empties one slot, it does not undraw anything.
         if worker.colour.discard():
             LOG.info("colour: a picture offered before teardown was dropped rather than shown")
+
+
+def _depth_frame_time_us() -> int:
+    """The frame time the next capture uses, in microseconds, from the config file.
+
+    ``[captures] depth_frame_time_ms``, or the power-on 20 ms. A file that cannot
+    be read, or states a value the control would refuse, is logged and the
+    capture keeps 20 ms, the value that sends nothing, as the exposure does.
+    """
+    try:
+        return effective_depth_frame_time_ms() * 1000
+    except ConfigFileUnreadable as exc:
+        LOG.error("capture depth frame time not read, keeping the power-on 20 ms: %s", exc)
+        return POWER_ON_FRAME_TIME_US
 
 
 def depth_exposure_choice() -> QComboBox:
@@ -5408,7 +5424,9 @@ class ScannerWindow(QMainWindow):
         self._log(message)
         self.statusBar().showMessage(message, 8000)
 
-    def _exposure_session_for(self, exposure_us: int) -> DepthExposureSession | None:
+    def _exposure_session_for(
+        self, exposure_us: int, *, frame_time_us: int = POWER_ON_FRAME_TIME_US
+    ) -> DepthExposureSession | None:
         """A session for a shorter-exposure capture, or None after saying why not.
 
         GUI THREAD, before a capture folder exists or the preview is touched,
@@ -5445,7 +5463,10 @@ class ScannerWindow(QMainWindow):
         if reason is None and serial is not None:
             try:
                 session = DepthExposureSession(
-                    exposure_us, serial, seams=_stop_aware_seams(depth_exposure.live_seams())
+                    exposure_us,
+                    serial,
+                    seams=_stop_aware_seams(depth_exposure.live_seams()),
+                    frame_time_us=frame_time_us,
                 )
             except ScannerError as exc:
                 reason = str(exc)
@@ -5956,9 +5977,20 @@ class ScannerWindow(QMainWindow):
         # scanner's power-on value - makes no session at all, so the capture
         # below is the one this window always ran: no wait, no control, colour.
         exposure_us = ScannerWindow._depth_exposure_us(self)
+        frame_time_us = _depth_frame_time_us()
+        if exposure_us > frame_time_us:
+            LOG.info(
+                "capture depth exposure %d ms is longer than the %d ms frame time; using %d ms",
+                exposure_us // 1000,
+                frame_time_us // 1000,
+                frame_time_us // 1000,
+            )
+            exposure_us = frame_time_us
         session: DepthExposureSession | None = None
-        if exposure_us != POWER_ON_EXPOSURE_US:
-            session = ScannerWindow._exposure_session_for(self, exposure_us)
+        if exposure_us != POWER_ON_EXPOSURE_US or frame_time_us != POWER_ON_FRAME_TIME_US:
+            session = ScannerWindow._exposure_session_for(
+                self, exposure_us, frame_time_us=frame_time_us
+            )
             if session is None:
                 return
         target = self._capture_target()

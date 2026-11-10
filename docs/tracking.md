@@ -49,8 +49,9 @@ exposure: probes that shortened both delivered about 6.6 fps at 14 ms, 9.1 fps
 at 10 ms and 12.95 fps at 7 ms (acquisition only, 2026-09-07,
 `/home/ben/scans/diagnostics/20260907-thorough/`). The shipped path sets the
 exposure only and leaves the frame time at 20 ms, so a 10 ms capture still
-delivers 4.6 fps (641 frames, 2026-11-09); a frame-time setting is a Stage 1
-item of docs/roadmap.md. Every app capture to
+delivers 4.6 fps (641 frames, 2026-11-09). `sweep --frame-time-ms 10` delivered
+9.04 fps live the same day; the window reads `[captures] depth_frame_time_ms`
+(fake-tested, not yet live). Every app capture to
 2026-10-15 ran at 20 ms: the config file had never held `depth_exposure_ms`
 and no `scan.scanner3d` recorded one (audit of that day). The default is 10 ms
 since then, and no live app capture at 10 ms exists yet. So the tracker has

@@ -95,7 +95,9 @@ with a fringe-periodic bias of about 0.5 mm; 10 ms cuts plane RMS from 0.41 to
 0.039 mm on the same pixels. It does not change the frame rate: delivery follows
 the frame time, which the shipped path leaves at 20 ms, so a 10 ms capture still
 delivers 4.6 fps (measured 2026-11-09). The September probes' 9 fps set the frame
-time to 10 ms as well. The
+time to 10 ms as well. `sweep --frame-time-ms 10` does that since 2026-11-09 and
+delivered 9.04 fps live; the window reads the same setting from `[captures]
+depth_frame_time_ms` (fake-tested, not yet live). The
 application config had never held `depth_exposure_ms` and no capture record
 carried one, so every application capture to that day ran at 20 ms. The 2026-09-10
 full-turn test rejected 10 ms as undersized; that was an unconverged

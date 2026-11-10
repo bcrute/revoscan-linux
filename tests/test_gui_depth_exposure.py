@@ -35,6 +35,7 @@ import pytest
 
 pytest.importorskip("PySide6")
 
+from scanner3d import config as config_module
 from scanner3d import depth_exposure, gui, v4l2_stream
 from scanner3d.config import (
     DEFAULT_DEPTH_EXPOSURE_MS,
@@ -1668,3 +1669,49 @@ def test_the_real_window_builds_the_control_and_the_banner_without_a_scanner(
     finally:
         window.close()
     assert dialogs == {"warning": [], "critical": []}
+
+
+def test_a_configured_10_ms_frame_time_shortens_the_exposure_first_and_restores_frame_time_first(
+    rig: Rig, capture_dir: Path, live, no_colour, dialogs
+) -> None:
+    """The window reads ``depth_frame_time_ms``; a 20 ms exposure choice is cut to it."""
+    assert config_module.set_depth_frame_time_ms(10) is True
+    live()
+    rig.stream(20)
+    window = window_at(20)
+
+    start_capture(window)
+
+    stream_fd = rig.stream_fd
+    assert stream_fd is not None
+    assert rig.sequence() == [
+        *_before_stream(),
+        ("open", 900),
+        ("read", 900),
+        ("v4l2", "STREAMON", stream_fd),
+        ("set", stream_fd, "exposure_time", 10000),
+        ("set", stream_fd, "frame_time", 10000),
+        ("read", stream_fd),
+        *_in_stream_restore(stream_fd),
+        ("v4l2", "STREAMOFF", stream_fd),
+        *_post_quiet(restore=False),
+    ]
+    assert rig.mini.settings == dict(BASELINE)
+    for record in (project_record(window), record_of(window)):
+        assert record["frame_time_us"] == 10000
+        assert record["applied"]["readback"] == {
+            **BASELINE,
+            "frame_time": 10000,
+            "exposure_time": 10000,
+        }
+        assert record["restoration"]["outcome"] == "in_stream_verified"
+    assert window.completed
+    assert dialogs == {"warning": [], "critical": []}
+
+
+def test_a_frame_time_the_config_cannot_state_keeps_the_power_on_one() -> None:
+    path = config_module.config_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("[captures]\ndepth_frame_time_ms = 5\n", encoding="utf-8")
+
+    assert gui._depth_frame_time_us() == 20000

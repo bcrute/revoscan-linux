@@ -150,7 +150,9 @@ Nothing is tuned here; it is measured.
   the rate were wrong for the shipped path (corrected the same day in status.md,
   tracking.md, capture-guide.md and the README). Add a frame-time setting (a 10 ms frame time gave 9 fps in the September probes),
   verify it live, restore in the right order, and measure whether it changes the
-  noise. Both the sweep and the application need it.
+  noise. Both the sweep and the application need it. Sweep done 2026-11-09
+  (`--frame-time-ms`, live 9.04 fps, R6 step 1); the window reads
+  `[captures] depth_frame_time_ms`, fake-tested, not yet live.
 - **Tooling.** A campaign runner so the owner only lifts and replaces the object:
   it detects a settled, rotating scene, captures, reconstructs, scores and files
   the result. Record `capture.depth_band` in every capture and read it back

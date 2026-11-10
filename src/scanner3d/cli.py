@@ -20,8 +20,10 @@ from scanner3d.config import (
     CAPTURES_KEY,
     CAPTURES_TABLE,
     DEFAULT_DEPTH_EXPOSURE_MS,
+    DEFAULT_DEPTH_FRAME_TIME_MS,
     DEPTH_BAND_KEY,
     DEPTH_EXPOSURE_KEY,
+    DEPTH_FRAME_TIME_KEY,
     GUI_CAPTURE_COMMAND,
     REGISTRATION_TABLE,
     CaptureDirUnavailable,
@@ -33,18 +35,23 @@ from scanner3d.config import (
     clear_captures_dir,
     clear_depth_band,
     clear_depth_exposure_ms,
+    clear_depth_frame_time_ms,
     config_path,
     configured_captures_dir,
     configured_depth_band,
     configured_depth_exposure_ms,
+    configured_depth_frame_time_ms,
     configured_serial,
     depth_band_source,
     depth_exposure_source,
+    depth_frame_time_source,
     effective_depth_exposure_ms,
+    effective_depth_frame_time_ms,
     serial_source,
     set_captures_dir,
     set_depth_band,
     set_depth_exposure_ms,
+    set_depth_frame_time_ms,
 )
 from scanner3d.control import (
     FIRMWARE_ALGORITHM_VERSION_READ,
@@ -430,6 +437,7 @@ def _cmd_config(args: argparse.Namespace) -> int:
     file_changed = False
     band_change: str | None = None
     exposure_change: str | None = None
+    frame_time_change: str | None = None
     try:
         if args.set_depth_exposure is not None:
             wrote = set_depth_exposure_ms(args.set_depth_exposure)
@@ -444,6 +452,20 @@ def _cmd_config(args: argparse.Namespace) -> int:
                 f"the default {DEFAULT_DEPTH_EXPOSURE_MS} ms"
                 if clear_depth_exposure_ms()
                 else "no capture depth exposure was recorded, so nothing changed"
+            )
+        elif getattr(args, "set_depth_frame_time", None) is not None:
+            wrote = set_depth_frame_time_ms(args.set_depth_frame_time)
+            frame_time_change = (
+                "capture depth frame time "
+                f"{'recorded as' if wrote else 'already recorded as'} "
+                f"{args.set_depth_frame_time:g} ms in {config_path()}"
+            )
+        elif getattr(args, "unset_depth_frame_time", False):
+            frame_time_change = (
+                "capture depth frame time cleared; the desktop application and sweep are back "
+                f"to the power-on {DEFAULT_DEPTH_FRAME_TIME_MS} ms"
+                if clear_depth_frame_time_ms()
+                else "no capture depth frame time was recorded, so nothing changed"
             )
         if args.set_depth_band is not None:
             near, far = args.set_depth_band
@@ -485,6 +507,9 @@ def _cmd_config(args: argparse.Namespace) -> int:
         exposure_ms = configured_depth_exposure_ms()
         exposure_source = depth_exposure_source()
         effective_exposure_ms = effective_depth_exposure_ms()
+        frame_time_ms = configured_depth_frame_time_ms()
+        frame_time_source = depth_frame_time_source()
+        effective_frame_time_ms = effective_depth_frame_time_ms()
     except ConfigFileUnreadable as exc:
         print(f"cannot read configuration: {exc}", file=sys.stderr)
         return EXIT_CODES[exc.status]
@@ -520,11 +545,21 @@ def _cmd_config(args: argparse.Namespace) -> int:
             "effective_ms": effective_exposure_ms,
             "default_ms": DEFAULT_DEPTH_EXPOSURE_MS,
         },
+        # The same for the frame time, which sets the delivery rate (sweep's
+        # --frame-time-ms wins).
+        "capture_depth_frame_time": {
+            "value_ms": frame_time_ms,
+            "source": frame_time_source,
+            "effective_ms": effective_frame_time_ms,
+            "default_ms": DEFAULT_DEPTH_FRAME_TIME_MS,
+        },
     }
     if band_change is not None:
         payload["depth_band_change"] = band_change
     if exposure_change is not None:
         payload["depth_exposure_change"] = exposure_change
+    if frame_time_change is not None:
+        payload["depth_frame_time_change"] = frame_time_change
     if action is not None:
         payload["changed"] = changed
         # The same facts as the sentence above, taken apart, so a script does
@@ -544,6 +579,8 @@ def _cmd_config(args: argparse.Namespace) -> int:
             print(band_change)
         if exposure_change is not None:
             print(exposure_change)
+        if frame_time_change is not None:
+            print(frame_time_change)
         if changed is not None:
             print(changed)
         print("scanner3d configuration")
@@ -570,6 +607,13 @@ def _cmd_config(args: argparse.Namespace) -> int:
         else:
             power_on = " - the power-on value, no control is sent" if exposure_ms == 20 else ""
             print(f"  capture depth exposure: {exposure_ms} ms (from {exposure_source}){power_on}")
+        if frame_time_ms is None:
+            print(
+                f"  capture depth frame time: not set - the power-on {DEFAULT_DEPTH_FRAME_TIME_MS} "
+                "ms (about 4.6 frames a second) is used"
+            )
+        else:
+            print(f"  capture depth frame time: {frame_time_ms} ms (from {frame_time_source})")
         print("  capture output directories:")
         width = max(len(name) for name, _ in plan)
         for name, where in plan:
@@ -2889,13 +2933,19 @@ def _sweep_exposure_request(
     from scanner3d.v4l2_stream import MAX_FRAMES
 
     frame_time_named = getattr(args, "frame_time_ms", None) is not None
-    frame_time_us = FRAME_TIME_US
-    if frame_time_named:
-        try:
-            frame_time_us = requested_frame_time_us(args.frame_time_ms)
-        except DepthExposureRefused as exc:
-            print(f"no sweep was started: {exc}", file=sys.stderr)
-            return None, EXIT_CODES[exc.status]
+    try:
+        frame_time_ms = args.frame_time_ms if frame_time_named else effective_depth_frame_time_ms()
+        frame_time_us = requested_frame_time_us(frame_time_ms)
+    except (DepthExposureRefused, ConfigFileUnreadable) as exc:
+        print(f"no sweep was started: {exc}", file=sys.stderr)
+        return None, EXIT_CODES[exc.status]
+    if not frame_time_named and frame_time_us != FRAME_TIME_US and not args.json:
+        print(
+            f"depth frame time {frame_time_us // 1000} ms ({DEPTH_FRAME_TIME_KEY} in "
+            f"{depth_frame_time_source()}); --frame-time-ms 20 keeps the power-on frame time",
+            file=sys.stderr,
+            flush=True,
+        )
     named = args.exposure_ms is not None
     wanted: float
     if named:
@@ -3753,6 +3803,26 @@ def build_parser() -> argparse.ArgumentParser:
         help=(
             "remove the recorded depth exposure; the desktop application and sweep return to "
             f"the default {DEFAULT_DEPTH_EXPOSURE_MS} ms"
+        ),
+    )
+    captures_setting.add_argument(
+        "--set-depth-frame-time",
+        type=float,
+        metavar="MS",
+        help=(
+            f"record the capture depth frame time, written as {DEPTH_FRAME_TIME_KEY} under "
+            f"[{CAPTURES_TABLE}]: whole milliseconds from 7 to 20. It sets the delivery rate "
+            "(about 4.6 frames a second at 20, 9 at 10); an exposure longer than it is cut to "
+            "it. The desktop application and sweep read it (sweep's --frame-time-ms wins); "
+            f"with none recorded they use the power-on {DEFAULT_DEPTH_FRAME_TIME_MS} ms"
+        ),
+    )
+    captures_setting.add_argument(
+        "--unset-depth-frame-time",
+        action="store_true",
+        help=(
+            "remove the recorded depth frame time; the desktop application and sweep return "
+            f"to the power-on {DEFAULT_DEPTH_FRAME_TIME_MS} ms"
         ),
     )
     configure.add_argument("--json", action="store_true", help="emit JSON instead of text")

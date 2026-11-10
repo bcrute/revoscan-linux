@@ -112,7 +112,8 @@ into a new folder inside the capture.
 (or to the directory you name). Defaults: deliver 1250 frames, keep one in 3, stop after 400 s.
 `--rgb` saves colour frames too. The exposure is 10 ms unless the config file or `--exposure-ms`
 says otherwise; `--exposure-ms 20` keeps the power-on exposure and sends no control, and a sweep
-with `--rgb` falls back to it (a named shorter exposure is not combinable with `--rgb`). Turn the object slowly and come back to where you started: a sweep
+with `--rgb` falls back to it (a named shorter exposure is not combinable with `--rgb`).
+`--frame-time-ms` (7 to 20, default 20) sets the delivery rate: about 9 frames a second at 10. Turn the object slowly and come back to where you started: a sweep
 that never revisits a viewpoint gets no closure score at all.
 
 `scanner3d reconstruct` takes the capture folder, its project file or any frame inside it,
@@ -136,6 +137,7 @@ preserve every other line of the file, comments included.
 | `[scanner]` | `serial` | edit the file | `SCANNER3D_SERIAL` | Which unit to touch. Unset, the single attached device is used; with several attached the command refuses to guess, because several operations here detach kernel drivers. |
 | `[captures]` | `directory` | `--set-captures-dir DIR` / `--unset-captures-dir` | `SCANNER3D_CAPTURES_DIR` | The captures root. Each command claims a subdirectory named after itself (`sweep/`, `depth-frame/`, `scan/` for the application) and every run gets a freshly created directory inside it, dated or named by you, never one that already exists. |
 | `[captures]` | `depth_exposure_ms` | `--set-depth-exposure MS` / `--unset-depth-exposure` | `--exposure-ms` on `sweep` | The capture depth exposure, whole milliseconds 7 to 20, read by the desktop application and by `sweep` (where `--exposure-ms` wins). Unset means 10, the default since 2026-10-15. 20 (the power-on value) sends no control. |
+| `[captures]` | `depth_frame_time_ms` | `--set-depth-frame-time MS` / `--unset-depth-frame-time` | `--frame-time-ms` on `sweep` | The capture depth frame time, whole milliseconds 7 to 20, read by the desktop application and `sweep`; it sets the delivery rate (about 4.6 frames a second at 20, 9 at 10). Default 20, the power-on value. An exposure longer than it is cut to it. |
 | `[registration]` | `depth_band` | `--set-depth-band NEAR FAR` / `--unset-depth-band` | `--depth-band` on `reconstruct` | The interval the subject occupies, in millimetres on this unit. Read by `reconstruct`, `tools/target_gate.py` and the application (the **keep depths** pair in the technical bar, with **Remember** writing it here). Unset, the sensor's own 60 to 300 is kept. |
 
 `SCANNER3D_VIEWER` is an environment variable rather than a key: `software` forces the CPU
@@ -187,7 +189,7 @@ of them; `--serial` is required wherever hardware is touched.
 | `scanner3d list` | Attached matching devices, one line each (sysfs only). |
 | `scanner3d config` | Show or set the persistent settings above. |
 | `scanner3d doctor` | Human-readable diagnostic; `--json`, `--json-out`. `--reference-probe` runs the external vendor-SDK probe (touches hardware). |
-| `scanner3d sweep [OUTPUT]` | Stream depth frames to a directory (starts a stream). `--frames`, `--decimate`, `--duration`, `--rgb`, `--exposure-ms`, `--serial`. |
+| `scanner3d sweep [OUTPUT]` | Stream depth frames to a directory (starts a stream). `--frames`, `--decimate`, `--duration`, `--rgb`, `--exposure-ms`, `--frame-time-ms`, `--serial`. |
 | `scanner3d reconstruct FRAMES` | Register, fuse and export a capture offline. `--backend`, `--workers`, `--stride`, `--depth-band`, `--point-to-point`, `--no-robust`, `--no-turntable`, `--no-joint-refinement`, `--no-metric-correction`, `--ignore-live-joins`, `--poses-out`. |
 | `scanner3d session PATH` | Inspect a scan session manifest offline; `--verify` re-hashes every artifact, `--redact` for a shareable report. |
 | `scanner3d depth-frame-to-ply FRAME OUT` | Deproject one raw frame to PLY with calibration given on the command line (`--fx --fy --cx --cy --depth-scale --calibration-source` all required). |

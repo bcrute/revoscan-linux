@@ -147,9 +147,10 @@ DEPTH_EXPOSURE_KEY: Final = "depth_exposure_ms"
 #:
 #: 10, not the 20 the scanner powers on with. At 20 ms white PLA saturates and
 #: every frame carries a fringe-periodic bias of about 0.5 mm; at 10 ms the same
-#: pixels fit a plane to 0.039 mm RMS instead of 0.41 and the scanner delivers 9
-#: frames a second instead of 4.5 (docs/metric-accuracy.md; the 2026-10-15 audit
-#: found every application capture had run at 20 ms). Dark and metallic subjects
+#: pixels fit a plane to 0.039 mm RMS instead of 0.41 (docs/metric-accuracy.md;
+#: the 2026-10-15 audit found every application capture had run at 20 ms). It
+#: does not change the delivery rate: that follows the frame time,
+#: :data:`DEPTH_FRAME_TIME_KEY`. Dark and metallic subjects
 #: can still want 20, which ``depth_exposure_ms = 20`` or ``--exposure-ms 20``
 #: asks for and which sends no control.
 #:
@@ -162,6 +163,19 @@ DEPTH_EXPOSURE_KEY: Final = "depth_exposure_ms"
 #: fake-tested and has still to see a live capture. Accepted by
 #: :func:`scanner3d.depth_exposure.requested_exposure_us`, which a test pins.
 DEFAULT_DEPTH_EXPOSURE_MS: Final = 10
+
+#: Where the capture depth frame time is stated: ``depth_frame_time_ms = 10``
+#: under ``[captures]``, whole milliseconds 7 to 20. Read by the desktop
+#: application and by ``scanner3d sweep``, where ``--frame-time-ms`` wins over
+#: it. The frame time, not the exposure, sets the delivery rate: 4.6 frames a
+#: second at 20 ms, 9.04 at 10 ms (live, 2026-11-09, R6 in docs/roadmap.md).
+#: An exposure longer than the frame time is cut to it.
+DEPTH_FRAME_TIME_KEY: Final = "depth_frame_time_ms"
+
+#: The frame time a capture uses when the configuration states none: the
+#: scanner's power-on 20 ms, which needs no control. Not shortened by default
+#: until the Stage 1 recipe in docs/roadmap.md says so.
+DEFAULT_DEPTH_FRAME_TIME_MS: Final = 20
 
 #: Stands in when nothing is configured. Deliberately a serial no device has:
 #: a call that reaches hardware with this value fails naming it, which points
@@ -545,6 +559,44 @@ def depth_exposure_source() -> str | None:
     return None
 
 
+def configured_depth_frame_time_ms() -> int | None:
+    """``[captures] depth_frame_time_ms``, if the file states one, in whole milliseconds.
+
+    None means not stated. A stated value the frame-time control would refuse
+    is refused as :class:`ConfigFileUnreadable`, as for the exposure.
+    """
+    from scanner3d.depth_exposure import DepthExposureNotAllowed, requested_frame_time_us
+
+    table = _load_config().get(CAPTURES_TABLE)
+    if not isinstance(table, dict) or DEPTH_FRAME_TIME_KEY not in table:
+        return None
+    value = table[DEPTH_FRAME_TIME_KEY]
+    try:
+        requested_frame_time_us(value)
+    except DepthExposureNotAllowed as exc:
+        raise ConfigFileUnreadable(
+            f"{config_path()} states {DEPTH_FRAME_TIME_KEY} = {value!r} under "
+            f"[{CAPTURES_TABLE}]: {exc}. Write it as whole milliseconds, for example "
+            f"{DEPTH_FRAME_TIME_KEY} = 10, or remove it to capture at the power-on "
+            f"{DEFAULT_DEPTH_FRAME_TIME_MS} ms."
+        ) from exc
+    return int(value)
+
+
+def effective_depth_frame_time_ms() -> int:
+    """The depth frame time a capture uses: the file's, or :data:`DEFAULT_DEPTH_FRAME_TIME_MS`."""
+    stated = configured_depth_frame_time_ms()
+    return DEFAULT_DEPTH_FRAME_TIME_MS if stated is None else stated
+
+
+def depth_frame_time_source() -> str | None:
+    """Where the capture depth frame time is stated, in words, or None for the default."""
+    table = _load_config().get(CAPTURES_TABLE)
+    if isinstance(table, dict) and DEPTH_FRAME_TIME_KEY in table:
+        return str(config_path())
+    return None
+
+
 @overload
 def captures_dir_for(name: str, fallback: Path) -> Path: ...
 
@@ -838,6 +890,26 @@ def set_depth_exposure_ms(milliseconds: float) -> bool:
         )
     value = int(milliseconds)
     return _write_setting(CAPTURES_TABLE, DEPTH_EXPOSURE_KEY, value, literal=str(value))
+
+
+def set_depth_frame_time_ms(milliseconds: float) -> bool:
+    """Record the capture depth frame time. True if the file changed.
+
+    Refuses, before touching the file, a value the frame-time control would.
+    """
+    from scanner3d.depth_exposure import DepthExposureNotAllowed, requested_frame_time_us
+
+    try:
+        requested_frame_time_us(milliseconds)
+    except DepthExposureNotAllowed as exc:
+        raise ConfigWriteRefused(f"{exc}; nothing was written to the config file") from exc
+    value = int(milliseconds)
+    return _write_setting(CAPTURES_TABLE, DEPTH_FRAME_TIME_KEY, value, literal=str(value))
+
+
+def clear_depth_frame_time_ms() -> bool:
+    """Remove the recorded depth frame time. True if the file stated one and now does not."""
+    return _write_setting(CAPTURES_TABLE, DEPTH_FRAME_TIME_KEY, None)
 
 
 def clear_depth_exposure_ms() -> bool:

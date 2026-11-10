@@ -702,3 +702,28 @@ def test_a_depth_exposure_the_control_would_refuse_is_refused_with_a_sentence(
     assert "configuration not changed" in err
     assert "whole milliseconds from 7 to 20" in err
     assert not config_path().exists()
+
+
+def test_the_capture_depth_frame_time_is_recorded_shown_and_cleared(capsys) -> None:
+    assert main(["config"]) == 0
+    assert "capture depth frame time: not set - the power-on 20 ms" in capsys.readouterr().out
+    assert main(["config", "--set-depth-frame-time", "10"]) == 0
+    out = capsys.readouterr().out
+    assert "capture depth frame time recorded as 10 ms" in out
+    assert "capture depth frame time: 10 ms (from " in out
+    assert main(["config", "--json"]) == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["capture_depth_frame_time"] == {
+        "value_ms": 10,
+        "source": str(config_path()),
+        "effective_ms": 10,
+        "default_ms": 20,
+    }
+    assert main(["config", "--unset-depth-frame-time"]) == 0
+    assert "back to the power-on 20 ms" in capsys.readouterr().out
+
+
+def test_a_frame_time_the_control_would_refuse_is_refused_by_the_command(capsys) -> None:
+    assert main(["config", "--set-depth-frame-time", "5"]) != 0
+    assert "configuration not changed" in capsys.readouterr().err
+    assert not config_path().exists()

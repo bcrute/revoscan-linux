@@ -1787,3 +1787,28 @@ def test_a_named_frame_time_refuses_what_a_default_exposure_would_only_skip(caps
 
     assert refused == (None, EXIT_CODES[DoctorStatus.UNSUPPORTED_MODE])
     assert "--rgb cannot be combined" in capsys.readouterr().err
+
+
+def test_a_configured_frame_time_is_used_when_none_is_named(capsys) -> None:
+    request = cli._sweep_exposure_request
+    config_module.set_depth_frame_time_ms(10)
+
+    assert request(_sweep_args(json=False)) == ((10_000, 10_000), None)
+    assert "depth frame time 10 ms (depth_frame_time_ms in" in capsys.readouterr().err
+    # The flag wins over the file.
+    assert request(_sweep_args(frame_time_ms=20.0, exposure_ms=20.0)) == (None, None)
+    # Left to the file, an --rgb sweep falls back to the power-on timing, as for the exposure.
+    assert request(_sweep_args(rgb=True)) == (None, None)
+    assert "was not applied" in capsys.readouterr().err
+
+
+def test_a_frame_time_the_config_cannot_state_stops_the_sweep(capsys) -> None:
+    path = config_module.config_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("[captures]\ndepth_frame_time_ms = 5\n", encoding="utf-8")
+
+    assert cli._sweep_exposure_request(_sweep_args()) == (
+        None,
+        EXIT_CODES[DoctorStatus.UNSUPPORTED_MODE],
+    )
+    assert "depth_frame_time_ms" in capsys.readouterr().err

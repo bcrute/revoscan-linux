@@ -134,6 +134,12 @@ How to set it:
   live-verified through `sweep` on 2026-09-24. `--rgb` cannot be combined with
   a shortened exposure: named together they are refused, and a sweep that was
   left to the default keeps 20 ms and says so on stderr.
+- `scanner3d sweep --frame-time-ms MS` (7 to 20) also shortens the frame time,
+  which is what sets the delivery rate: 10 ms delivered 9.04 fps live on
+  2026-11-09 with noise and returns within the run-to-run spread of 20 ms (R6 in
+  docs/roadmap.md). The exposure may not exceed it; a default exposure that
+  would is cut to it. `[captures] depth_frame_time_ms` (`scanner3d config
+  --set-depth-frame-time MS`) sets it for the window and for `sweep`.
 
 If the exposure fails to restore afterwards the app says so and asks for the
 scanner to be unplugged and replugged (the "Scanner unplugged and replugged"
