@@ -334,9 +334,15 @@ works on defaults that can be undone.
 
 ## Carried over from Phase 1
 
-The clip remainder (Stage 1); review item 7 (Stage 3); a cancel point for a
-running search; the first live 10 ms capture from
-the application (Stage 0 or 1; the CLI's was made on 2026-11-09).
+The clip remainder (Stage 1); review item 7 (Stage 3); the first live 10 ms
+capture from the application (Stage 0 or 1; the CLI's was made on 2026-11-09).
+
+Closed 2026-11-10 (agent, owner may override): a cancel point for a running
+search (review item 13's remainder) is not worth its code. The latency half was
+fixed in `f172141` (searches run beside each other on up to four daemon
+threads, so a new piece no longer queues behind an abandoned search); what is
+left is the abandoned search's own CPU, and a live search costs 0.3 to 0.4 s
+on the scipy backend (tracking.md, 2026-09-29 replays).
 
 Decided 2026-11-10 (agent, reversible, owner may override): a turntable fit
 whose joint solve hit its step cap or diverged is exported with
@@ -943,3 +949,13 @@ settled is not called settled. `TurntableRegistration.settled`, with a test.
   (same vertices and faces in the same order); (2) the fusion time falls by
   at least 20%. Fail on (1): dropped. Fail on (2) alone: dropped, as not
   worth the code.
+- 2026-11-10, R12 step 5 result: FAIL on line (2) alone; the change is
+  dropped as registered (diff kept as `step5/offset-cache.diff`). (1) passes:
+  the 60-frame meshes are equal (908,460 vertices, same order) and three
+  blocks' TSDF and weight arrays are identical bit for bit. (2) misses by a
+  point: 37.8 s and 36.2 s with the cache off, 29.9 s with it on, a saving of
+  19.1% against the 20% line (0.50 s a frame in one process; load average
+  about 3.5). R12's time question stays open and is not on the critical
+  path: a chassis export of a few thousand frames is about half an hour on 8
+  processes. A larger cut needs a different kernel (fewer float64
+  temporaries, or skipping voxels a frame cannot change), not more caching.
