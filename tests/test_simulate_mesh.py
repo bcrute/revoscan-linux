@@ -156,3 +156,14 @@ def test_a_mesh_that_names_a_missing_vertex_is_refused(tmp_path: Path) -> None:
     short.write_bytes(b"\0" * 84 + b"\0" * 10)
     with pytest.raises(ShapeUnusable, match="declares"):
         TriangleMesh.from_stl(short)
+
+
+def test_jitter_is_seeded_and_of_the_asked_size() -> None:
+    plane = box_mesh((200.0, 200.0, 1.0), (0.0, 0.0, 150.0))
+    clean = codes(render_mesh(plane, Rigid.identity()).raw)
+    noisy = render_mesh(plane, Rigid.identity(), jitter=0.05, seed=3)
+    again = render_mesh(plane, Rigid.identity(), jitter=0.05, seed=3)
+    assert noisy.raw == again.raw
+    hit = clean > 0
+    difference = (codes(noisy.raw)[hit] - clean[hit]) * noisy.depth_scale
+    assert np.std(difference) == pytest.approx(0.05, rel=0.05)

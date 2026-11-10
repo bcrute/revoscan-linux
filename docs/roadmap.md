@@ -796,3 +796,51 @@ the application (Stage 0 or 1; the CLI's was made on 2026-11-09).
   real check is Sitting 3's target captures through the target gate. Evidence:
   `/home/ben/scans/diagnostics/20261109-r9-visibility/` (r9-step2.json,
   r9-step2-union.json and the script that made it).
+- 2026-11-10, R8 step 1 (synthetic), written before its code. Question: how
+  much error does the window's frame-by-frame registration accumulate across a
+  detailed part several views long, when nothing else is wrong? Part: three
+  copies of the printed target in a row along x, 4 mm apart: as printed,
+  turned 90 degrees, and mirrored (so no copy can be mistaken for another by a
+  rigid motion), about 276 x 92 x 56 mm, nothing under it. Path: a hand-held
+  stadium loop around it at 30 degrees elevation, then one at 60, the image
+  centre on the part's long centreline at 170 mm camera depth, 2.5 cm/s of
+  camera travel at 9 fps, with a smooth hand wobble (1 degree, 3 mm). Frames
+  rendered by `simulate_mesh` with factory intrinsics, Gaussian depth noise of
+  0.05 mm per pixel, and prepared and registered exactly as the window does
+  (`prepare_frame` at the window's point count, band 60-250,
+  `reconstruct_sweep`, backend auto). Measures: (a) the span: copy 1's and copy
+  3's reference points, each placed by the frame that looks most squarely at
+  that copy, and the distance between the two placed centroids against the
+  truth (about 184 mm centre to centre); (b) every placed frame's aim point
+  after the best rigid fit of all of them to the truth: median, 95th
+  percentile and worst; (c) frames dropped. Pass (the chain can hold a part of
+  Stage 4's size when nothing else is wrong): span error at most 1.1 mm (the
+  tolerance at 300 mm) and the 95th percentile at most 1.1 mm. Fail: Stage 4
+  plans the sphere fixture from its first capture rather than as a fallback,
+  and step 2 finds which stage (tracker, pose graph, refinement) makes the
+  error. Limits: synthetic depth is far cleaner than the device's, so a pass
+  says only that the arithmetic can; a fail is informative.
+- 2026-11-10, R8 step 1 result: PASS. All 850 frames placed. The span
+  between the end copies (183.957 mm) came back within 0.001 mm from the two
+  registered frames and within -0.08 to +0.09 mm over all 89,112 pairs of
+  frames near the two copies; every frame's aim point within 0.008 mm
+  (median), 0.025 (95th percentile), 0.084 at worst, after the best rigid fit.
+  Render 850 frames on 8 processes, then registration with joint refinement
+  (165 s for the refinement alone). Outside the lines, and the reason for
+  step 2: the joint refinement moved the frames 1.38 mm (median) and 4.70 mm
+  at most, so the chain before it was millimetres out even here, and the
+  revisits the two loops give are what hold the span. As registered, this
+  says only that the arithmetic can hold a Stage 4 span; the hand-held drift
+  seen on the device (about 8 mm in September) comes from something this
+  simulation leaves out. Evidence: `/home/ben/scans/diagnostics/20261110-r8-span/`.
+- 2026-11-10, R8 step 2 (synthetic), written before it is run. The same part,
+  path, noise and registration as step 1, re-rendered identically, registered
+  three more ways: (i) all frames, joint refinement off; (ii) the 30 degree
+  ring only (one loop, whose only revisit is its own closure); (iii) the first
+  half of that ring only (along one side and round one end, no revisit at
+  all: a piece of a scan in pieces). Measures as step 1, plus for (iii) the
+  span from the frames that exist. No pass line: it decides the Stage 4
+  recipe. If (iii)'s span error passes 1.1 mm, every piece of a hand-held
+  scan must end over ground it started on (or revisit the previous piece);
+  if (ii) passes 1.1 mm, a single loop is not enough and the second ring is
+  required for the span, not only for visibility.

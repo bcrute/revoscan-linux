@@ -178,12 +178,23 @@ def render_mesh(
     *,
     intrinsics: IntrinsicsRecord = FACTORY_INTRINSICS,
     depth_scale: float = 0.004999999888241291,
+    jitter: float = 0.0,
+    seed: int = 0,
 ) -> SyntheticFrame:
-    """One real ``Y16`` frame of ``mesh``, encoded as :func:`simulate.render` encodes."""
+    """One real ``Y16`` frame of ``mesh``, encoded as :func:`simulate.render` encodes.
+
+    ``jitter`` adds independent Gaussian noise of that standard deviation to
+    every returned depth (seeded by ``seed``), as :func:`simulate.render`'s
+    ``jitter`` does; the recorded quantisation error is against the noisy depth.
+    """
     if not math.isfinite(depth_scale) or depth_scale <= 0.0:
         raise SceneUnusable(f"depth scale must be positive and finite, got {depth_scale!r}")
+    if jitter < 0.0 or not math.isfinite(jitter):
+        raise SceneUnusable(f"jitter must be non-negative and finite, got {jitter!r}")
     depth = depth_image(mesh, camera_from_model, intrinsics=intrinsics).ravel()
     hit = np.isfinite(depth)
+    if jitter:
+        depth[hit] += np.random.default_rng(seed).normal(0.0, jitter, int(hit.sum()))
     codes = np.zeros(depth.shape, dtype=np.int64)
     codes[hit] = np.rint(depth[hit] / depth_scale).astype(np.int64)
     in_range = hit & (codes > NO_RETURN) & (codes <= MAX_CODE)
