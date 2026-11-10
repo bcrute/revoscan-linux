@@ -22,7 +22,11 @@ afterwards without you.
    or the black cloth. That is the same as on 2026-11-09.
 4. **Find a seat for the cue ball** so it cannot roll while the turntable turns:
    a bottle cap, a short ring of tube or a ring of tape. It sits a little off
-   the centre so that it orbits.
+   the centre so that it orbits. **Put a small blocky object beside it**, a few
+   centimetres away and also in view. A ball on its own cannot be registered
+   (it looks the same from every side, so nothing shows the rotation), and at
+   this distance two balls do not fit in the view; both were refused on
+   2026-11-10 (docs/roadmap.md, status log, second and third deviations).
 5. **Start the turntable** and leave it running at its usual speed (about 104 s
    a turn).
 6. **Open a terminal in the repository**
@@ -39,7 +43,9 @@ Use the day's date in the folder name if it is not the 10th.
 Each round the script asks you to lift the ball off and set it back. On the
 first round you just place it. Then:
 
-- set it on its seat, a little off centre, fully in view;
+- set it on its seat, a little off centre, fully in view: the top of the ball
+  must be clear of the top edge of the picture (on 2026-11-10 the first run was
+  cropped there and could not be used for R2);
 - take your hands away and press Enter;
 - leave it alone for about 4 minutes 20 seconds while the script captures 2.4
   turns. The script then says how many frames it kept and anything worth a

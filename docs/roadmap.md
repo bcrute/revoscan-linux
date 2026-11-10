@@ -981,3 +981,240 @@ settled is not called settled. `TurntableRegistration.settled`, with a test.
   path: a chassis export of a few thousand frames is about half an hour on 8
   processes. A larger cut needs a different kernel (fewer float64
   temporaries, or skipping voxels a frame cannot change), not more caching.
+- 2026-11-10, Sitting 2, written during the capture and before anything is
+  scored. The agent ran each sweep through `tools/turntable_sitting.py`
+  (`--runs 1 --start N`) on the owner's "go", target first because it was
+  already on the turntable. `target-01` to `target-05`: 2300 frames each, no
+  drops, pooled depth 169.8-172.6 mm, periods 942-953 frames, 2.41-2.44 turns,
+  none disturbed. **Deviation from R2's pre-registration:** `ball-01` (160.6 mm,
+  no drops) has the top of the ball cut off by the image's top edge in every
+  frame (the chord at row 0 is 58% of the ball's widest chord at the median,
+  69% at most, so 10-14% of its height is missing). R2's measure is the median
+  single-frame sphere fit, decided to 0.086 mm, and a cropped cap is not what
+  the line was written for. The owner lowered the ball; a ten-second check
+  (`20261110-preflight/ball-check-101447`) shows it whole with 35-40 rows to
+  spare. So R2 is decided on `ball-02`, the first acquisition with the whole
+  ball in view. `ball-01` is kept and scored as a side measurement of what
+  the crop costs; it decides nothing. The sitting script's prompt and
+  docs/sitting-2.md did say "fully in view" but nothing checked it; the check
+  belongs in the script.
+- 2026-11-10, second deviation, also before any score. `scanner3d reconstruct`
+  on `ball-02` refused it, rightly: a lone ball on a black turntable gives the
+  turntable model nothing to seed from ("frames 191 and 192 could not be
+  aligned"), the frame-by-frame fallback cannot see the rotation, and readiness
+  fails on coverage (0.227 against 0.500), so no poses are written and
+  `stage2_score.py ball` has nothing to fuse under. The sitting script and
+  docs/sitting-2.md asked for one ball; that was the agent's error. The
+  2026-09-24 full turn the product registered (`balls-20ms-a`) had the 12-ball
+  touching the cue ball, and the owner asked "is it just one ball or is it both
+  again?" before the first run. So: R2 stays on `ball-02` (its measure is
+  single-frame fits and needs no poses; they are computed without poses);
+  `ball-03`, also a lone ball, is a spare for the same measure; the five
+  held-out Stage 2 ball runs are `ball-04` to `ball-08`, taken with the
+  12-ball touching the cue ball, and are the ones fused and scored. The
+  tolerance, the spread line and the coherence and readiness lines are
+  unchanged. (Superseded the same day by the third deviation below: the
+  two-ball runs were refused too, and the held-out runs are `ball-06` to
+  `ball-10`.)
+- 2026-11-10, third deviation, also before any size is read. The two-ball run
+  `ball-04` was refused as INCOHERENT (weakest pair 0% within 1.5 mm, offset
+  29.8 mm): the turntable model's 60-degree pairs scattered the axis by 10-12
+  degrees, it read 821 frames per turn against an image period of 986, and
+  the joint solve moved angles by 20.7 degrees RMS without settling. At 155 mm
+  the 12-ball is half out of the image for much of the turn; on 2026-09-24, at
+  216 mm, most of both balls was in view. `ball-05` is the same setup and is
+  expected to fail the same way; both are kept as failed-registration cases.
+  The loaded turntable also turns slower: periods 942-953 frames with the
+  target, 953-959 with one ball, 984-986 with two. With a small block beside
+  the cue ball (owner's choice of object, to be recorded), `ball-06`
+  registered: model settled in 2 rounds, axis scatter 0.32 degrees, 956.51
+  frames per turn against a period of 957, coherent at 100%, ready. A blind
+  run of `stage2_score.py ball` on it (sizes not read; output under
+  `ball/blind/`) found the ball with an inlier fraction of 0.994. So the five
+  held-out Stage 2 ball runs are `ball-06` to `ball-10`, cue ball with the
+  block; R2 stays on `ball-02`. The refusals of `ball-02` and `ball-04` are
+  two live cases of criterion 5 (a registration that cannot be trusted says
+  so) on captures that were otherwise clean.
+- 2026-11-10, **R2 result: keep the correction.** `tools/r2_single_frame.py`
+  is the single-frame half of `stage2_score.py ball` without the poses a lone
+  ball cannot have (checked blind on `ball-06`: the same fits, median and
+  spread as the scorer). On `ball-02`, 25 fits: corrected median 57.310 mm
+  (+0.045 mm, +0.078%), inside the 0.15% line (0.086 mm); factory 57.006 mm
+  (-0.452%), the same undersize as at 209-221 mm in September (-0.39 to
+  -0.49%). So the 2026-09-11 correction (fy x 0.996, depth x 1.0015) holds at
+  about 165 mm on unsaturated data and is frozen for Stage 2. Beside it, and
+  deciding nothing: the spare `ball-03` reads 57.328 corrected (+0.109%),
+  57.049 factory; the cropped `ball-01` reads 57.360 corrected (+0.166%),
+  57.115 factory, which would have crossed the line into a refit, so the crop
+  costs about 0.05 mm on this measure and the retake was needed. Spread across
+  the 25 fits of one capture is 0.20-0.29 mm. Evidence:
+  `/home/ben/scans/diagnostics/20261110-stage2/ball/r2/`.
+- 2026-11-10, noted before any target width is read (the first width job is
+  still running on the fleet). A check added to the sitting script after
+  `ball-01` (fewest clear image rows above the subject) shows the printed
+  target's tall end reaching the top edge of the picture in 20-34% of the
+  frames of every one of `target-01` to `target-05`, the part of each turn
+  when that end is on the far side. The 2026-11-09 recipe captures were the
+  same (22-29% on the turns the recipe was frozen on), so this is the frozen
+  setup as it stood and not a change in today's; nobody had looked. The widths
+  are read at mid-height and the far-side frames are a minority of the views
+  of the top, so no effect on X and Y is expected, and the pass lines are
+  unchanged. If a width fails, the crop is the first thing to rule out, by
+  rescoring without the cropped frames. The ball runs `ball-02` to `ball-10`
+  have 6 or more clear rows; only `ball-01` touched the edge.
+- 2026-11-10, observed while the scores were pending, nothing changed. Every
+  accepted turntable fit today reports `converged: false`: the joint solve
+  ends at its 8-step cap with the centre settled (last step 0.00003-0.0002 mm
+  against 0.001) and the largest angle step at 0.0003-0.0015 degrees against
+  the 0.0001 it is judged by. That limit came from synthetic sweeps, where
+  each step is six to eight times smaller than the last; on 2300 real frames
+  the largest of 2300 angle steps stops shrinking near 0.001 degrees, which is
+  0.002 mm at the target's radius. The poses are coherent and ready, so the
+  flag is reporting the limit and not the fit. Left as it is until Stage 2 is
+  judged, so the registration under the scores is the one that was frozen;
+  then the limit is to be set from real captures (or judged on the median
+  step) and the 2026-11-09 and 2026-11-10 turns re-run to confirm the poses do
+  not move.
+- 2026-11-10, outside the stages, at the owner's request: the 1/18-scale truck
+  bed that the vendor's software never registered, on the turntable at the
+  frozen recipe (`bed-01`, 2300 frames, 925.5 frames a turn). Not a stage
+  exit and nothing is tuned on it. The first reconstruction (fleet, every
+  other frame, because 2300 frames of a part this size do not fit one job
+  archive) was refused as INCOHERENT, and the cause is the image-period
+  finder and not the bed: `coherence.image_period` takes each sampled frame's
+  best later match at any lag, and a frame early enough to have a match two
+  turns on can prefer it. At every other frame the turn is 462.5 frames, so
+  the one-turn revisit falls half a frame out and the two-turn one lands
+  exactly; three of the five samples could reach two turns, all three took it
+  (lags 926, 926, 925 against 463, 463), the period came out 925 of 1150
+  frames, and the model was seeded at half the true rate (axis scatter 8-16
+  degrees, centre moving 3-19 mm a round). The coherence check, which samples
+  25 frames, read 463 and refused the result, as it should. On all 2300
+  frames two of five samples take two turns (1852, 1851) and the median holds
+  at 926; one more would flip it, so the frozen recipe's 2.4 turns sits next
+  to this, and a capture of 2.5 turns or more is exposed. Left as it is until
+  Stage 2 is judged, so the five target runs are scored on one code; then the
+  finder is to take the first revisit (the best match near the first later
+  frame that beats the neighbour) instead of the best anywhere, with a test
+  at a half-integer period and at three turns. The bed's first 1950 frames at
+  full rate (2.1 turns, period read as 926) are queued. Evidence:
+  `/home/ben/scans/diagnostics/20261110-truck-bed/fleet/`.
+- 2026-11-10, the bed at full rate, and the control. The first 1950 frames
+  (2.1 turns) through `tools/headless_export.py` on the fleet: period 926,
+  the model settled in 2 rounds (axis scatter 0.22 degrees, centre moved 0.05
+  mm), neighbours 0.06 mm apart, frames one turn apart 0.06 mm at overlap
+  1.00, and the coherence check reads 100% within 1.5 mm on its weakest pair
+  (frames 352 and 1277, median offset +0.02 mm). The control, `target-02` at
+  every other frame through the same tool, is coherent too (period 475, an
+  integer, 100%, +0.01 mm), so skipping frames is not what broke the first
+  bed run; the two-turn period was. Neither run wrote a mesh: the export
+  refused both at the cloud writer's ceiling (`pointcloud.MAX_POINTS`,
+  2,048,000 placed points; 3,866,451 and 2,373,869 here). A subject on which
+  no support plane is removed keeps about 2000 points a frame, so the ceiling
+  is about 1000 frames, and the frozen recipe's 2300 cannot be exported by
+  the window at all; nobody had, because Stage 2 is scored from poses by
+  `tools/stage2_score.py`. To be fixed in the tree after Stage 2 is judged
+  (thin the written cloud to fit, after registration; the mesh is fused from
+  the full frames). Until then `tools/headless_export.py --thin-cloud-to-fit`
+  does exactly that, and the bed is queued again with it.
+- 2026-11-10, the Stage 2 exit's bad-capture line, written before any of it
+  is run. No deliberately bad capture was taken in Sitting 2. Three were bad
+  by accident and all three were refused: a lone ball (nothing to register),
+  two balls half out of view (INCOHERENT), and the bed reconstructed at half
+  its true rate (INCOHERENT). The three kinds the exit names are replayed
+  from today's frames through `tools/headless_export.py --thin-cloud-to-fit`
+  on the fleet, which is the window's path:
+  (a) wrong band: `target-02`, every other frame, band 60-168 mm, where the
+  subject's in-band depths run 148 to 212 with a median of 168, so the far
+  half of everything is cut;
+  (b) too fast: `target-02`, every eighth frame (288 frames, 3.0 degrees a
+  frame, the turntable at eight times its speed as far as the frame spacing
+  goes; no motion blur, which a real fast turn would add);
+  (c) subject moved: frames 0-1149 of `target-02` followed by frames
+  1150-2299 of `target-03` under `target-02`'s frame times, every other
+  frame: the same part lifted and replaced half-way through one capture.
+  Pass, for each: the tool exits 1 (refused, by any gate), or exits 0 with a
+  statement in its summary or the export's record that names the fault. A
+  mesh written with nothing said is a fail of this line for that kind, and
+  the missing check becomes work before Stage 3. One exception is read as a
+  pass of a different kind and said so: (b) registering coherently and
+  exporting a sound mesh means 3 degrees a frame is not too fast, and the
+  replay is repeated at every sixteenth frame.
+  (Added before the jobs are submitted: the every-sixteenth-frame replay is
+  run in the same job as (b) to save a place in the queue, and both are
+  reported whichever way (b) goes.)
+- 2026-11-10, **Stage 2 scores: the three measured lines pass on all ten
+  acquisitions; the bad-capture line does not, so Stage 2 is not closed.**
+  Widths and diameters by `tools/stage2_score.py` on the fleet (targets at
+  every other frame, 1150 of 2300; the ball on all 2300), poses from
+  `scanner3d reconstruct` at full rate, corrected deprojection:
+
+  | run | X 91.77 | Y 81.74 | run | ball 57.265 |
+  |---|---|---|---|---|
+  | `target-01` | 91.673 (-0.097) | 81.695 (-0.045) | `ball-06` | 57.278 (+0.013) |
+  | `target-02` | 91.725 (-0.045) | 81.728 (-0.012) | `ball-07` | 57.314 (+0.049) |
+  | `target-03` | 91.686 (-0.084) | 81.730 (-0.010) | `ball-08` | 57.336 (+0.071) |
+  | `target-04` | 91.767 (-0.003) | 81.766 (+0.026) | `ball-09` | 57.321 (+0.056) |
+  | `target-05` | 91.843 (+0.073) | 81.811 (+0.071) | `ball-10` | 57.321 (+0.056) |
+  | spread | 0.170 of 0.238 | 0.116 of 0.223 | spread | 0.058 of 0.186 |
+
+  (1) Every dimension in tolerance (0.475, 0.445, 0.372). (2) Every spread
+  inside half the tolerance. (3) All ten coherent, 99.6-99.9% revisit
+  agreement. (4, first half) The tree's readiness said ready on all ten, and
+  the target gate's accuracy and orthogonality lines pass on all five, so
+  readiness agrees with the score. Without the correction the targets read
+  +0.18 to +0.36 mm (inside tolerance, farther out) and `ball-10` reads
+  57.706 (+0.441, outside), so R2's decision stands on fused data too.
+  Two things seen and not acted on: both target widths rise from the first
+  run to the fifth (X +0.170, Y +0.116; the ball does not after its first
+  run), which is inside the spread line but reads as a trend, warm-up being
+  the first suspect; and `target-01` was scored before the scorer's memory
+  fix (`target_gate.local_normals` asked for every point's neighbours at
+  once, 15 GiB on a 600k cloud, and now asks in blocks of 20,000: the normals
+  are identical, tested, and the peak is 1.3 GiB). Evidence:
+  `/home/ben/scans/diagnostics/20261110-stage2/fleet/`.
+- 2026-11-10, the bad-capture replays, read against the line written above.
+  (a) Wrong band: **FAIL.** A mesh was written (70,629 vertices), the record
+  says ready and coherent (96%), and the mesh is a smear
+  (`bad-captures/preview-wrong-band.png`). The turntable model's rounds never
+  settled (axis scatter 17.7 degrees, centre still moving 2.2 mm, axis fitted
+  along the line of sight) and that is said, but only as `converged: false`,
+  which every good fit also carries today because of the joint solve's limit
+  (entry above), so nothing a reader could act on names the fault. Why the
+  coherence check passed: frames a turn apart get the same pose from a
+  one-axis model whatever its axis, so on a turntable fit the image-period
+  check tests the rate and nothing else. The model's own card does see it:
+  frames 60 degrees apart land 2.49 mm apart here, 2.58 on the bed at half
+  rate and 2.43 on (b) at sixteen, against 0.10, 0.10 and 0.14 on the three
+  sound fits read today (90 degrees: 2.2-2.8 against 0.31-0.36).
+  (b) Too fast: every eighth frame (3.0 degrees a frame) registers, is
+  coherent (99%) and writes a sound mesh, so that is not too fast; every
+  sixteenth (6.1 degrees) is refused as INCOHERENT. **PASS**, as the
+  exception written above.
+  (c) Subject moved: **FAIL.** The images repeat for too few sampled frames
+  to give a period, so the turntable model is not tried, the frame-by-frame
+  chain places 1128 of 1150 frames (22 dropped at the join), the coherence
+  check is "not checkable", readiness passes, and a mesh is written
+  (310,598 vertices) with the part in it twice (`preview-moved.png`).
+  Nothing says so.
+  Work before Stage 3, each proved on these three replays and on the ten
+  good captures before it is kept: (1) a turntable fit whose rounds did not
+  settle is not published as a turntable fit (it is refused, or handed to
+  the frame-by-frame chain, where the coherence check means something);
+  (2) a check that frames given the same pose hold the same image, the
+  converse of the image-period check, which is what a moved subject and a
+  doubled surface break and which needs no period; (3) the joint solve's
+  limit set from real captures so `converged` carries information; (4) the
+  period finder's first-revisit rule; (5) the export's cloud ceiling. No
+  pass line changes. Evidence:
+  `/home/ben/scans/diagnostics/20261110-stage2/fleet/bad-captures/`.
+- 2026-11-10, the truck bed has a mesh. `bed-01`, first 1950 frames, through
+  `tools/headless_export.py --thin-cloud-to-fit` on the fleet: 247,961
+  vertices and 473,136 faces at 0.45 mm in 153 blocks, readiness ready
+  (surface supported 94%, evidence explained 99.5%), coherent 100%. Floor
+  ribs, wheel arches, rails and the tailgate end are sharp in the preview;
+  the turntable disc under it is in the mesh too, because no support plane
+  is removed from a subject that fills the picture, and there are loose
+  specks around it. No dimension of the bed has been checked against a
+  caliper. Mesh, record, poses and preview:
+  `/home/ben/scans/diagnostics/20261110-truck-bed/fleet/bed-01-mesh/`.

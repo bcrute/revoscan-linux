@@ -238,6 +238,15 @@ def fit_plane(points: np.ndarray, rounds: int = 3) -> tuple[np.ndarray, float]:
     return normal, float(np.sqrt((((q - q.mean(0)) @ normal) ** 2).mean()))
 
 
+#: Points per ball query in :func:`local_normals`. The query answers with one
+#: Python list of neighbour indices per point, and a fused target holds several
+#: hundred neighbours inside 2 mm of each of its points: asked for every point
+#: at once, the lists alone were about 15 GiB on a 600 k-point cloud (the fleet's
+#: 16 GiB guests killed four width runs on 2026-11-10). In blocks the lists of
+#: one block exist at a time; the neighbours, and so the normals, are the same.
+NORMALS_CHUNK: Final = 20_000
+
+
 def local_normals(points: np.ndarray, radius: float = 2.0, min_n: int = 10) -> np.ndarray:
     """Unit normal of a plane fitted in each point's own neighbourhood.
 
@@ -246,11 +255,13 @@ def local_normals(points: np.ndarray, radius: float = 2.0, min_n: int = 10) -> n
     """
     tree = cKDTree(points)
     out = np.zeros_like(points)
-    for i, neighbours in enumerate(tree.query_ball_point(points, radius, workers=-1)):
-        if len(neighbours) < min_n:
-            continue
-        q = points[neighbours]
-        out[i] = np.linalg.svd(q - q.mean(0), full_matrices=False)[2][2]
+    for start in range(0, len(points), NORMALS_CHUNK):
+        block = points[start : start + NORMALS_CHUNK]
+        for offset, neighbours in enumerate(tree.query_ball_point(block, radius, workers=-1)):
+            if len(neighbours) < min_n:
+                continue
+            q = points[neighbours]
+            out[start + offset] = np.linalg.svd(q - q.mean(0), full_matrices=False)[2][2]
     return out
 
 

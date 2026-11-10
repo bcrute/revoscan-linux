@@ -18,13 +18,14 @@ def _sitting() -> ModuleType:
     return importlib.import_module("turntable_sitting")
 
 
-def _frame(depth_mm: float) -> bytes:
-    codes = np.zeros(400 * 640, dtype="<u2")
-    codes[: 400 * 320] = round(depth_mm / 0.005)
+def _frame(depth_mm: float, top_row: int = 100) -> bytes:
+    """Half the picture at one depth, its first row ``top_row`` below the top edge."""
+    codes = np.zeros((400, 640), dtype="<u2")
+    codes[top_row : top_row + 200] = round(depth_mm / 0.005)
     return codes.tobytes()
 
 
-def _fake_sweep(depth_mm: float, *, exit_code: int = 0, dropped: int = 0):
+def _fake_sweep(depth_mm: float, *, exit_code: int = 0, dropped: int = 0, top_row: int = 100):
     """A stand-in for ``scanner3d sweep`` that writes three frames and its record."""
     commands: list[list[str]] = []
 
@@ -33,7 +34,7 @@ def _fake_sweep(depth_mm: float, *, exit_code: int = 0, dropped: int = 0):
         out = Path(command[command.index("sweep") + 1])
         out.mkdir()
         for index in range(3):
-            (out / f"frame_{index:04d}.raw").write_bytes(_frame(depth_mm))
+            (out / f"frame_{index:04d}.raw").write_bytes(_frame(depth_mm, top_row))
         record = Path(command[command.index("--json-out") + 1])
         record.write_text(json.dumps({"kept": 3, "dropped_by_sequence": dropped}))
         return exit_code
@@ -94,6 +95,36 @@ def test_dropped_frames_and_a_depth_outside_the_recipe_are_noted(tmp_path: Path)
     (entry,) = json.loads((tmp_path / "ball" / "sitting.json").read_text())
     assert any("dropped" in note for note in entry["notes"])
     assert any("215 mm, outside" in note for note in entry["notes"])
+
+
+def test_a_subject_cropped_at_the_top_edge_is_noted(tmp_path: Path) -> None:
+    """2026-11-10: ``ball-01`` was cropped at the top and nothing said so."""
+    sitting = _sitting()
+    cropped, _ = _fake_sweep(172.0, top_row=0)
+    sitting.run("ball", tmp_path, 1, 1, ask=lambda _: "", execute=cropped, busy=lambda: [])
+    clear, _ = _fake_sweep(172.0, top_row=5)
+
+    sitting.run("ball", tmp_path, 1, 2, ask=lambda _: "", execute=clear, busy=lambda: [])
+
+    log = json.loads((tmp_path / "ball" / "sitting.json").read_text())
+    assert log[0]["top_margin_rows"] == 0
+    assert any("top edge" in note for note in log[0]["notes"])
+    assert any("take this one again" in note for note in log[0]["notes"])
+    assert log[1]["top_margin_rows"] == 5
+    assert log[1]["notes"] == []
+
+
+def test_a_target_at_the_top_edge_is_noted_without_a_retake(tmp_path: Path) -> None:
+    sitting = _sitting()
+    cropped, _ = _fake_sweep(172.0, top_row=0)
+
+    sitting.run("target", tmp_path, 1, 1, ask=lambda _: "", execute=cropped, busy=lambda: [])
+
+    (entry,) = json.loads((tmp_path / "target" / "sitting.json").read_text())
+    assert entry["notes"] == [
+        "the target reaches the top edge of the picture (0 clear row(s)) and is cropped "
+        "there for part of the turn"
+    ]
 
 
 def test_a_scanner_moved_since_the_first_acquisition_is_noted(tmp_path: Path) -> None:

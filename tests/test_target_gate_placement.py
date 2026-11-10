@@ -95,3 +95,24 @@ def test_fuse_returns_the_placed_frames_only(gate: ModuleType, tmp_path: Path, m
         for raw in (raws[0], raws[2], raws[3])
     ]
     assert len(scan) == sum(len(cloud) for cloud in clouds)
+
+
+def test_normals_asked_for_in_blocks_are_the_normals_asked_for_at_once(
+    gate: ModuleType, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The block size bounds memory (2026-11-10, 15 GiB on the fleet) and nothing else."""
+    import numpy as np
+
+    rng = np.random.default_rng(1)
+    points = np.column_stack(
+        [rng.uniform(0, 30, 6000), rng.uniform(0, 30, 6000), rng.normal(0, 0.05, 6000)]
+    )
+    points[3000:, 2] += np.abs(points[3000:, 0] - 15.0) * 0.5
+    monkeypatch.setattr(gate, "NORMALS_CHUNK", 10**9)
+    at_once = gate.local_normals(points)
+    monkeypatch.setattr(gate, "NORMALS_CHUNK", 777)
+
+    in_blocks = gate.local_normals(points)
+
+    assert np.array_equal(at_once, in_blocks)
+    assert np.count_nonzero(np.abs(at_once).sum(axis=1)) > 5000

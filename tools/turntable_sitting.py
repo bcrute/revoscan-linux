@@ -68,6 +68,19 @@ DEPTH_FRAMES: Final = 24
 #: The depth unit and the band the median is read in.
 DEPTH_UNIT_MM: Final = 0.005
 BAND_MM: Final = (60.0, 250.0)
+#: The subject has to clear the top of the picture. On 2026-11-10 ``ball-01``
+#: was cropped there (the top 10-14% of the ball out of view) and its
+#: single-frame diameter read 0.09% above the uncropped run's, enough to have
+#: changed R2. A row belongs to the subject when :data:`SUBJECT_PIXELS` of it
+#: are in the band; fewer than :data:`TOP_MARGIN_ROWS` clear rows above the
+#: first such row, in any sampled frame, is worth a note. The same day's good
+#: ball runs had 6 rows or more. The printed target's tall end reaches the top
+#: edge for part of every turn at the recipe's distance (all five runs that
+#: day); that is noted too, without the advice to retake, since its widths are
+#: read at mid-height.
+FRAME_ROWS: Final = 400
+TOP_MARGIN_ROWS: Final = 3
+SUBJECT_PIXELS: Final = 40
 #: Exit code of a sweep that could not verify the timing was restored.
 EXIT_RESTORE_UNVERIFIED: Final = 9
 
@@ -75,7 +88,8 @@ PROMPTS: Final = {
     "ball": (
         "Lift the cue ball off (the first time, just place it), then set it back seated so "
         "it cannot roll - a bottle cap or a ring under it - a little off the turntable's "
-        "centre and fully in view. Hands clear, then press Enter."
+        "centre and fully in view, with the small block beside it (a ball alone cannot be "
+        "registered). Hands clear, then press Enter."
     ),
     "target": (
         "Lift the printed target off (the first time, just place it), then set it back on "
@@ -113,8 +127,28 @@ def median_depth_mm(capture: Path) -> float | None:
     return float(np.median(inside)) if inside.size else None
 
 
+def top_margin_rows(capture: Path) -> int | None:
+    """Fewest clear image rows above the subject, over frames spread across the capture."""
+    frames = sorted(capture.glob("frame_*.raw"))
+    margins = []
+    for path in frames[:: max(1, len(frames) // DEPTH_FRAMES)]:
+        codes = np.frombuffer(path.read_bytes(), dtype="<u2")
+        if codes.size % FRAME_ROWS:
+            continue
+        depth = codes.reshape(FRAME_ROWS, -1).astype(float) * DEPTH_UNIT_MM
+        inside = (depth >= BAND_MM[0]) & (depth <= BAND_MM[1])
+        rows = np.flatnonzero(inside.sum(axis=1) >= SUBJECT_PIXELS)
+        if rows.size:
+            margins.append(int(rows[0]))
+    return min(margins) if margins else None
+
+
 def check(
-    record: dict[str, object], depth: float | None, first_depth: float | None = None
+    record: dict[str, object],
+    depth: float | None,
+    first_depth: float | None = None,
+    top_margin: int | None = None,
+    subject: str = "ball",
 ) -> list[str]:
     """What about a finished sweep is worth the owner's attention, in plain words."""
     notes = []
@@ -133,6 +167,17 @@ def check(
         notes.append(
             f"median depth {depth:.0f} mm against {first_depth:.0f} on the first "
             "acquisition: has the scanner moved?"
+        )
+    if top_margin is not None and top_margin < TOP_MARGIN_ROWS:
+        notes.append(
+            f"the {subject} reaches the top edge of the picture ({top_margin} clear row(s)) "
+            "and is cropped there"
+            + (
+                ": a cropped ball misreads its diameter - lower it or tilt the scanner, "
+                "and take this one again"
+                if subject == "ball"
+                else " for part of the turn"
+            )
         )
     return notes
 
@@ -191,7 +236,8 @@ def run(
         record = json.loads(record_path.read_text()) if record_path.exists() else {}
         depth = median_depth_mm(capture)
         firsts = [entry["median_depth_mm"] for entry in log if entry.get("median_depth_mm")]
-        notes = check(record, depth, firsts[0] if firsts else None)
+        margin = top_margin_rows(capture)
+        notes = check(record, depth, firsts[0] if firsts else None, margin, subject)
         log.append(
             {
                 "capture": str(capture),
@@ -199,6 +245,7 @@ def run(
                 "seconds": round(time.time() - began, 1),
                 "kept": record.get("kept"),
                 "median_depth_mm": depth,
+                "top_margin_rows": margin,
                 "notes": notes,
             }
         )
