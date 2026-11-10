@@ -73,6 +73,7 @@ import importlib
 import math
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
+from itertools import pairwise
 from typing import TYPE_CHECKING, Any, Final
 
 from scanner3d.capture_sequence import frame_times
@@ -115,6 +116,12 @@ PAIR_DEGREES: Final = 60.0
 #: 190-frame sweep, which averages the pair axes' half-degree scatter down
 #: to well under a tenth.
 PAIR_STRIDE: Final = 2
+
+#: Share of neighbouring delivery gaps that must alternate short and long, and
+#: the least gap between the two sides as a share of the mean gap, before a
+#: sweep's delivery times are read as paired (:func:`paired_delivery`).
+PAIRED_DELIVERY_SHARE: Final = 0.8
+PAIRED_DELIVERY_SEPARATION: Final = 0.25
 
 #: Correspondence reach, in millimetres, for the seed chain, the pairs and the
 #: period pairs. The seed and the pairs start from a model good to a few
@@ -678,18 +685,72 @@ class TurntableRegistration:
 # --- timing ---------------------------------------------------------------------------
 
 
+def paired_delivery(gaps: Sequence[float]) -> bool:
+    """Whether delivery gaps alternate short and long, as this scanner delivers its frames.
+
+    The MINI hands its frames over in pairs: on 2026-11-09 every gap of a
+    641-frame sweep alternated 0.058 and 0.376 s, while the object turned 0.96
+    degrees after a short gap and 0.56 after a long one - frames taken about
+    1.26 and 0.74 intervals apart, where the delivery gaps say 0.27 and 1.73.
+    Even spacing is the nearer reading, and the refinement measures the odd
+    frames' remaining common offset from the frames. Gaps are split at their mean; at least
+    :data:`PAIRED_DELIVERY_SHARE` of neighbouring gaps must fall on opposite
+    sides, and the two sides' medians must differ by
+    :data:`PAIRED_DELIVERY_SEPARATION` of the mean gap, so that jitter on an
+    even capture is not read as pairing.
+    """
+    if len(gaps) < 3:
+        return False
+    mean = sum(gaps) / len(gaps)
+    if mean <= 0.0:
+        return False
+    longer = [gap > mean for gap in gaps]
+    if all(longer) or not any(longer):
+        return False
+    flips = sum(a != b for a, b in pairwise(longer))
+    if flips / (len(gaps) - 1) < PAIRED_DELIVERY_SHARE:
+        return False
+    long_side = _median([gap for gap, is_long in zip(gaps, longer, strict=True) if is_long])
+    short_side = _median([gap for gap, is_long in zip(gaps, longer, strict=True) if not is_long])
+    return long_side - short_side >= PAIRED_DELIVERY_SEPARATION * mean
+
+
+def _unpaired(times: Sequence[float]) -> list[float]:
+    """Paired delivery times moved to when the frames were taken, as near as the pairs say.
+
+    Each time moves by a quarter of the difference between the gap after it and
+    the gap before it - the 1-2-1 average of it and its neighbours - which puts
+    a pair-delivered sequence on even spacing and leaves a steady drift alone.
+    The ends borrow the gap one pair further in. A dropped frame's gap stays,
+    with the frame before it pulled about half an interval toward it.
+    """
+    gaps = [times[k + 1] - times[k] for k in range(len(times) - 1)]
+    last = len(times) - 1
+    moved = [times[0] + (gaps[0] - gaps[1]) / 4.0]
+    moved += [times[k] + (gaps[k] - gaps[k - 1]) / 4.0 for k in range(1, last)]
+    moved.append(times[last] + (gaps[last - 2] - gaps[last - 1]) / 4.0)
+    return moved
+
+
 def frame_angles(times: Sequence[float] | None, frames: int) -> tuple[float, ...]:
     """Each frame's position in frame intervals: the index, or the time in median intervals.
 
-    Times whose spacing never varies by more than a tenth of an interval are
-    treated as the index they amount to, so that an evenly spaced capture
-    registers identically whether or not its times are known.
+    Times delivered in pairs (:func:`paired_delivery`) are first moved to when
+    the frames were taken (:func:`_unpaired`): read as they arrive, they put
+    every other frame about three quarters of an interval out, and on
+    2026-11-09 that left a turntable registration incoherent. Times whose
+    spacing never varies by more than a tenth of an interval are then treated as
+    the index they amount to, so that an evenly spaced capture registers
+    identically whether or not its times are known.
     """
     if frames <= 0:
         return ()
     if times is None or len(times) != frames or frames < 3:
         return tuple(float(k) for k in range(frames))
     gaps = [times[k + 1] - times[k] for k in range(frames - 1)]
+    if frames >= 4 and paired_delivery(gaps):
+        times = _unpaired(times)
+        gaps = [times[k + 1] - times[k] for k in range(frames - 1)]
     spacing = _median(gaps)
     if spacing <= 0.0:
         return tuple(float(k) for k in range(frames))
@@ -783,13 +844,33 @@ def _seed(
     if abs(camera_step) < 0.05:
         raise TurntableUnusable("the seed chain shows no rotation between frames")
     # The camera moves about the axis opposite to the object; the model's rate
-    # is the object's.
-    rate = -camera_step
+    # is the object's. Its size comes from the image period when there is one:
+    # a quarter turn of small steps, read as angles about an orbit centre the
+    # same chain fitted, put it 10 to 31% out on 2026-11-09, where one turn per
+    # image period is the images' own measurement.
+    chain_rate = -camera_step
+    period_rate = _period_rate(tau, period)
+    rate = chain_rate if period_rate is None else math.copysign(period_rate, chain_rate)
+    source = (
+        "the chain"
+        if period_rate is None
+        else f"the image period (the chain read {abs(chain_rate):.3f})"
+    )
     report(
         f"  seeded from a chain of {length} adjacent alignments: orbit radius "
-        f"{orbit.radius:.0f} mm, {abs(rate):.3f} degrees per frame interval"
+        f"{orbit.radius:.0f} mm, {abs(rate):.3f} degrees per frame interval from {source}"
     )
     return TurntableModel(axis=axis, centre=centre, rate=rate, tau=tuple(tau))
+
+
+def _period_rate(tau: Sequence[float], period: int) -> float | None:
+    """Degrees per tau unit for one turn per image period, or None without a full period."""
+    if period <= 0 or len(tau) <= period:
+        return None
+    span = _median([tau[k + period] - tau[k] for k in range(len(tau) - period)])
+    if span <= 0.0:
+        return None
+    return 360.0 / span
 
 
 @dataclass(frozen=True)

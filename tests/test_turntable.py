@@ -22,6 +22,7 @@ import random
 import re
 import sys
 from collections.abc import Callable, Sequence
+from itertools import pairwise
 from typing import Any
 
 import pytest
@@ -36,6 +37,7 @@ from scanner3d.turntable import (
     TurntableUnusable,
     axis_angle,
     frame_angles,
+    paired_delivery,
     register_turntable,
     rotation_about,
 )
@@ -184,6 +186,47 @@ def test_frame_angles_are_the_index_for_even_spacing_and_the_time_otherwise() ->
     assert uneven != (0.0, 1.0, 2.0, 3.0, 4.0, 5.0)
 
 
+def _paired_times(frames: int, *, short: float = 0.058, long: float = 0.376) -> list[float]:
+    """Delivery times of frames taken evenly and handed over in pairs, as the MINI does."""
+    pair = short + long
+    return [pair * (k // 2) + (short if k % 2 else 0.0) for k in range(frames)]
+
+
+def test_paired_delivery_is_told_from_even_jitter_and_from_a_dropped_frame() -> None:
+    def gaps(times: Sequence[float]) -> list[float]:
+        return [b - a for a, b in pairwise(times)]
+
+    assert paired_delivery(gaps(_paired_times(40)))
+    assert paired_delivery(gaps(_paired_times(41)))
+    rng = random.Random(3)
+    jittered = [0.217 * k + rng.uniform(-0.01, 0.01) for k in range(200)]
+    assert not paired_delivery(gaps(jittered))
+    assert not paired_delivery(gaps([0.217 * k for k in range(50)]))
+    one_drop = [0.217 * k for k in range(50) if k != 20]
+    assert not paired_delivery(gaps(one_drop))
+    assert not paired_delivery([0.4, 1.6])
+
+
+def test_frames_taken_evenly_and_delivered_in_pairs_are_read_as_frame_order() -> None:
+    # On 2026-11-09 these times put the seed's rate 31% low and the
+    # registration incoherent; moved back to when the frames were taken, the
+    # same capture registered with 99.6% agreement at the image period.
+    for frames in (40, 41):
+        assert frame_angles(_paired_times(frames), frames) == tuple(float(k) for k in range(frames))
+
+
+def test_a_frame_dropped_from_a_paired_sweep_keeps_its_gap() -> None:
+    times = _paired_times(60)
+    kept = [k for k in range(60) if k != 31]
+    tau = frame_angles([times[k] for k in kept], len(kept))
+    # The frame before the gap is pulled toward it; every other frame sits at
+    # the index it was taken at, so the gap is still there for the model.
+    for position, original in enumerate(kept):
+        if original not in (30, 32):
+            assert tau[position] == pytest.approx(original, abs=0.1), original
+    assert tau[-1] == pytest.approx(59.0, abs=0.1)
+
+
 # -- registration -------------------------------------------------------------
 
 
@@ -208,7 +251,10 @@ def test_an_unevenly_timed_sweep_registers_from_its_times() -> None:
     spacing = 0.75  # the median interval: the model's unit of tau
     taus = [t / spacing for t in times]
     frames = _sweep(taus)
-    result = register_turntable(frames, period=90, times=times)
+    # One turn is 90 tau units, and the frames average 1/0.75 of a unit apart,
+    # so the images repeat about every 68 frames: the period an image match
+    # would measure, and the one the seed's rate is taken from.
+    result = register_turntable(frames, period=68, times=times)
     assert result.times_used is True
     assert _axis_error(result) < 0.05
     assert _centre_error(result) < 0.3
@@ -272,6 +318,8 @@ def test_progress_lines_name_the_stages() -> None:
     register_turntable(frames, period=90, on_progress=lines.append)
     assert lines[0].startswith("turntable: image period 90 frames")
     assert any("seeded from a chain" in line for line in lines)
+    # 360 degrees per image period of 90 frames, not the chain's own reading.
+    assert any("4.000 degrees per frame interval from the image period" in line for line in lines)
     assert any(line.strip().startswith("round 1:") for line in lines)
     assert any(line.strip().startswith("angles:") for line in lines)
     assert any(line.strip().startswith("joint 8/8:") for line in lines)
@@ -354,12 +402,12 @@ def _toward_and_across(centre: Point, axis: Point) -> tuple[Point, Point]:
 
 
 def test_angles_that_delivery_times_have_wrong_are_measured_from_the_frames() -> None:
-    # This scanner takes its frames nearly evenly but delivers them in pairs, so
-    # rate x tau from delivery times alternates about the truth. Here the frames
-    # are taken evenly and their times are wrong by 0.3 of an interval,
-    # alternately late and early.
+    # Times can put frames where they were not taken. Strict pairing is moved
+    # back before the model sees it (see the paired-delivery tests below), so
+    # here every third frame is stamped 0.65 of an interval late - a pattern
+    # that is not a pairing and reaches the model as it is.
     true_taus = [float(k) for k in range(100)]
-    times = [k + 0.3 * (-1) ** k for k in range(100)]
+    times = [k + (0.65 if k % 3 == 1 else 0.0) for k in range(100)]
     frames = _sweep(true_taus)
     result = register_turntable(frames, period=90, times=times)
     refinement = result.refinement
@@ -374,7 +422,7 @@ def test_angles_that_delivery_times_have_wrong_are_measured_from_the_frames() ->
     # At 90 frames per turn some lags are an odd number of frames, so the pairs
     # join odd frames to even ones and the offset between them is measured.
     assert refinement.unanchored_frames == 0
-    # rate x tau is 2.6 degrees out at worst here; the frames' own angles 0.02
+    # rate x tau is about 2.6 degrees out at worst here; the frames' own angles 0.02
     assert max(before) > 2.0
     assert max(after) < 0.1
     assert _rms(after) < _rms(before) / 20
