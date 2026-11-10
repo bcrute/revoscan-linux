@@ -252,7 +252,7 @@ Where the captures on disk were actually taken (2026-10-15 audit, from `scan.sca
 | Cue ball bracket 2026-09-11 | 186 mm | 19% |
 | Ball orbit 2026-09-24 | 216 mm | 20% |
 
-Every one is at or beyond the published far limit, and every one ran at the saturating 20 ms exposure. The application's envelope constants were 84 to 290 mm until 2026-10-15 and are now the published 100 to 200 mm; its default depth clip (60 to 300 mm) still describes a range the device does not have and stays until each capture records its band (docs/roadmap.md, Phase 1.5). The registration campaigns, gates and metric correction were all tuned on that data. The checklist's answer, 117 to 140 mm and 10 ms on matte white, has still not been applied to a full capture.
+Every one is at or beyond the published far limit, and every one ran at the saturating 20 ms exposure. The application's envelope constants were 84 to 290 mm until 2026-10-15 and are now the published 100 to 200 mm; its default depth clip (60 to 300 mm) still describes a range the device does not have; captures now record their band (2026-11-09), so changing the default is a recipe choice that no longer alters old captures (docs/roadmap.md, Stage 1). The registration campaigns, gates and metric correction were all tuned on that data. The checklist's answer, 117 to 140 mm and 10 ms on matte white, has still not been applied to a full capture.
 
 ## 11. Device-side services, present and unused
 

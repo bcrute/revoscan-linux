@@ -71,7 +71,7 @@ before they are mixed up with bare metal.
 
 ## Where things stand (measured 2026-11-09)
 
-Two live captures of the owner's adjusted setup, 10 ms exposure, `baseline` code,
+Two live captures of the owner's adjusted setup, 10 ms exposure, `baseline` code at 2d922db,
 under `/home/ben/scans/diagnostics/20261109-setup-check/`:
 
 | Measure | Result | Reading |
@@ -83,14 +83,19 @@ under `/home/ben/scans/diagnostics/20261109-setup-check/`:
 | Delivery | 4.61 fps | no faster than 20 ms: see Stage 1, frame rate |
 | Turntable registration | **INCOHERENT** (12% agreement against 75% required); turntable model not converged | capture was only 1.3 laps (a lap is about 105 s and 485 frames), and the model's rate was off (784 frames per turn against the image period's 485). Not a verdict yet |
 
-Two defects this exposed, both first work for Stage 1:
+Two defects this exposed, both fixed the same day:
 
 - **The report said `ready: true` beside `INCOHERENT`.** Readiness does not consult
-  coherence, and the application's export passes it only to the progress log. As read
-  in the code, an incoherent scan can export as if good. That breaks criterion 5.
-- **The rate seed.** A chain of 123 adjacent alignments seeded 0.513 degrees per
-  frame where the image period gives 0.742. The period is the better-established
-  number; find out why the model did not use it.
+  coherence, and the application's export passed it only to the progress log, so an
+  incoherent scan could export as if good, breaking criterion 5. Fixed in d3af14d:
+  the command line and the window refuse to publish when coherence is False. Seen
+  refusing live on R3c.
+- **The turntable model's rate.** The cause was paired delivery times rather than
+  the seed alone: frames arrive 0.058 and 0.376 s apart, alternately, and are taken
+  much closer to even. Fixed in 07814c1 (`frame_angles` unpairs them; the seed's
+  rate comes from the image period). On a clean 2.45-lap capture the model reads
+  478.35 frames per turn against the period's 478, coherent at 100% (R3d in the
+  status log). The committed code before the fix read 1573.60 on the same capture.
 
 ## Stages
 
@@ -149,7 +154,8 @@ Nothing is tuned here; it is measured.
 - **Tooling.** A campaign runner so the owner only lifts and replaces the object:
   it detects a settled, rotating scene, captures, reconstructs, scores and files
   the result. Record `capture.depth_band` in every capture and read it back
-  (the open item from Phase 1.5); then the default far clip can follow the
+  (the open item from Phase 1.5; done 2026-11-09 for the sweep and the command
+  line, the window already recorded it); the default far clip can now follow the
   recipe.
 
 Exit: a one-page instrument report in [metric-accuracy.md](metric-accuracy.md);
@@ -386,3 +392,11 @@ the application (Stage 0 or 1; the CLI's was made on 2026-11-09).
   converged, and frames per turn within 1% of the image period. Fail: any missing.
   This is the first of the five Stage 2 turntable runs only if Stage 1's recipe
   is frozen by then; until then it is evidence for the fix, not a Stage 2 count.
+- 2026-11-09, R3d result (`reconstruct-r3d.json`, `poses-r3d.json`; code at
+  07814c1): pass. Coherent (the weakest pair 100% within 1.5). Settled in 3 rounds
+  where R3 took 7. 478.35 frames per turn against the image period of 478 (0.07%).
+  Axis scatter 0.12 degrees against R3's 1.81. The refinement moved the angles only
+  0.18 degrees RMS (0.50 at most) from rate x tau, against R3's 21.6, so the model
+  is now right before the refinement. Seed 0.753 degrees per frame from the period;
+  the chain read 0.653, 13% out. The capture counts as evidence for the fix, not
+  as a Stage 2 run (no frozen recipe yet).
