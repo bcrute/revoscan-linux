@@ -887,3 +887,25 @@ the application (Stage 0 or 1; the CLI's was made on 2026-11-09).
   tests pass unchanged on the fleet. Fail on (2) or (3): the ceiling stays,
   and a whole chassis is meshed in two halves or read from the points until a
   streaming writer exists.
+- 2026-11-10, R12 step 3 result: FAIL on line (2), no mesh file written. The
+  merge itself worked: 210 frames, 242 blocks, 2,460,962 vertices and
+  4,844,833 faces, the export 125 s at 5.2 GB peak (lines 1 and 3 inside).
+  The writer then refused the ASCII PLY: 259,605,826 bytes against the mesh
+  writers' 128 MiB output ceiling (`scanner3d.mesh.MAX_OUTPUT_BYTES`), which
+  binds long before their 4M vertex and 8M face caps (an ASCII OBJ at those
+  caps is about 400 MB). Also measured: 6.8 vertices per mm2, not the 4.9
+  estimated, so the old ceiling is about 0.15 m2 and even half a chassis
+  would likely pass it; meshing in halves is therefore no fallback. As
+  registered, the ceiling change is reverted (diff kept as
+  `step3-ceiling.diff`). Evidence: `/home/ben/scans/diagnostics/20261110-r12-ceiling/`.
+- 2026-11-10, R12 step 4, written before it is run. Step 3's change plus the
+  mesh writers' output ceiling raised from 128 MiB to 512 MiB, enough for an
+  ASCII file at the 4M vertex and 8M face caps, so the count caps bind before
+  the byte cap (the payload is built in memory, so the memory line covers it).
+  The point cloud's own ceiling is unchanged. Same scene, tool and lines as
+  step 3: (1) more than 1,000,000 vertices; (2) both mesh files written and
+  the median distance of the vertices to the true surface at most 0.07 mm;
+  (3) peak memory under 8 GB and the export under an hour; (4) the export,
+  tiled and mesh tests pass unchanged on the fleet. Fail on (2) or (3): both
+  ceilings stay, and Stage 6 needs a streaming binary writer before the whole
+  chassis is meshed.
