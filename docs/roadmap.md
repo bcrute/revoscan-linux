@@ -293,7 +293,7 @@ recorded here even when it is negative.
 | R9 | How much of a detailed part is actually observed, and from which angles? | synthetic visibility, then printed part | viewing recipe | open |
 | R10 | Smallest hole and thinnest wall measured rather than inferred | printed hole and wall gauge | Stage 6 expectations | open |
 | R11 | Coating return and bias on steel and aluminium | spare part, one sitting | Stage 5 | open |
-| R12 | Does reconstruction scale to thousands of frames in many pieces, in acceptable time and memory? | concatenated recordings; profile the 7 minute run | Stage 4, Stage 6 | open; the tiled field (2026-11-09) fuses 574 mm at 0.45 mm in 0.61 GB, but at about 1.2 s a frame, and a whole chassis mesh will likely pass 1M vertices; step 1 (2026-11-09) failed, so every frame is fused (2300 target frames take 44 min) and the time per frame and block is what to cut |
+| R12 | Does reconstruction scale to thousands of frames in many pieces, in acceptable time and memory? | concatenated recordings; profile the 7 minute run | Stage 4, Stage 6 | open; the tiled field (2026-11-09) fuses 574 mm at 0.45 mm in 0.61 GB, but at about 1.2 s a frame, and a whole chassis mesh will likely pass 1M vertices; step 1 (2026-11-09) failed, so every frame is fused (2300 target frames take 44 min); step 2 (2026-11-09) spreads blocks over processes with an identical mesh, 2 times faster on this loaded PC, short of its 0.3 s a frame line |
 
 ## Ground rules
 
@@ -638,3 +638,27 @@ the application (Stage 0 or 1; the CLI's was made on 2026-11-09).
   differences are small against the owner's tolerance (0.37 mm and up), so the
   line was strict; the time per frame does not fall with fewer frames, so the
   cost is per frame and per block in view, and that is where R12 cuts next.
+- 2026-11-09, R12 step 2 written before the data. Can the tiled field use this
+  PC's cores without changing its mesh? Change: on each frame, the blocks it can
+  touch are integrated by a pool of threads, each block still taking the frames
+  in order. Data: the first 200 frames of the dry-run target-01, as step 1, on
+  step 1's lattice. Pass: at 8 workers the mesh equals the one-worker mesh (same
+  vertex and face counts, no vertex more than 1e-9 mm from its twin) and takes
+  at most 0.3 s a frame. Fail on equality: the change is dropped. Fail on time
+  alone: worker processes are tried next.
+- 2026-11-09, R12 step 2 result (evidence `target/r12-step2.json` beside step
+  1's). Equality passes; time fails. Threads first: the 8-worker mesh was the
+  one-worker mesh exactly, but only 1.6 times faster (0.73 to 0.47 s a frame),
+  because integration is about 90% of the time (profiled) and numpy's 65k-voxel
+  chunks hold the interpreter lock too often. Worker processes next, as written:
+  each process fuses and marches a share of the blocks over every frame in
+  order, and the merge runs in block order, so the mesh is identical to the
+  vertex order (101,879 vertices, 190,442 faces, largest difference 0.0 mm).
+  0.86 to 0.44 s a frame, 2.0 times, against the 0.3 s line. Recorded outside
+  the lines: the PC carried a load average of 14 to 16 from other work through
+  both runs, so 8 processes did not get 8 cores. Kept anyway, because it changes
+  nothing in the mesh and halves the time (`tiled_surface(..., workers=N)`,
+  spawned processes; a long acquisition should be passed as a lazy sequence of
+  frames, since each process is sent the sequence once). R12's time question
+  stays open: a whole-chassis export of a few thousand frames is still about an
+  hour on this PC as it is loaded.

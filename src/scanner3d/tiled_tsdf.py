@@ -40,9 +40,12 @@ unchanged. And it does not lift the per-mesh ceilings of
 
 from __future__ import annotations
 
+import dataclasses
 import itertools
 import math
+import multiprocessing
 from collections.abc import Iterator, Sequence
+from concurrent.futures import ProcessPoolExecutor
 from dataclasses import dataclass
 from typing import Final
 
@@ -76,6 +79,9 @@ BLOCK_VOXELS: Final = 64
 MAX_BLOCKS: Final = 3000
 #: Vertices on a shared plane are merged at this fraction of a voxel.
 MERGE_FRACTION: Final = 1e-6
+#: The most worker processes: each holds its share of the blocks and a copy
+#: of the frame sequence, so this bounds memory, not correctness.
+MAX_WORKERS: Final = 32
 
 
 class TiledTsdfNotAllowed(ScannerError):
@@ -191,6 +197,82 @@ def _could_touch(
     )
 
 
+@dataclass(frozen=True)
+class _BlockJob:
+    """Everything a worker needs to fuse and march its share of the blocks."""
+
+    frames: Sequence[bytes]
+    poses: Sequence[Rigid]
+    intrinsics: IntrinsicsRecord
+    depth_scale: float
+    origin: np.ndarray
+    voxel_size: float
+    truncation: float
+    min_depth: float
+    max_depth: float
+    weight_policy: WeightPolicy
+    max_weight: float
+    min_weight: float
+    backend: str
+
+
+def _fuse_blocks(
+    job: _BlockJob, blocks: Sequence[tuple[int, int, int]]
+) -> dict[tuple[int, int, int], tuple[np.ndarray, np.ndarray] | None]:
+    """Integrate every frame, in order, into ``blocks``, and march each one.
+
+    Top level so a spawned process can run it; the one-worker path runs it too,
+    so the arithmetic is the same code whatever the worker count.
+    """
+    reach = job.truncation + job.voxel_size
+    volumes: dict[tuple[int, int, int], TsdfVolume] = {}
+    corners: dict[tuple[int, int, int], np.ndarray] = {}
+    for block in blocks:
+        bounds = _block_bounds(job.origin, block, job.voxel_size)
+        config = TsdfConfig.of(
+            bounds=bounds,
+            voxel_size=job.voxel_size,
+            truncation=job.truncation,
+            min_depth=job.min_depth,
+            max_depth=job.max_depth,
+            weight_policy=job.weight_policy,
+            max_weight=job.max_weight,
+        )
+        shape = config.shape
+        if shape != (BLOCK_VOXELS + 1,) * 3:  # pragma: no cover - guarded by the 0.5 voxel
+            raise TiledTsdfNotAllowed(f"block {block} came out {shape}, not the lattice")
+        volumes[block] = TsdfVolume(config, backend=job.backend)
+        corners[block] = _corners(bounds)
+
+    for frame, pose in zip(job.frames, job.poses, strict=True):
+        to_camera = pose.inverse()
+        for block, volume in volumes.items():
+            if _could_touch(
+                corners[block],
+                to_camera,
+                intrinsics=job.intrinsics,
+                min_depth=job.min_depth,
+                max_depth=job.max_depth,
+                reach=reach,
+            ):
+                volume.integrate(
+                    [frame], [pose], intrinsics=job.intrinsics, depth_scale=job.depth_scale
+                )
+
+    marched: dict[tuple[int, int, int], tuple[np.ndarray, np.ndarray] | None] = {}
+    for block, volume in volumes.items():
+        try:
+            surface = extract_surface(volume, min_weight=job.min_weight)
+        except NoSurfaceFound:
+            marched[block] = None
+            continue
+        marched[block] = (
+            np.asarray(surface.mesh.vertices, dtype=np.float64),
+            np.asarray(surface.mesh.faces, dtype=np.int64),
+        )
+    return marched
+
+
 def tiled_surface(
     frames: Sequence[bytes],
     poses: Sequence[Rigid],
@@ -207,6 +289,7 @@ def tiled_surface(
     lattice_origin: Point | None = None,
     max_blocks: int = MAX_BLOCKS,
     backend: str = "numpy",
+    workers: int = 1,
 ) -> TiledSurface:
     """Fuse ``frames`` at ``poses`` (camera to model) into blocks and march them.
 
@@ -215,7 +298,13 @@ def tiled_surface(
     every block index is non-negative; passing a dense field's ``bounds.min``
     puts the two on one lattice, which is how the tiled mesh is proved equal to
     the dense one.
+
+    ``workers`` processes each fuse and march a share of the blocks, taking
+    every frame in order; the mesh, down to its vertex order, does not depend
+    on the count.
     """
+    if not 1 <= workers <= MAX_WORKERS:
+        raise TiledTsdfNotAllowed(f"workers {workers} is outside [1, {MAX_WORKERS}]")
     if len(frames) != len(poses):
         raise TiledTsdfNotAllowed(f"{len(frames)} frames and {len(poses)} poses")
     if not frames:
@@ -276,50 +365,48 @@ def tiled_surface(
         raise TiledTsdfNotAllowed("no frame has a depth sample in the band")
     blocks = sorted(occupied)
 
-    volumes: dict[tuple[int, int, int], TsdfVolume] = {}
-    corners: dict[tuple[int, int, int], np.ndarray] = {}
-    for block in blocks:
-        bounds = _block_bounds(origin, block, voxel_size)
-        config = TsdfConfig.of(
-            bounds=bounds,
-            voxel_size=voxel_size,
-            truncation=truncation,
-            min_depth=min_depth,
-            max_depth=max_depth,
-            weight_policy=weight_policy,
-            max_weight=max_weight,
-        )
-        shape = config.shape
-        if shape != (BLOCK_VOXELS + 1,) * 3:  # pragma: no cover - guarded by the 0.5 voxel
-            raise TiledTsdfNotAllowed(f"block {block} came out {shape}, not the lattice")
-        volumes[block] = TsdfVolume(config, backend=backend)
-        corners[block] = _corners(bounds)
-
-    for frame, pose in zip(frames, poses, strict=True):
-        to_camera = pose.inverse()
-        for block, volume in volumes.items():
-            if _could_touch(
-                corners[block],
-                to_camera,
-                intrinsics=intrinsics,
-                min_depth=min_depth,
-                max_depth=max_depth,
-                reach=reach,
-            ):
-                volume.integrate([frame], [pose], intrinsics=intrinsics, depth_scale=depth_scale)
+    job = _BlockJob(
+        frames=frames,
+        poses=poses,
+        # A read-only mapping proxy does not pickle; the workers only read it.
+        intrinsics=dataclasses.replace(intrinsics, values=dict(intrinsics.values)),
+        depth_scale=depth_scale,
+        origin=origin,
+        voxel_size=voxel_size,
+        truncation=truncation,
+        min_depth=min_depth,
+        max_depth=max_depth,
+        weight_policy=weight_policy,
+        max_weight=max_weight,
+        min_weight=min_weight,
+        backend=backend,
+    )
+    surfaces: dict[tuple[int, int, int], tuple[np.ndarray, np.ndarray] | None] = {}
+    if workers == 1:
+        surfaces.update(_fuse_blocks(job, blocks))
+    else:
+        # Spawned, not forked: the window may run this beside its own threads.
+        # Each process gets the frames once, so a long acquisition should come
+        # as a lazy sequence (paths) rather than gigabytes of bytes.
+        shares = [blocks[n::workers] for n in range(workers) if blocks[n::workers]]
+        context = multiprocessing.get_context("spawn")
+        with ProcessPoolExecutor(max_workers=len(shares), mp_context=context) as pool:
+            for result in pool.map(_fuse_blocks, [job] * len(shares), shares):
+                surfaces.update(result)
 
     vertex_index: dict[tuple[int, int, int], int] = {}
     vertices: list[Point] = []
     faces: list[tuple[int, int, int]] = []
     quantum = MERGE_FRACTION * voxel_size
     with_surface = 0
+    # Merged in block order whatever the worker count, so the vertex and face
+    # order, not only the surface, are the one-worker mesh's.
     for block in blocks:
-        try:
-            surface = extract_surface(volumes[block], min_weight=min_weight)
-        except NoSurfaceFound:
+        marched = surfaces[block]
+        if marched is None:
             continue
+        local, local_faces = marched
         with_surface += 1
-        local = np.asarray(surface.mesh.vertices, dtype=np.float64)
         keys = np.round(local / quantum).astype(np.int64)
         remap = np.empty(len(local), dtype=np.int64)
         for position, key in enumerate(map(tuple, keys.tolist())):
@@ -329,7 +416,7 @@ def tiled_surface(
                 vertex_index[key] = found
                 vertices.append(tuple(local[position]))
             remap[position] = found
-        faces.extend(map(tuple, remap[np.asarray(surface.mesh.faces)].tolist()))
+        faces.extend(map(tuple, remap[local_faces].tolist()))
         if len(vertices) > MAX_SURFACE_VERTICES or len(faces) > MAX_SURFACE_FACES:
             raise TiledTsdfNotAllowed(
                 f"the merged surface passed {MAX_SURFACE_VERTICES} vertices or "

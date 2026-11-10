@@ -83,6 +83,20 @@ def test_every_vertex_lies_on_an_edge_of_the_one_lattice() -> None:
     assert tiled.blocks_with_surface > 1
 
 
+def test_the_mesh_does_not_depend_on_the_worker_count() -> None:
+    frames, poses = _sweep()
+    one = _tiled(frames, poses).mesh
+    four = _tiled(frames, poses, workers=4).mesh
+    assert four.faces == one.faces
+    assert four.vertices == one.vertices
+
+
+def test_a_worker_count_outside_its_range_is_refused() -> None:
+    frames, poses = _sweep()
+    with pytest.raises(TiledTsdfNotAllowed, match="workers"):
+        _tiled(frames, poses, workers=0)
+
+
 def test_mismatched_frames_and_poses_are_refused() -> None:
     frames, poses = _sweep()
     with pytest.raises(TiledTsdfNotAllowed, match="frames and"):
