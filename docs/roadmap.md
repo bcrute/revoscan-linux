@@ -287,7 +287,7 @@ recorded here even when it is negative.
 | R3 | Does the turntable model hold at range and 10 ms? | capture of at least 2.2 laps (230 s at the current speed) | Stage 2 | open; a 1.3-lap capture came back incoherent on 2026-11-09 |
 | R4 | Do alias phantoms persist in range? | scene statistics; empty background | band and background rule | none in the current setup at 163 mm (2026-11-09); re-check per scene |
 | R5 | How much accuracy does fusion cost? ("fusion inflates, never shrinks") | synthetic, then ball | fusion settings | synthetic answered (2026-11-09): the mesh holds the points within 0.07 mm up to 0.84 mm voxels; at 1.05 (the whole chassis in one field) short faces alias by up to 0.33 mm, so a finer field for large parts is a Stage 4 item; random 0.5 degree pose error inflates the ball 0.07 mm. Real ball: Sitting 2 |
-| R6 | Does a 10 ms frame time (about 9 fps; exposure alone leaves 4.6) cost anything in noise, and does it improve hand-held tracking? | live turntable A/B; then a hand-held sitting | Stage 1 recipe, Stage 3 | step 1 passed (2026-11-09): no cost, recipe takes it; hand-held open (Stage 3) |
+| R6 | Does a 10 ms frame time (about 9 fps; exposure alone leaves 4.6) cost anything in noise, and does it improve hand-held tracking? | live turntable A/B; then a hand-held sitting | Stage 1 recipe, Stage 3 | step 1 passed (2026-11-09): no cost, recipe takes it; step 2a passed on replay (every frame may be offered; mid-turn drift grows as a random walk, 5.5 degrees at stride 1 against 3.7 at 2); step 2b hand-held open (Stage 3) |
 | R7 | Can a conditioning gate catch small-patch drift without refusing good frames on small objects? | replay bank with drift ground truth | tracker | open |
 | R8 | How much error accumulates across several views of a detailed part? | synthetic detailed part (the simulator needs a mesh shape and a hand-held path), then real | Stage 4 | open |
 | R9 | How much of a detailed part is actually observed, and from which angles? | synthetic visibility, then printed part | viewing recipe | open |
@@ -534,6 +534,20 @@ the application (Stage 0 or 1; the CLI's was made on 2026-11-09).
   a spacing (decimate 2 or the hold-spacing controller), decided before the
   Stage 3 sitting. A turntable's motion is smooth; what a hand does to the
   motion prior is left to step 2b.
+- 2026-11-09, R6 step 2a result (`r6-step2a.json` beside the capture). Passes:
+  every frame of the 9 fps stream may be offered to the live tracker. At one
+  turn stride 1 is 0.12 degrees from the turntable model against 0.19 at
+  stride 2 (0.12 and 0.14 at strides 8 and 4), and no stride had a terminal
+  loss (every frame accepted at every stride). Outside the lines, and recorded
+  so it is not lost: the worst error partway through a turn grows as the
+  spacing shrinks, 2.5, 3.3, 3.7 and 5.5 degrees at strides 8, 4, 2 and 1, about
+  the square root of the step count, as a random walk would. The tracker's 12
+  keyframes pull it back when the view returns, which is why the one-turn
+  figure stays small. So for a hand-held scan that never revisits a view,
+  finer spacing costs drift, and this bears on Stage 3's drift work, not on
+  the recipe. The speed readout and the cadence band stay as they are until
+  the Stage 3 replay: per-step travel is not wrong as a drift signal, only as a
+  speed instruction.
 - 2026-11-09, R5 written before the data (simulation). The mesh the owner takes
   into CAD is the TSDF zero level set from `reconstruction_export`, at a voxel
   size chosen from the extent to fit 256^3 cells: 0.30 mm for a 70 mm scene
@@ -572,3 +586,14 @@ the application (Stage 0 or 1; the CLI's was made on 2026-11-09).
   0.036 and 0.069 mm and the 0.24 mm mesh by 0.010, 0.028 and 0.048. Random
   per-frame error is cheap. The registration's risk is correlated error
   (drift, a wrong axis), which this does not model.
+- 2026-11-09, the tiled field written before it is built (Stage 4 item from
+  R5). The same TSDF, cut into blocks of 64 voxels on one lattice, allocated
+  only where placed points fall, and marched block by block with one shared
+  sample plane between neighbours, so no cube is lost or doubled at a seam.
+  Pass: (1) on the synthetic ball scene at the export's own voxel, the tiled
+  mesh is the dense mesh (same vertices within 1e-6 mm and the same face
+  count); (2) the synthetic target base at 0.45 mm reads within 0.07 mm on all
+  four grid shifts; (3) a synthetic scene 600 mm long fuses at 0.45 mm in
+  under 8 GB and under an hour on this PC for 36 frames. Fail on (1) or (2):
+  the module is not used. Fail on (3) alone: it is used for half the chassis
+  and the whole is read from the points until R12.
