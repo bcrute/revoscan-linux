@@ -259,6 +259,7 @@ from scanner3d.project import (
 )
 from scanner3d.reconstruction_export import (
     RECORD_NAME,
+    TILED_ABOVE_VOXEL,
     ReconstructionExport,
     export_reconstruction,
     upright_pose,
@@ -664,6 +665,12 @@ PREPARATION_PROGRESS_EVERY: Final = 25
 #: to the default so that the number the record reports is a decision this
 #: window made.
 RECONSTRUCT_VOXEL_BUDGET: Final = 128 * 128 * 128
+
+#: The budget the export judges a part's size at when deciding to fuse it in
+#: blocks (docs/roadmap.md, the tiled field's second attempt). Bound once, when
+#: this module loads, so a test that lowers :data:`RECONSTRUCT_VOXEL_BUDGET` for
+#: speed still has its small scene judged as the small scene it is.
+TILING_REFERENCE_BUDGET: Final = RECONSTRUCT_VOXEL_BUDGET
 
 #: Where the numbers that turned samples into coordinates came from, for the
 #: provenance of everything Reconstruct exports. Named here beside the loader
@@ -8515,6 +8522,10 @@ class ScannerWindow(QMainWindow):
                     voxel_budget=RECONSTRUCT_VOXEL_BUDGET,
                     on_progress=report_progress,
                     depth_band=band,
+                    # A part too large for a fine field at this budget is fused
+                    # in blocks rather than meshed coarse (R5, docs/roadmap.md).
+                    tiled_above_voxel=TILED_ABOVE_VOXEL,
+                    tiled_reference_budget=TILING_REFERENCE_BUDGET,
                 )
             except ReconstructionRefused as refusal:
                 # Every failed gate, in the report, in the same words the

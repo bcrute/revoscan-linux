@@ -286,14 +286,14 @@ recorded here even when it is negative.
 | R2 | Is the metric correction valid in range? | cue ball at the chosen range | keep, refit or drop | open |
 | R3 | Does the turntable model hold at range and 10 ms? | capture of at least 2.2 laps (230 s at the current speed) | Stage 2 | open; a 1.3-lap capture came back incoherent on 2026-11-09 |
 | R4 | Do alias phantoms persist in range? | scene statistics; empty background | band and background rule | none in the current setup at 163 mm (2026-11-09); re-check per scene |
-| R5 | How much accuracy does fusion cost? ("fusion inflates, never shrinks") | synthetic, then ball | fusion settings | synthetic answered (2026-11-09): the mesh holds the points within 0.07 mm up to 0.84 mm voxels; at 1.05 (the whole chassis in one field) short faces alias by up to 0.33 mm, so a finer field for large parts is a Stage 4 item; random 0.5 degree pose error inflates the ball 0.07 mm. Real ball: Sitting 2 |
+| R5 | How much accuracy does fusion cost? ("fusion inflates, never shrinks") | synthetic, then ball | fusion settings | synthetic answered (2026-11-09): the mesh holds the points within 0.07 mm up to 0.84 mm voxels; at 1.05 (the whole chassis in one field) short faces alias by up to 0.33 mm, so a finer field for large parts is a Stage 4 item (done 2026-11-09: the export and the window fuse such parts in blocks at 0.45 mm); random 0.5 degree pose error inflates the ball 0.07 mm. Real ball: Sitting 2 |
 | R6 | Does a 10 ms frame time (about 9 fps; exposure alone leaves 4.6) cost anything in noise, and does it improve hand-held tracking? | live turntable A/B; then a hand-held sitting | Stage 1 recipe, Stage 3 | step 1 passed (2026-11-09): no cost, recipe takes it; step 2a passed on replay (every frame may be offered; mid-turn drift grows as a random walk, 5.5 degrees at stride 1 against 3.7 at 2); step 2b hand-held open (Stage 3) |
 | R7 | Can a conditioning gate catch small-patch drift without refusing good frames on small objects? | replay bank with drift ground truth | tracker | open |
 | R8 | How much error accumulates across several views of a detailed part? | synthetic detailed part (the simulator needs a mesh shape and a hand-held path), then real | Stage 4 | open |
 | R9 | How much of a detailed part is actually observed, and from which angles? | synthetic visibility, then printed part | viewing recipe | open |
 | R10 | Smallest hole and thinnest wall measured rather than inferred | printed hole and wall gauge | Stage 6 expectations | open |
 | R11 | Coating return and bias on steel and aluminium | spare part, one sitting | Stage 5 | open |
-| R12 | Does reconstruction scale to thousands of frames in many pieces, in acceptable time and memory? | concatenated recordings; profile the 7 minute run | Stage 4, Stage 6 | open; the tiled field (2026-11-09) fuses 574 mm at 0.45 mm in 0.61 GB, but at about 1.2 s a frame, and a whole chassis mesh will likely pass 1M vertices; step 1 (2026-11-09) failed, so every frame is fused (2300 target frames take 44 min); step 2 (2026-11-09) spreads blocks over processes with an identical mesh, 2 times faster on this loaded PC, short of its 0.3 s a frame line |
+| R12 | Does reconstruction scale to thousands of frames in many pieces, in acceptable time and memory? | concatenated recordings; profile the 7 minute run | Stage 4, Stage 6 | open; the tiled field (2026-11-09) fuses 574 mm at 0.45 mm in 0.61 GB, but at about 1.2 s a frame, and a whole chassis mesh will likely pass 1M vertices; step 1 (2026-11-09) failed, so every frame is fused (2300 target frames take 44 min); step 2 (2026-11-09) spreads blocks over processes with an identical mesh, 2 times faster on this loaded PC, short of its 0.3 s a frame line; the export and the window use the tiled field for large parts (2026-11-09) |
 
 ## Ground rules
 
@@ -673,3 +673,63 @@ the application (Stage 0 or 1; the CLI's was made on 2026-11-09).
   and it seated the synthetic part upside down or off its faces), so the
   widths it read are not evidence; real clouds carry their poses. Evidence:
   `/home/ben/scans/diagnostics/20261109-scorer-memory/`.
+- 2026-11-09, the tiled field in the export, written before the code. Rule: the
+  export keeps its one dense field unless that field's voxel would be coarser
+  than 0.84 mm (R5's largest voxel that held 0.07 mm); past that it fuses in
+  blocks at 0.45 mm (R5, tiled-check and R12's voxel), with the same readiness
+  gates, the same surface-against-evidence gate at the tiled voxel, the same
+  per-frame progress line (so the window's Stop still cancels between frames,
+  at most one batch late) and a record that names the tiled field and its
+  evidence. Pass: (1) every existing export, GUI and readiness test passes
+  unchanged, since none of them is large enough to change path; (2) a
+  synthetic part whose dense voxel would pass 0.84 mm exports through the tiled
+  path, passes the surface gate, and its record says so; (3) a progress
+  callback that raises mid-fusion leaves no output directory and no worker
+  process. Fail on (1): the rule is wrong and the change is not kept.
+  Amended before any test ran: the direct API tiles only when its caller asks
+  (`tiled_above_voxel`), because a caller-lowered `voxel_budget` (the window's
+  128^3, and the test suites' smaller ones) coarsens the dense voxel without the
+  part being large. The window asks, at 0.84 mm: at its 128^3 budget a part
+  about 300 mm long (Stage 4) would otherwise mesh near 0.96 mm, past R5's
+  limit. Line (1) then covers the window's tests too, at their own scenes.
+- 2026-11-09, the tiled field in the export, result: FAIL on line (1). Fleet
+  job 453353a2 (core): 312 passed, 4 failed. One failure is an existing test,
+  `test_gui_reconstruct_export.py::test_a_proved_bed_is_absent_from_the_exported_mesh_not_only_from_the_poses`:
+  it runs the window at a 32^3 budget for speed, where its 35 mm scene's dense
+  voxel is 1.24 mm, so the window tiled (0.45 mm) and no longer matched its
+  dense control. The prediction "none of them is large enough to change path"
+  was wrong: the window's rule judged the budget in effect, not the part. The
+  other three were faults in the new test file (a progress filter that also
+  matched "8/8 fused frames", a missing `parents=True`). Two existing tests also
+  gained an `isinstance` narrowing line each for mypy (the export's fields are
+  now unions); no assertion changed. Per the rule this form is not kept. The
+  diff, the new tests and the fleet log are in
+  `/home/ben/scans/diagnostics/20261109-tiled-export/`.
+- 2026-11-09, the tiled field in the export, second attempt, written before its
+  code. Rule: the window tiles when the part's dense voxel AT THE WINDOW'S
+  PRODUCTION BUDGET (128^3, captured when the module loads) would be coarser
+  than 0.84 mm; the dense path keeps the budget in effect. A test that lowers
+  the window's budget for speed then fuses as before, because its scene is not
+  a large part; a part about 300 mm long still tiles. The direct API takes the
+  reference budget as an argument (default: its own `voxel_budget`). Pass:
+  (1) every existing export, GUI and readiness test passes, with no change
+  beyond the two narrowing lines above; (2) as before, with the record also
+  naming the reference budget; (3) as before; (4) a window test whose scene is
+  larger than 0.84 mm at 128^3 exports tiled. Fail on (1) or (4): not kept,
+  and the wiring waits for Stage 4 with the owner told.
+- 2026-11-09, the tiled field in the export, second attempt, result: PASS on
+  all four lines. Full suite on the fleet (job 3f7a9b8a, core): 5522 passed,
+  45 skipped, ruff, format and mypy clean; the existing export, GUI and
+  readiness tests pass with no change beyond the two narrowing lines. (2) The
+  synthetic sphere, past 0.84 mm at its test budget, exports tiled at 0.45 mm
+  with one and with two workers, passes the surface gate, has a median distance
+  to the true sphere under 0.09 mm, and its record names the tiled field, the
+  threshold and the budget it was judged at; one and two workers write the same
+  mesh. (3) A progress callback that raises at the first fused frame leaves no
+  output, no staging directory and no worker process. (4) A window export of a
+  part spanning about 340 mm, at the window's production budget, is fused in
+  blocks and says so in the report and the record. Judged at the module ceiling
+  the same sphere stays dense and identical to a plain export. Kept. The window
+  now meshes any part whose 128^3 dense voxel would pass 0.84 mm at 0.45 mm in
+  blocks; the 1M-vertex mesh ceiling for a whole chassis is still open (R12).
+  Evidence: `/home/ben/scans/diagnostics/20261109-tiled-export/`.

@@ -152,6 +152,13 @@ from scanner3d.reconstruction_readiness import (
     fusion_evidence_sample,
     surface_evidence,
 )
+from scanner3d.tiled_tsdf import (
+    BLOCK_VOXELS,
+    TiledExtraction,
+    TiledIntegration,
+    TiledTsdfNotAllowed,
+    tiled_surface,
+)
 from scanner3d.tsdf import (
     AUTO_BACKEND,
     DEFAULT_MAX_WEIGHT,
@@ -302,6 +309,22 @@ TSDF_MAX_WEIGHT: Final = DEFAULT_MAX_WEIGHT
 #: else. Anything higher would be this module deciding how many views an
 #: operator's capture should have had.
 TSDF_MIN_WEIGHT: Final = 1.0
+
+#: Past this voxel the export does not use one dense field. R5 (docs/roadmap.md,
+#: 2026-11-09) measured the mesh holding the points within 0.07 mm up to 0.84 mm
+#: voxels and aliasing short faces by up to 0.33 mm at 1.05 mm, depending only
+#: on where the grid fell; a part large enough to need a coarser dense voxel is
+#: fused in blocks instead (:mod:`scanner3d.tiled_tsdf`).
+TILED_ABOVE_VOXEL: Final = 0.84
+
+#: The voxel a tiled field uses: the printed target's own dense voxel, at which
+#: R5's grid-shift check and the tiled-field check read the target's bases
+#: within 0.05 mm, and R12's time and memory were measured.
+TILED_VOXEL: Final = 0.45
+
+#: Worker processes for a tiled field unless the caller says: half the cores,
+#: at most eight (R12 step 2 measured 2x at eight on a loaded PC).
+TILED_WORKERS: Final = max(1, min(8, (os.cpu_count() or 2) // 2))
 
 # --- resolution ---------------------------------------------------------------
 
@@ -595,6 +618,53 @@ class TsdfResolution:
         }
 
 
+@dataclass(frozen=True, slots=True)
+class TiledResolution:
+    """The resolution of a field fused in blocks, and the dense one it replaced."""
+
+    voxel_size: float
+    truncation: float
+    blocks: int
+    blocks_with_surface: int
+    lattice_origin: Point
+    workers: int
+    dense: TsdfResolution
+    above: float
+
+    @property
+    def summary(self) -> str:
+        return (
+            f"voxel {self.voxel_size!r} in {self.blocks} blocks of {BLOCK_VOXELS} voxels "
+            f"({self.blocks_with_surface} holding surface) on one lattice; one dense field over "
+            f"this extent would have needed voxel {self.dense.voxel_size:.3f} at a budget of "
+            f"{self.dense.voxel_budget} voxels, past the {self.above!r} the caller set (R5 "
+            "found the mesh aliasing past 0.84)"
+        )
+
+    def as_dict(self) -> dict[str, object]:
+        return {
+            "field": "tiled",
+            "voxel_size": self.voxel_size,
+            "truncation": self.truncation,
+            "truncation_in_voxels": TRUNCATION_VOXELS,
+            "block_voxels": BLOCK_VOXELS,
+            "blocks": self.blocks,
+            "blocks_with_surface": self.blocks_with_surface,
+            "lattice_origin": list(self.lattice_origin),
+            "workers": self.workers,
+            "tiled_above_voxel": self.above,
+            "judged_at_voxel_budget": self.dense.voxel_budget,
+            "dense_field_declined": self.dense.as_dict(),
+            "how": (
+                "one dense field over the placed extent would have needed a voxel coarser than "
+                f"{self.above!r} mm at a budget of {self.dense.voxel_budget} voxels, so the "
+                f"field was fused at {self.voxel_size!r} mm in blocks allocated only where a "
+                "depth sample falls, each an ordinary scanner3d.tsdf "
+                "field on one global lattice (scanner3d.tiled_tsdf)"
+            ),
+        }
+
+
 def _margined_shape(
     minimum: Point, maximum: Point, voxel: float
 ) -> tuple[tuple[int, int, int], float]:
@@ -793,7 +863,7 @@ class ReconstructionExport:
     cloud: EncodedCloud
     mesh_ply: MeshExport
     mesh_obj: MeshExport
-    resolution: TsdfResolution
+    resolution: TsdfResolution | TiledResolution
     record: Mapping[str, object]
     #: The surface the two mesh files encode, kept rather than re-read.
     #:
@@ -807,11 +877,12 @@ class ReconstructionExport:
     #: it: the config it ran under, the backend, every voxel observation and why
     #: each ignored one was ignored, and the weights the field ended up holding.
     #: An immutable snapshot, so it cannot drift from the file it describes.
-    integration: TsdfEvidence
+    #: A part fused in blocks carries the tiled field's summed evidence instead.
+    integration: TsdfEvidence | TiledIntegration
     #: What the extraction examined, refused and produced, from the walk that
     #: built the mesh rather than inferred from the mesh afterwards. Immutable
     #: for the same reason.
-    extraction: SurfaceEvidence
+    extraction: SurfaceEvidence | TiledExtraction
 
     @property
     def point_count(self) -> int:
@@ -1052,6 +1123,9 @@ def export_reconstruction(
     tsdf_backend: str = AUTO_BACKEND,
     on_progress: Callable[[str], None] | None = None,
     depth_band: DepthBand | None = None,
+    tiled_above_voxel: float | None = None,
+    tiled_reference_budget: int | None = None,
+    tiled_workers: int | None = None,
 ) -> ReconstructionExport:
     """Write one registered sweep into a fresh folder inside ``frames_dir``.
 
@@ -1095,6 +1169,17 @@ def export_reconstruction(
     ``voxel_budget`` and ``max_points`` may be LOWERED by a caller and never
     raised past the TSDF and cloud modules' own ceilings, which is the same rule
     every bound in this repository follows.
+
+    ``tiled_above_voxel``, when given (the window passes
+    :data:`TILED_ABOVE_VOXEL`), is the dense voxel past which the field is fused
+    in blocks at :data:`TILED_VOXEL` instead, by ``tiled_workers`` processes
+    (default :data:`TILED_WORKERS`), under the same gates; the record names the
+    tiled field. ``None`` keeps one dense field whatever its voxel, which is what
+    a caller that lowered ``voxel_budget`` to keep a small field cheap gets.
+    ``tiled_reference_budget`` is the budget that voxel is judged at (default
+    ``voxel_budget``): the window judges at its production budget, so a test
+    that lowers the window's budget for speed does not turn a small scene into
+    a large part, while the dense field still uses the budget in effect.
 
     ``on_progress`` is called between stages with one line each, and BETWEEN
     FRAMES during the fusion - the one stage whose length grows with the
@@ -1190,65 +1275,99 @@ def export_reconstruction(
         raise ReconstructionRefused(readiness)
     report(f"  readiness: {len(clouds)} frames pass every gate that precedes fusion")
 
-    report(f"  fusing at {resolution.summary}")
-    try:
-        config = TsdfConfig.of(
-            bounds=resolution.bounds,
-            voxel_size=resolution.voxel_size,
-            truncation=resolution.truncation,
-            min_depth=TSDF_MIN_DEPTH if depth_band is None else depth_band.near,
-            max_depth=TSDF_MAX_DEPTH if depth_band is None else depth_band.far,
-            weight_policy=TSDF_WEIGHT_POLICY,
-            max_weight=TSDF_MAX_WEIGHT,
-            max_voxels=voxel_budget,
+    min_depth = TSDF_MIN_DEPTH if depth_band is None else depth_band.near
+    max_depth = TSDF_MAX_DEPTH if depth_band is None else depth_band.far
+    used_resolution: TsdfResolution | TiledResolution
+    integration: TsdfEvidence | TiledIntegration
+    extraction: SurfaceEvidence | TiledExtraction
+    if tiled_above_voxel is not None and not tiled_above_voxel > 0.0:
+        raise GeometryNotExportable(f"tiled_above_voxel {tiled_above_voxel!r} is not positive")
+    judged = resolution
+    if (
+        tiled_above_voxel is not None
+        and tiled_reference_budget is not None
+        and tiled_reference_budget != voxel_budget
+    ):
+        judged = choose_tsdf_resolution(
+            model_points(clouds, poses), voxel_budget=tiled_reference_budget
         )
-        volume = TsdfVolume(config, backend=tsdf_backend)
-    except TsdfNotAllowed as exc:
-        raise TsdfSurfaceUnavailable(
-            f"no field could be built for this capture: {exc}. Nothing was exported, and the "
-            "occupancy reconstruction was NOT attempted in its place"
-        ) from exc
-    report(f"  integrating {len(raw_frames)} raw frames on the {volume.backend} backend")
-    # ONE FRAME PER CALL, and a progress line after each. Fusing is the longest
-    # stage of an export and the only one whose cost grows with the capture - a
-    # hundred frames is a hundred full-resolution projections - so handing the
-    # whole sequence to a single ``integrate`` made the window's Stop
-    # unreachable for the entire fusion: the callback fired once, before the
-    # first projection, and the next time it could fire the field was finished.
-    # The arithmetic is identical either way. ``integrate`` accumulates frame by
-    # frame in the order it is given, and its own accounting - ``frames_offered``
-    # and ``frames_integrated`` - is a running total across calls, so splitting
-    # the sequence changes the field, the evidence and the surface not at all.
-    #
-    # The line comes AFTER the frame it reports, which is what makes it useful
-    # for cancelling: a callback that raises on it stops a fusion that has
-    # genuinely done that much work, rather than one that has done none.
-    for index, (frame, pose) in enumerate(zip(raw_frames, poses, strict=True), start=1):
+    if tiled_above_voxel is not None and judged.voxel_size > tiled_above_voxel:
+        used_resolution, integration, extraction, fused_mesh = _fuse_tiled(
+            raw_frames,
+            poses,
+            intrinsics=intrinsics,
+            depth_scale=depth_scale,
+            min_depth=min_depth,
+            max_depth=max_depth,
+            dense=judged,
+            above=tiled_above_voxel,
+            backend=tsdf_backend,
+            workers=TILED_WORKERS if tiled_workers is None else tiled_workers,
+            report=report,
+        )
+    else:
+        used_resolution = resolution
+        report(f"  fusing at {resolution.summary}")
         try:
-            volume.integrate([frame], [pose], intrinsics=intrinsics, depth_scale=depth_scale)
+            config = TsdfConfig.of(
+                bounds=resolution.bounds,
+                voxel_size=resolution.voxel_size,
+                truncation=resolution.truncation,
+                min_depth=min_depth,
+                max_depth=max_depth,
+                weight_policy=TSDF_WEIGHT_POLICY,
+                max_weight=TSDF_MAX_WEIGHT,
+                max_voxels=voxel_budget,
+            )
+            volume = TsdfVolume(config, backend=tsdf_backend)
         except TsdfNotAllowed as exc:
             raise TsdfSurfaceUnavailable(
-                f"raw frame {index - 1} could not be fused at its pose: {exc}. Nothing was exported"
+                f"no field could be built for this capture: {exc}. Nothing was exported, and the "
+                "occupancy reconstruction was NOT attempted in its place"
             ) from exc
+        report(f"  integrating {len(raw_frames)} raw frames on the {volume.backend} backend")
+        # ONE FRAME PER CALL, and a progress line after each. Fusing is the longest
+        # stage of an export and the only one whose cost grows with the capture - a
+        # hundred frames is a hundred full-resolution projections - so handing the
+        # whole sequence to a single ``integrate`` made the window's Stop
+        # unreachable for the entire fusion: the callback fired once, before the
+        # first projection, and the next time it could fire the field was finished.
+        # The arithmetic is identical either way. ``integrate`` accumulates frame by
+        # frame in the order it is given, and its own accounting - ``frames_offered``
+        # and ``frames_integrated`` - is a running total across calls, so splitting
+        # the sequence changes the field, the evidence and the surface not at all.
+        #
+        # The line comes AFTER the frame it reports, which is what makes it useful
+        # for cancelling: a callback that raises on it stops a fusion that has
+        # genuinely done that much work, rather than one that has done none.
+        for index, (frame, pose) in enumerate(zip(raw_frames, poses, strict=True), start=1):
+            try:
+                volume.integrate([frame], [pose], intrinsics=intrinsics, depth_scale=depth_scale)
+            except TsdfNotAllowed as exc:
+                raise TsdfSurfaceUnavailable(
+                    f"raw frame {index - 1} could not be fused at its pose: {exc}. "
+                    "Nothing was exported"
+                ) from exc
+            report(
+                f"  fused frame {index}/{len(raw_frames)}, "
+                f"{volume.frames_integrated} of them changed the field"
+            )
+        integration = volume.evidence()
         report(
-            f"  fused frame {index}/{len(raw_frames)}, "
-            f"{volume.frames_integrated} of them changed the field"
+            f"  {integration.frames_integrated}/{integration.frames_offered} frames changed the "
+            f"field, {integration.weights.observed_voxels} voxels observed"
         )
-    integration = volume.evidence()
-    report(
-        f"  {integration.frames_integrated}/{integration.frames_offered} frames changed the "
-        f"field, {integration.weights.observed_voxels} voxels observed"
-    )
-    try:
-        extracted = extract_surface(volume, min_weight=TSDF_MIN_WEIGHT)
-    except (TsdfNotAllowed, TsdfSurfaceNotAllowed) as exc:
-        raise TsdfSurfaceUnavailable(
-            f"the fused field holds no surface to export: {exc}. Reported as a refusal rather "
-            "than published as an export with no mesh in it, and the occupancy reconstruction "
-            "was NOT attempted in its place"
-        ) from exc
-    extraction = extracted.evidence
-    surface = upright_mesh(extracted.mesh)
+        try:
+            extracted = extract_surface(volume, min_weight=TSDF_MIN_WEIGHT)
+        except (TsdfNotAllowed, TsdfSurfaceNotAllowed) as exc:
+            raise TsdfSurfaceUnavailable(
+                f"the fused field holds no surface to export: {exc}. Reported as a refusal rather "
+                "than published as an export with no mesh in it, and the occupancy reconstruction "
+                "was NOT attempted in its place"
+            ) from exc
+        extraction = extracted.evidence
+        fused_mesh = extracted.mesh
+    surface = upright_mesh(fused_mesh)
     report(f"  {surface.vertex_count} vertices, {surface.face_count} faces")
 
     # The post-fusion gate, and the last thing that happens before a name is
@@ -1283,8 +1402,8 @@ def export_reconstruction(
         [upright_pose(pose) for pose in poses],
         intrinsics=intrinsics,
         depth_scale=depth_scale,
-        min_depth=config.min_depth,
-        max_depth=config.max_depth,
+        min_depth=min_depth,
+        max_depth=max_depth,
     )
     report(
         f"  {len(fused_evidence.points)} evidence points from "
@@ -1294,8 +1413,8 @@ def export_reconstruction(
     agreement, surface_failures = surface_evidence(
         surface.vertices,
         fused_evidence,
-        voxel_size=resolution.voxel_size,
-        truncation=resolution.truncation,
+        voxel_size=used_resolution.voxel_size,
+        truncation=used_resolution.truncation,
     )
     readiness = readiness.with_surface(agreement, surface_failures)
     if not readiness.ready:
@@ -1315,7 +1434,7 @@ def export_reconstruction(
     mesh_provenance = MeshProvenance(
         cloud=cloud_provenance,
         method=MESH_METHOD,
-        voxel_size=resolution.voxel_size,
+        voxel_size=used_resolution.voxel_size,
         # Deliberately absent. An iso level is an occupancy parameter - how many
         # of a node's eight cells must be solid - and there is no such quantity
         # here; the level is zero because that is where a signed distance
@@ -1324,7 +1443,7 @@ def export_reconstruction(
         iso_level=None,
         method_family=MeshMethod.TSDF,
         limitations=(
-            f"fusion resolution: {resolution.summary}. It was derived from the placed extent "
+            f"fusion resolution: {used_resolution.summary}. It was derived from the placed extent "
             "and the voxel budget, not chosen for this object, and a different voxel size gives "
             "a different surface",
             f"this surface was fused from {len(raw_frames)} full-resolution depth frames "
@@ -1416,7 +1535,7 @@ def export_reconstruction(
             per_frame_filter=per_frame_filter,
             preparation=preparation,
             registration=registration,
-            resolution=resolution,
+            resolution=used_resolution,
             integration=integration,
             extraction=extraction,
             surface_bounds=surface.bounds,
@@ -1455,7 +1574,7 @@ def export_reconstruction(
         cloud=cloud,
         mesh_ply=mesh_ply,
         mesh_obj=mesh_obj,
-        resolution=resolution,
+        resolution=used_resolution,
         record=record,
         surface=surface,
         integration=integration,
@@ -1463,11 +1582,79 @@ def export_reconstruction(
     )
 
 
+def _fuse_tiled(
+    raw_frames: Sequence[bytes],
+    poses: Sequence[Rigid],
+    *,
+    intrinsics: IntrinsicsRecord,
+    depth_scale: float,
+    min_depth: float,
+    max_depth: float,
+    dense: TsdfResolution,
+    above: float,
+    backend: str,
+    workers: int,
+    report: Callable[[str], None],
+) -> tuple[TiledResolution, TiledIntegration, TiledExtraction, Mesh]:
+    """The tiled field for a part too large for one fine dense field.
+
+    The same per-frame progress line as the dense fusion, so the window's count
+    and its Stop work unchanged; a callback that raises stops every worker.
+    """
+    truncation = TRUNCATION_VOXELS * TILED_VOXEL
+    report(
+        f"  fusing in blocks at voxel {TILED_VOXEL!r}: one field over this extent would need "
+        f"{dense.voxel_size:.3f}, past {above!r}"
+    )
+    total = len(raw_frames)
+
+    def on_frame(done: int, changed: int) -> None:
+        report(f"  fused frame {done}/{total}, {changed} of them changed the field")
+
+    try:
+        tiled = tiled_surface(
+            raw_frames,
+            poses,
+            intrinsics=intrinsics,
+            depth_scale=depth_scale,
+            voxel_size=TILED_VOXEL,
+            truncation=truncation,
+            min_depth=min_depth,
+            max_depth=max_depth,
+            weight_policy=TSDF_WEIGHT_POLICY,
+            max_weight=TSDF_MAX_WEIGHT,
+            min_weight=TSDF_MIN_WEIGHT,
+            backend="numpy" if backend == AUTO_BACKEND else backend,
+            workers=workers,
+            on_frame=on_frame,
+        )
+    except (TiledTsdfNotAllowed, TsdfNotAllowed, TsdfSurfaceNotAllowed) as exc:
+        raise TsdfSurfaceUnavailable(
+            f"no tiled field could be built for this capture: {exc}. Nothing was exported, and "
+            "the occupancy reconstruction was NOT attempted in its place"
+        ) from exc
+    report(
+        f"  {tiled.integration.frames_integrated}/{tiled.integration.frames_offered} frames "
+        f"changed the field, {tiled.blocks} blocks, {tiled.blocks_with_surface} with surface"
+    )
+    resolution = TiledResolution(
+        voxel_size=TILED_VOXEL,
+        truncation=truncation,
+        blocks=tiled.blocks,
+        blocks_with_surface=tiled.blocks_with_surface,
+        lattice_origin=tiled.lattice_origin,
+        workers=tiled.integration.workers,
+        dense=dense,
+        above=above,
+    )
+    return resolution, tiled.integration, tiled.extraction, tiled.mesh
+
+
 def _silent(_message: str) -> None:
     """The default progress callback: says nothing, cancels nothing."""
 
 
-def _field_record(integration: TsdfEvidence) -> dict[str, object]:
+def _field_record(integration: TsdfEvidence | TiledIntegration) -> dict[str, object]:
     """The fusion evidence, with the field's caveats rather than the sample bag's.
 
     :meth:`scanner3d.tsdf.TsdfVolume.evidence` attaches that module's full
@@ -1478,8 +1665,11 @@ def _field_record(integration: TsdfEvidence) -> dict[str, object]:
     it in the manifest of a connected mesh would tell a reader the opposite of
     what is in their hands. So the field-only split that module maintains for
     exactly this case is used instead, and the substitution is stated rather
-    than performed silently. Every measured number is untouched.
+    than performed silently. Every measured number is untouched. A tiled
+    field's summed evidence carries its own field caveats and is used as is.
     """
+    if isinstance(integration, TiledIntegration):
+        return integration.as_dict()
     field = integration.as_dict()
     field["limitations"] = list(FIELD_LIMITATIONS)
     field["limitations_note"] = (
@@ -1504,9 +1694,9 @@ def _record(
     per_frame_filter: str | None,
     preparation: Mapping[str, object] | None,
     registration: SweepReconstruction,
-    resolution: TsdfResolution,
-    integration: TsdfEvidence,
-    extraction: SurfaceEvidence,
+    resolution: TsdfResolution | TiledResolution,
+    integration: TsdfEvidence | TiledIntegration,
+    extraction: SurfaceEvidence | TiledExtraction,
     surface_bounds: tuple[Point, Point] | None,
     readiness: ReconstructionReadiness,
     cloud: EncodedCloud,

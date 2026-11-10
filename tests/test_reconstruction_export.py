@@ -67,6 +67,7 @@ from scanner3d.reconstruction_export import (
     NoGeometryOffered,
     ReconstructionExport,
     RegistrationMismatch,
+    TsdfResolution,
     TsdfSurfaceUnavailable,
     choose_tsdf_resolution,
     export_reconstruction,
@@ -75,7 +76,8 @@ from scanner3d.reconstruction_export import (
     upright_mesh,
 )
 from scanner3d.simulate import Sphere, intrinsics_of, render
-from scanner3d.tsdf import MAX_VOXELS, PYTHON_BACKEND_MAX_VOXELS, TsdfVolume
+from scanner3d.tsdf import MAX_VOXELS, PYTHON_BACKEND_MAX_VOXELS, TsdfEvidence, TsdfVolume
+from scanner3d.tsdf_surface import SurfaceEvidence
 from scanner3d.v4l2_capture import EXPECTED_FRAME_BYTES
 
 # A centred synthetic camera, so a geometric miss below is a defect in the
@@ -527,6 +529,8 @@ def test_the_field_is_measured_and_fused_in_the_model_frame_not_the_upright_one(
 
     export = run(frames_dir, capture)
     resolution = export.resolution
+    assert isinstance(resolution, TsdfResolution)
+    assert isinstance(export.integration, TsdfEvidence)
 
     assert resolution.minimum[2] > 0.0 and resolution.maximum[2] > 0.0
     assert resolution.minimum[2] == pytest.approx(SPHERE_CENTRE[2] - SPHERE_RADIUS, abs=1.0)
@@ -617,6 +621,8 @@ def test_the_record_states_the_resolution_the_field_and_what_was_fused(
     frames_dir.mkdir()
 
     export = run(frames_dir, capture)
+    assert isinstance(export.resolution, TsdfResolution)
+    assert isinstance(export.extraction, SurfaceEvidence)
     mesh = section(export.record, "mesh")
     tsdf = mesh["tsdf"]
 
