@@ -1521,3 +1521,22 @@ settled is not called settled. `TurntableRegistration.settled`, with a test.
   does not cover: every "too fast" is a replay with frames left out, so
   motion blur at a real fast turn is untested, and the bad captures are one
   of each. Stage 3 may start.
+- 2026-11-10, the truck bed against the owner's calipers (outside the
+  stages; the owner gave two numbers and said exact ones are hard on its
+  curves). The mesh was put in the bed's own frame (the floor plane, the
+  long axis) and read with `checks/measure.py`. **Inside width at the top,
+  100 mm by calipers:** the mesh reads 99.66 to 100.12 mm at ten stations
+  along 90 mm of the bed, 1.5 to 7 mm below the rail top (median 99.8 to
+  99.9), so -0.1 to -0.3 mm against a 0.5 mm tolerance: inside. It also
+  shows the taper the owner named (99.4 to 99.6 mm near the floor). **Height
+  at the rear, 42 mm by calipers: not checked.** No pair of surfaces in the
+  mesh is 42 mm apart at the rear: the rear posts stand about 36 mm above
+  the rear deck, the rails 19.7 to 20.6 mm above the floor, and the left
+  side is seen down to about 48 mm below the rail. The scanner looked from
+  above, so the underside is not in the mesh, and a height taken to the
+  bottom of the bed cannot be read from it; which two points the jaws were
+  on is the owner's to say. One correction to the entry above: the round
+  flat area taken for the turntable disc is the bed's own lower rear deck
+  (parallel to the floor within 0.5 degrees, 11.4 mm below it); the disc is
+  not in the mesh, and the bed sat 3.9 degrees off square to the turntable
+  axis. Evidence: `/home/ben/scans/diagnostics/20261110-truck-bed/checks/`.

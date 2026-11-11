@@ -135,8 +135,10 @@ status log is the running record. In brief, as of 2026-11-10:
    replay and 24 degrees is refused; no replay has motion blur. The checks,
    their written lines and results are in the roadmap's status log.
    Outside the stages, the owner's 1/18 truck bed registers at full rate and
-   has a mesh (`/home/ben/scans/diagnostics/20261110-truck-bed/fleet/`); no
-   bed dimension is checked against calipers yet.
+   has a mesh (`/home/ben/scans/diagnostics/20261110-truck-bed/fleet/`). Its
+   inside width at the top reads 99.7 to 100.1 mm against 100 mm by the
+   owner's calipers; the rear height (42 mm) could not be matched to two
+   surfaces the mesh holds.
 3. Then hand-held (Stage 3) at 9 fps. It starts by replaying the hand-held
    captures through the pose-matched check and counting what it refuses
    (the check is off for scans in pieces until it knows about pieces), then
