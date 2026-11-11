@@ -1774,3 +1774,32 @@ settled is not called settled. `TurntableRegistration.settled`, with a test.
   clean; `20261110-stage3/drift/full-suite.log`). The pieces lines (1) to
   (3) hold in the tests written for them; (4) holds by construction. The
   tool's report now names the longest stretch it did not read.
+- 2026-11-10, the bank read in millimetres, **written before it is run**.
+  What: `tools/drift_against_truth.py target` on all 51 saved captures,
+  every frame, under the poses the first count registered (band 60-300, as
+  the count used). Why: "drift of accepted poses" is Stage 3's first item
+  and has only ever been inferred; this says which saved captures have a
+  ground truth and what it reads. What it is not: the bank is out of range
+  (200-273 mm, 20 ms exposure), so nothing is tuned on it, the tool's floor
+  there is not the one measured above, and nobody has recorded what each
+  capture is of. Definitions, fixed now. A capture is **of the printed
+  target** when at least half its frames are placed and the placed frames
+  match a median of at least 4000 points; any other capture is listed as
+  not read and says nothing. **The floor out of range** is what the tool
+  reads on the captures of the target that the turntable model registers
+  and both coherence checks pass: the largest 95th-percentile overall
+  error among them. Lines:
+  (1) Where the tool and the checks both speak, do they agree? A capture
+  of the target that either check refuses should read more than 1.5 mm at
+  the 95th percentile, overall; one that the checks pass should read no
+  more than 1.5 mm. Each disagreement is named. A passed capture that
+  reads over is the kind that matters: the software would have let it by.
+  (2) The captures neither check can speak about (21 in the count): how
+  many of those that are of the target read over 1.5 mm.
+  (3) For every capture read: the error from the start beside the overall
+  one, which is what says drift rather than scatter.
+  If the floor out of range is itself over 0.75 mm, the readings are given
+  with that floor beside them and (1) is read only where the error is
+  clear of it by a factor of two. Nothing in the tracker or the checks
+  changes on this run alone; it picks the captures the replay work has
+  ground truth for.
