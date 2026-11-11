@@ -1642,3 +1642,135 @@ settled is not called settled. `TurntableRegistration.settled`, with a test.
   A floor that fails is not papered over by widening it: the cause is found
   first (the print against the CAD, the turntable poses, or the tool), and
   the tool is not used to judge a hand-held capture until (a) to (e) hold.
+- 2026-11-10, the pose-matched check inside pieces: the change and its lines,
+  written before it. The check is switched off for any capture in more than
+  one piece, because pieces share the object and not the table under it. A
+  tracking loss that recovers starts a new piece, so one loss in a hand-held
+  pass switches the check off for the whole pass, and Sitting 3's captures
+  10 and 11 (Pause, turn, Resume) have it off by design. Inside a piece
+  nothing was moved, so the reason only holds for a pair that straddles two
+  pieces. Change: the pairs are taken inside a piece and never across two.
+  Lines: (1) a capture in one piece gets exactly the pairs it got before;
+  (2) two pieces with the subject moved between them, each sound in itself:
+  the check runs, finds its pairs inside the pieces and none across, and is
+  coherent; (3) the subject moved inside one of two pieces: refused;
+  (4) nothing recorded above changes, because no capture scored so far is in
+  pieces (the 51-capture count met none). The 1.5 mm / 75% line is the same.
+- 2026-11-10, found while preparing Sitting 3: the window would have run it
+  at 4.5 frames a second. The window takes its frame time from `[captures]
+  depth_frame_time_ms` and the owner's config file had no such line, so the
+  window was still on the power-on 20 ms (the sweep was given
+  `--frame-time-ms 10` by the sitting script each time). The frozen recipe
+  says to set it once for the window and the sweep (capture-guide.md), so it
+  is set: `scanner3d config --set-depth-frame-time 10` on 2026-11-10
+  (`--unset-depth-frame-time` undoes it; the file as it was is kept with the
+  session's notes). Decision by the agent from the frozen recipe; the owner
+  may override. The window's path to the scanner is the same exposure session
+  the sweep uses, live at 10/10 since 2026-11-09, but the window itself has
+  only driven it against a fake scanner, so Sitting 3's first capture stays a
+  frame-rate check, read with the capture's frame times.
+- 2026-11-10, the drift tool's first reading (fleet job `drift-1`, core,
+  549 s; evidence `20261110-stage3/drift/drift-1`), and what is done about
+  the line it fails, **written before the next run is read**.
+  (a) **fails on the share, passes on the error.** `target-02`: 791 of 1150
+  frames measurable (69%), overall median 0.085 mm, 95th percentile 0.186,
+  worst 0.213; `target-03`: 736 of 1150 (64%), 0.113 / 0.201 / 0.240. The
+  line asks for 75%. Every frame is placed (rms 0.07 mm at the median, about
+  7200 points matched), and every frame that is not measurable fails on the
+  eigenvalue alone (359 and 414 frames under 0.02; the standard error is
+  never over 0.03 mm against its 0.15). They come in runs of 40 to 60 frames
+  that recur every half turn and every turn, so they are views of the print
+  (most likely square on to a side, where little surface stops it sliding
+  sideways), not a fault in the capture. The fallback written for (a) does
+  not apply: it is for the print's shape disagreeing with the CAD, and a
+  fused surface has the same views.
+  (b) passes on `target-02`: the 56 measurable displaced frames read
+  1.98 mm against 2.02 put in and 1.02 degrees against 1.0; the other 735
+  differ from (a) by 0.007 mm at the 95th percentile.
+  (c), first half, passes: the wrong-band chain poses read 17.8 mm at the
+  median and 23.9 at the 95th percentile.
+  Two of the tool's 13 tests failed, both the test's own mistake: the
+  synthetic ball sat on the optical axis, which the factory record puts
+  42 pixels from the image's left edge, so three of eight views cropped it
+  and gave no sphere. The ball is moved to the middle of the image.
+  *What is not known* is whether the 0.02 gate is right, that is whether the
+  fits it leaves out are in fact wrong. It was a guess written before any
+  frame; nothing has tested it. *The test, lines first.* The tool reports,
+  beside the scored frames and never in the alignment or the score, the
+  error of each placed frame the gate leaves out, and the direction it is
+  weakest in. Read on `target-02` and `target-03` under the same poses, and
+  on `target-02` with positions 340-520 displaced as in (b) (the stretch
+  holds two whole runs), in three bins of eigenvalue: 0.01-0.02, 0.005-0.01,
+  under 0.005. A bin is **sound** when, on both captures, its frames read no
+  more than 0.30 mm at the median and 0.75 at the 95th percentile (line (a)'s
+  own numbers), and its displaced frames read within 0.25 mm and 0.15
+  degrees of what was put in, at the median. The gate moves down to the
+  lowest edge for which that bin and every bin above it is sound, and no
+  further. Lines (a) and (b) are then read as written, 75% included, on
+  captures the tool has not seen: (a) on `target-01`, `target-04` and
+  `target-05`, (b) on `target-04`. If the 0.01-0.02 bin is not sound the
+  gate stays, 64-69% is what the print gives from a turntable, and the
+  question of the share comes back here before anything else changes. The
+  0.30 / 0.75 mm, the 0.25 mm and the 1.5 mm lines do not move either way.
+- 2026-11-10, the drift tool's second reading (fleet jobs `drift-2` and
+  `drift-3`, evidence beside the first), the gate test's answer, and what
+  the tool may be used for.
+  (c), second half, passes: the moved-subject poses of `moved-01` read
+  8.6 mm at the median and 52 mm at the 95th percentile.
+  (d) **fails on the share, passes on the error**: 840 of 1150 `ball-10`
+  frames give a sphere (73% against 75%); the centre stays within 0.16 mm
+  of its place at the median, 0.24 at the 95th percentile, worst 0.27. The
+  frames with no sphere are one run of about 110 positions in each turn
+  (155-264, 631-740, 1109 on): the stretch where the companion block
+  crosses the ball in the image and no disc is left to find.
+  (e) passes: 2.0 mm put in reads 2.17 at the median.
+  The targeted tests pass on the fleet (128, one skipped), the two ball
+  tests among them.
+  *The gate test.* Frames the gate leaves out, undisplaced, in millimetres
+  (median / 95th percentile / worst):
+
+  | Eigenvalue | `target-02` | `target-03` |
+  | --- | --- | --- |
+  | 0.02 and up (scored) | 0.085 / 0.186 / 0.213 (791) | 0.113 / 0.201 / 0.240 (736) |
+  | 0.01-0.02 | 0.075 / 0.160 / 0.182 (231) | 0.110 / 0.147 / 0.158 (260) |
+  | 0.005-0.01 | 0.111 / 0.161 / 0.192 (85) | 0.130 / 0.157 / 0.200 (115) |
+  | under 0.005 | 0.127 / 0.177 / 0.246 (43) | 0.100 / 0.238 / 0.243 (39) |
+
+  Every bin is inside 0.30 / 0.75 on both captures, and the weakest
+  direction is a slide in the plane of the table, as guessed. Displaced
+  (`target-02`, 340-520), read minus put in at the median: +0.01, -0.09 and
+  +0.12 mm in the three bins, inside 0.25. The rotation read 0.81, 0.92 and
+  1.00 degrees against 1.0: **the 0.01-0.02 bin misses the 0.15-degree part
+  of the rule by 0.04**. By the rule as it was written the bin is not
+  sound, so **the gate stays at 0.02**.
+  That miss is not the gate's doing, and the record says so rather than
+  using it: the scored frames at positions 340-352 (eigenvalue 0.02-0.05)
+  read 0.74-0.79 degrees too. Over positions 336-372 of `target-02` the
+  turntable pose and the single-frame fit disagree by 0.25-0.28 degrees
+  whatever the eigenvalue (0.12 elsewhere), in the direction opposite to the
+  turn put in, and that stretch is where most of the bin's displaced frames
+  lie. The clause was badly made: a frame's fit is the same displaced or
+  not, so its displaced reading can say nothing its undisplaced reading has
+  not. No second rule is written to get the answer the first did not give.
+  *The share, which comes back here.* Lines (a) and (d) are met on error
+  and not on the share (69%, 64%, 73% against 75%), and they are recorded as
+  that; 75% is not re-set lower. Both causes are found and both are the
+  object's views, not the capture, the poses or the tool: the print side on,
+  the block crossing the ball. How many frames of a turntable capture can be
+  read says little about a hand-held one, whose views are its own.
+  **Decision (agent; the owner may override):** the tool is used on
+  hand-held captures with what was shown and no more. Its verdict on a
+  capture covers the frames it read; it states the share it read and the
+  longest stretch it did not, and such a stretch is called unread, never
+  sound. A frame the gate leaves out is shown with its reading beside the
+  others and counts in no score; on these two captures the frames left out
+  read no more than 0.25 mm under sound poses, as the scored ones did, which
+  is how far such a reading is to be trusted. This replaces "not used until (a) to (e) hold" for the share
+  alone: the 0.30 / 0.75 mm floors, the known error coming back and bad
+  registrations reading bad all hold.
+- 2026-11-10, the drift tool, the pose-matched check inside pieces and the
+  scorer's reading of captures in pieces are complete: the full suite on the
+  fleet passes (5581 passed, 45 skipped, 1903 s; ruff, format and mypy
+  clean; `20261110-stage3/drift/full-suite.log`). The pieces lines (1) to
+  (3) hold in the tests written for them; (4) holds by construction. The
+  tool's report now names the longest stretch it did not read.

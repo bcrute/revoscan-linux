@@ -3477,15 +3477,21 @@ def _cmd_reconstruct(args: argparse.Namespace) -> int:
     # was given, so a trajectory bent between them reads as healthy there;
     # frames one turntable revolution apart have the same image, and their
     # poses either agree or they do not. See scanner3d.coherence.
+    piece_of: tuple[int, ...] | None = None
+    if in_pieces:
+        from scanner3d.pieces import piece_numbers
+
+        piece_of = piece_numbers(sequence, positions)
     coherence = check_coherence(
         placed_raws,
         result.poses,
         intrinsics=intrinsics,
         depth_scale=depth_scale,
         depth_band=band,
-        # Pieces share the object and not the table under it, so two of their
-        # frames can rightly hold one pose and different images.
-        pose_matched=not in_pieces,
+        # Pieces share the object and not the table under it, so frames of two
+        # pieces can rightly hold one pose and different images: the
+        # pose-matched pairs are taken inside a piece.
+        pieces=piece_of,
     )
     if not args.json:
         print(f"coherence: {coherence.statement()}", flush=True)

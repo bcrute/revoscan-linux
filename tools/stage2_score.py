@@ -127,9 +127,13 @@ def read_poses(capture: Path, poses: Path, stride: int = 1) -> list[PosedFrame]:
     The match is by path, not by position, because a reconstruct run with
     ``--stride`` numbers its frames after the stride. A pose naming a file that
     is not in ``capture`` is refused: scoring one capture under another's poses
-    would score nothing.
+    would score nothing. A capture scanned in pieces keeps the frames of each
+    later piece in a ``segment-NNNN`` folder, and those are its frames too.
     """
-    frames = sorted(capture.glob("frame_*.raw"))
+    frames = sorted(
+        [*capture.glob("frame_*.raw"), *capture.glob("segment-*/frame_*.raw")],
+        key=lambda path: path.name,
+    )
     where = {path.resolve(): index for index, path in enumerate(frames)}
     entries = json.loads(poses.read_text(encoding="utf-8"))
     if not isinstance(entries, list) or not entries:

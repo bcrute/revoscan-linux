@@ -8493,15 +8493,21 @@ class ScannerWindow(QMainWindow):
             # closure is scored on the constraints the optimiser was given, so
             # a trajectory bent between them reads as healthy there. See
             # scanner3d.coherence.
+            piece_of: tuple[int, ...] | None = None
+            if in_pieces:
+                from scanner3d.pieces import piece_numbers
+
+                piece_of = piece_numbers(sequence, positions)
             coherence = check_coherence(
                 raw_frames,
                 list(result.poses),
                 intrinsics=intrinsics,
                 depth_scale=depth_scale,
                 depth_band=band,
-                # Pieces share the object and not the table under it, so two
-                # of their frames can rightly hold one pose and different images.
-                pose_matched=not in_pieces,
+                # Pieces share the object and not the table under it, so
+                # frames of two pieces can rightly hold one pose and different
+                # images: the pose-matched pairs are taken inside a piece.
+                pieces=piece_of,
             )
             report_progress(f"coherence: {coherence.statement()}")
             # Readiness judges the poses against themselves and has passed a

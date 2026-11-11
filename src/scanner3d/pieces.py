@@ -327,6 +327,20 @@ def pieces_of(sequence: CaptureSequence) -> tuple[PieceInput, ...]:
     )
 
 
+def piece_numbers(sequence: CaptureSequence, positions: Sequence[int]) -> tuple[int, ...]:
+    """The piece each of ``positions`` in ``sequence.frames`` was scanned in.
+
+    What :func:`scanner3d.coherence.check_coherence` takes to keep its
+    pose-matched pairs inside a piece, for the frames a registration placed.
+    A frame no piece holds gets 0, a piece of its own kind: it is paired with
+    nothing a piece holds.
+    """
+    number = {
+        position: piece.number for piece in pieces_of(sequence) for position in piece.positions
+    }
+    return tuple(number.get(position, 0) for position in positions)
+
+
 @dataclass(slots=True)
 class _Registered:
     """One piece registered on its own: its placed frames and their poses in its own coordinates."""

@@ -106,6 +106,29 @@ def test_poses_naming_another_captures_frames_are_refused(tmp_path: Path) -> Non
         score.read_poses(other, poses_path)
 
 
+def test_poses_of_a_capture_in_pieces_find_the_frames_in_its_segment_folders(
+    tmp_path: Path,
+) -> None:
+    score = _score()
+    raws, poses = _ball_sweep()
+    _write_capture(tmp_path / "ball", raws, poses)
+    segment = tmp_path / "ball" / "segment-0001"
+    segment.mkdir()
+    entries = []
+    for index, pose in enumerate(poses):
+        path = tmp_path / "ball" / f"frame_{index:04d}.raw"
+        if index >= FRAMES - 3:
+            path = path.rename(segment / path.name)
+        entries.append({"frame": index, "path": str(path), **pose.as_dict()})
+    pieces = tmp_path / "pieces.json"
+    pieces.write_text(json.dumps(entries), encoding="utf-8")
+
+    posed = score.read_poses(tmp_path / "ball", pieces)
+
+    assert [frame.index for frame in posed] == list(range(FRAMES))
+    assert posed[-1].path.parent == segment.resolve()
+
+
 def test_poses_are_matched_by_file_not_by_position(tmp_path: Path) -> None:
     """A reconstruct run with --stride numbers its frames after the stride."""
     score = _score()

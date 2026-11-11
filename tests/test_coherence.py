@@ -330,6 +330,102 @@ def test_a_subject_moved_part_way_is_incoherent_though_no_image_repeats(sweep):
     assert converse["coherent"] is False
 
 
+def _moved_whole(by: float) -> list[bytes]:
+    """The whole sweep again, with the subject ``by`` mm nearer from the first frame."""
+    shapes: list[Shape] = [
+        Box(half_extents=(20.0, 10.0, 12.0), pose=Rigid.of(IDENTITY, (60.0, 8.0, 175.0 - by))),
+        Sphere(centre=(35.0, -6.0, 185.0 - by), radius=12.0),
+    ]
+    frames, _ = turntable_sweep(shapes, frames=TURN, axis=AXIS, through=THROUGH)
+    return [frame.raw for frame in frames] + [frame.raw for frame in frames[:EXTRA]]
+
+
+def test_one_piece_gets_the_pairs_it_always_got(sweep):
+    _, poses = sweep
+    assert coherence.pose_revisits(poses, pieces=[1] * len(poses)) == coherence.pose_revisits(poses)
+    with pytest.raises(CoherenceNotAllowed):
+        coherence.pose_revisits(poses, pieces=[1] * (len(poses) - 1))
+
+
+def test_pose_matched_pairs_are_taken_inside_a_piece_and_never_across_two(sweep):
+    """Two pieces, the subject moved between them, each sound in itself.
+
+    Frames of the two pieces hold the same poses and different images, which
+    is what moving the part between pieces does and is no fault. Paired
+    across the pieces they read as a moved subject; paired inside them they
+    agree.
+    """
+    raws, poses = sweep
+    both = raws + _moved_whole(8.0)
+    twice = poses + poses
+    pieces = [1] * len(raws) + [2] * len(raws)
+
+    def judged(piece_of: list[int] | None) -> coherence.CoherenceReport:
+        return coherence.pose_agreement(
+            both,
+            twice,
+            intrinsics=FACTORY_INTRINSICS,
+            depth_scale=DEPTH_SCALE_METRES,
+            depth_band=BAND,
+            pieces=piece_of,
+        )
+
+    across = judged(None)
+    inside = judged(pieces)
+
+    assert across.coherent is False
+    assert any(pieces[pair.frame] != pieces[pair.revisit] for pair in across.pairs)
+    assert inside.coherent is True
+    assert all(pieces[pair.frame] == pieces[pair.revisit] for pair in inside.pairs)
+    assert {pieces[pair.frame] for pair in inside.pairs} == {1, 2}
+
+
+def test_a_subject_moved_inside_one_of_two_pieces_is_refused(sweep):
+    raws, poses = sweep
+    both = raws + _moved(sweep, 8.0)
+    pieces = [1] * len(raws) + [2] * len(raws)
+
+    report = check_coherence(
+        both,
+        poses + poses,
+        intrinsics=FACTORY_INTRINSICS,
+        depth_scale=DEPTH_SCALE_METRES,
+        depth_band=BAND,
+        pieces=pieces,
+    )
+
+    assert report.pose_matched is not None
+    assert report.pose_matched.coherent is False
+    disagreeing = [pair for pair in report.pose_matched.pairs if pair.within_tolerance < 0.75]
+    assert disagreeing and all(pair.frame >= len(raws) for pair in disagreeing)
+    assert report.coherent is False
+
+
+def test_the_piece_of_each_placed_frame_is_read_from_the_sequence():
+    from types import SimpleNamespace
+    from typing import cast
+
+    from scanner3d.capture_sequence import CaptureSequence
+    from scanner3d.pieces import piece_numbers
+
+    frames = [SimpleNamespace(index=index) for index in (0, 1, 2, 5, 6, 7, 8)]
+    sequence = SimpleNamespace(
+        frames=tuple(frames),
+        as_pieces=lambda: (
+            SimpleNamespace(
+                number=1, segment=None, started_by="capture", frames=frames[:3], join=None
+            ),
+            SimpleNamespace(
+                number=2, segment="piece_0002", started_by="pause", frames=frames[3:6], join=None
+            ),
+        ),
+    )
+
+    # Positions in the frame list, for the frames a registration placed; the
+    # last frame is in no piece.
+    assert piece_numbers(cast(CaptureSequence, sequence), [0, 2, 3, 5, 6]) == (1, 1, 2, 2, 0)
+
+
 def test_pose_matched_pairs_that_agree_do_not_make_an_unchecked_sweep_coherent(sweep):
     raws, poses = sweep
     report = check_coherence(

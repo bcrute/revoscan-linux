@@ -608,6 +608,7 @@ def pose_revisits(
     samples: int = POSE_REVISIT_SAMPLES,
     departure_degrees: float = POSE_DEPARTURE_DEGREES,
     return_degrees: float = POSE_RETURN_DEGREES,
+    pieces: Sequence[int] | None = None,
 ) -> list[tuple[int, int]]:
     """Pairs ``(frame, later)`` whose poses left each other and came back.
 
@@ -616,7 +617,16 @@ def pose_revisits(
     the frames after that the one nearest in rotation is the revisit, if it is
     within ``return_degrees``. Neighbours never qualify, because they have not
     left; a sweep that never comes round has no pairs.
+
+    ``pieces`` names the piece each frame was scanned in. A pair is then taken
+    inside one piece and never across two: pieces share the object and not
+    the table under it, so frames of two pieces can rightly hold one pose and
+    different images, while inside a piece nothing was moved.
     """
+    if pieces is not None and len(pieces) != len(poses):
+        raise CoherenceNotAllowed(
+            f"{len(pieces)} piece numbers were offered with {len(poses)} poses; nothing was judged"
+        )
     departure = math.radians(departure_degrees)
     near = math.radians(return_degrees)
     pairs: list[tuple[int, int]] = []
@@ -625,6 +635,8 @@ def pose_revisits(
         left = False
         best: tuple[float, int] | None = None
         for later in range(frame + 1, len(poses)):
+            if pieces is not None and pieces[later] != pieces[frame]:
+                continue
             angle = from_frame.compose(poses[later]).rotation_angle
             if not left:
                 left = angle > departure
@@ -645,6 +657,7 @@ def pose_agreement(
     depth_band: DepthBand | None = None,
     tolerance: float = DEFAULT_TOLERANCE,
     required_agreement: float = DEFAULT_REQUIRED_AGREEMENT,
+    pieces: Sequence[int] | None = None,
 ) -> CoherenceReport:
     """Whether frames given the same pose hold the same image: the converse check.
 
@@ -655,6 +668,7 @@ def pose_agreement(
     a mesh with the part in it twice, published as ready). This starts from
     poses that match (:func:`pose_revisits`) and projects one frame into the
     other exactly as :func:`period_agreement` does, judged by the same line.
+    ``pieces`` keeps each pair inside one piece (:func:`pose_revisits`).
     """
     if len(frames) != len(poses):
         raise CoherenceNotAllowed(
@@ -662,7 +676,7 @@ def pose_agreement(
         )
     pairs: list[PeriodPair] = []
     uncheckable: list[tuple[int, int]] = []
-    for first, later in pose_revisits(poses):
+    for first, later in pose_revisits(poses, pieces=pieces):
         checked = period_agreement(
             (frames[first], frames[later]),
             (poses[first], poses[later]),
@@ -697,6 +711,7 @@ def check_coherence(
     tolerance: float = DEFAULT_TOLERANCE,
     required_agreement: float = DEFAULT_REQUIRED_AGREEMENT,
     pose_matched: bool = True,
+    pieces: Sequence[int] | None = None,
 ) -> CoherenceReport:
     """Project every credible actual image match, with broader angular sampling.
 
@@ -706,9 +721,11 @@ def check_coherence(
 
     The converse (:func:`pose_agreement`) is checked as well and carried on
     the report, where a definite failure of it makes the report incoherent.
-    ``pose_matched=False`` leaves it out: a capture scanned in pieces shares
-    the object between pieces and not the table under it, so two of its frames
-    can rightly hold one pose and different images.
+    A capture scanned in pieces shares the object between pieces and not the
+    table under it, so frames of two pieces can rightly hold one pose and
+    different images: ``pieces``, the piece each frame was scanned in, keeps
+    every pose-matched pair inside one piece. ``pose_matched=False`` leaves
+    the converse out altogether.
     """
     if len(frames) != len(poses):
         raise CoherenceNotAllowed(
@@ -723,6 +740,7 @@ def check_coherence(
             depth_band=depth_band,
             tolerance=tolerance,
             required_agreement=required_agreement,
+            pieces=pieces,
         )
         if pose_matched
         else None

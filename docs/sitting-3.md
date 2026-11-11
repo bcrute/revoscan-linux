@@ -7,8 +7,9 @@ pauses, turns the part a quarter turn and joins up. Only you can hold the
 scanner, so this is your part: ten captures with the scanner3d window, about
 45 minutes.
 
-This sitting comes after Stage 2 has passed (the turntable meshes of the ball
-and target are the ground truth each hand-held frame is checked against).
+This sitting comes after Stage 2 has passed (it showed the ball and the printed
+target come out the right size, so their known shapes are the ground truth each
+hand-held frame is checked against).
 Before it, the agent asks you to bring the main checkout up to date, because the
 window runs the main checkout's code.
 
@@ -23,6 +24,12 @@ window runs the main checkout's code.
    - the depth band control reads **60-250** (the window opens there since
      2026-11-10 unless the config says otherwise; set it if not);
    - exposure 10 ms (the default).
+
+   The 10 ms frame time, which is what gives about 9 frames a second, is set
+   in the scanner's config file since 2026-11-10 (`depth_frame_time_ms = 10`
+   in `~/.config/scanner3d/config.toml`; `scanner3d config` shows it). The
+   window has only used it against a fake scanner so far, which is why
+   capture 1 below is a check.
 4. **Capture 1 is a check, not a scan.** Point the scanner at the target, press
    Capture, hold still for 10 seconds, press Stop, and tell the agent. It reads
    the capture's delivery times and confirms the window is running at about 9
@@ -51,13 +58,18 @@ window runs the main checkout's code.
 | # | Object | What to do |
 | --- | --- | --- |
 | 1 | target | the 10-second frame-rate check above |
-| 2-5 | cue ball on its seat | the two rings, as above |
+| 2-5 | cue ball on its seat, with the small blocky object beside it as in Sitting 2 | the two rings, as above |
 | 6-9 | printed target, roughly centred | the two rings, as above |
 | 10 | printed target | low ring; press **Pause**; turn the target a quarter turn on the table; press **Resume**; start over a face the first ring saw, then the high ring |
 | 11 | printed target | as 10, the quarter turn the other way |
 
 That is ten scans (2-11). Note the number of any capture where you bumped the
 object or the scanner touched it; that one is redone, not discarded.
+
+The ball needs its companion: a ball on its own looks the same from every side,
+so nothing shows the software how the scanner has turned (refused on the
+turntable on 2026-11-10). Keep the blocky object a few centimetres from the
+ball and leave both where they are for all four captures.
 
 ## If something goes wrong
 
@@ -71,8 +83,11 @@ object or the scanner touched it; that one is redone, not discarded.
 ## What happens afterwards (agent, no sitting)
 
 Each capture is found in the scans folder by its time. The agent runs
-Reconstruct on each, places every frame against the Stage 2 mesh of the same
-object (so drift is measured in millimetres), scores the ball diameter and the
+Reconstruct on each, places every frame against the known shape of the same
+object with `tools/drift_against_truth.py` (the target's CAD, the ball's
+sphere), so drift is measured in millimetres on the frames that can be read
+that way (about two in three on the turntable captures; a stretch it cannot
+read is reported as unread, not as sound), scores the ball diameter and the
 target's X and Y against the tolerance (ball 57.265 mm within 0.372, target
 within 0.475 and 0.445), and checks whether the software's own verdict agrees.
 Captures that fail are replayed through tracker changes on the whole bank, never
