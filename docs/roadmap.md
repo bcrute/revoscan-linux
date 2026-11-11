@@ -1588,3 +1588,57 @@ settled is not called settled. `TurntableRegistration.settled`, with a test.
   it; that readout was drawn for the chain. It misleads nobody in Stage 3
   (the turntable is stopped) and is a wording fix for when the window is
   next used for a turntable capture.
+- 2026-11-10, the drift tool for Stage 3 (`tools/drift_against_truth.py`), its
+  method and its lines, **written before it has read a frame**. The stage
+  places each hand-held frame against the known shape so that drift is read
+  in millimetres. *The truth.* For the target it is the CAD mesh
+  (`reference/targets/reconstruction_v1`, sampled about every 0.25 mm, with
+  the print's predeclared axis scales), not a Stage 2 mesh as the stage text
+  has it: Stage 2 measured the print within 0.1 mm of it, it has exact
+  normals and no noise, and it does not hold the turntable. If line (a)
+  fails on the print's own shape, the truth becomes a Stage 2 acquisition's
+  fused surface, with the same lines. For the ball it is the ball: a sphere
+  fitted to each frame at the known diameter; its centre, carried through
+  the frame's pose, should stay in one place (a sphere says nothing about
+  rotation, so the ball reads position only). *The measurement, target.*
+  Each frame is deprojected as reconstruct deprojects it (metric correction,
+  band 60-250), thinned to 8000 points, and fitted to the truth on its own,
+  point to plane, at correspondence widths of 6, 3 and 1.5 mm, using only
+  truth that faces the camera and leaving out returns within 1 mm of the
+  base plane (the table). It starts from the frame before it, carried by the
+  recorded motion between the two, or from the CAD placed on the fused cloud
+  when that fails. A frame is **measurable** when at least 300 points match
+  at no more than 1.0 mm rms, and its weakest direction is held: the
+  smallest eigenvalue of the normalised normal matrix at least 0.02, and the
+  standard error in that direction (residual over the root of points times
+  eigenvalue) no more than 0.15 mm. Other frames are counted and not scored.
+  The error of a frame is how far its recorded pose puts the centre of the
+  surface it saw from where the fit puts it, after one rigid alignment of
+  the whole capture to the truth: the **overall** alignment (least squares
+  over the measurable frames, refitted without frames past three times the
+  median) says whether the poses agree with each other, the **from the
+  start** alignment (the first 20 measurable frames) says how far they have
+  wandered. The rotation between the two poses is reported beside it.
+  *Lines, on Stage 2 captures at every other frame, fleet.*
+  (a) Floor, target: `target-02` and `target-03` under the turntable poses
+  that passed Stage 2: at least 75% of frames measurable; overall error at
+  the median no more than 0.30 mm and at the 95th percentile no more than
+  0.75 mm (half the coherence line), on each.
+  (b) A known error comes back: `target-02` with the frames at positions
+  400-499 displaced by 2.0 mm along the camera's x and 1.0 degree about the
+  camera's y through the point 170 mm ahead: on those frames the reported
+  error is within 0.25 mm of the displacement put in (at the median) and
+  the rotation within 0.15 degrees of 1.0; on the others the error differs
+  from (a) by no more than 0.1 mm at the 95th percentile.
+  (c) A bad registration reads bad: the wrong-band chain poses of
+  `target-02` and the moved-subject poses of `moved-01` (both refused by the
+  coherence checks) each read more than 1.5 mm at the 95th percentile.
+  (d) Floor, ball: `ball-10` under its Stage 2 poses: at least 75% of
+  frames give a sphere; the centre's distance from its median position no
+  more than 0.30 mm at the median and 0.75 mm at the 95th percentile.
+  (e) A known error comes back, ball: `ball-10` with positions 400-499
+  moved 2.0 mm along the camera's x: those frames read within 0.25 mm of
+  2.0 at the median.
+  A floor that fails is not papered over by widening it: the cause is found
+  first (the print against the CAD, the turntable poses, or the tool), and
+  the tool is not used to judge a hand-held capture until (a) to (e) hold.
