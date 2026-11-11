@@ -1540,3 +1540,33 @@ settled is not called settled. `TurntableRegistration.settled`, with a test.
   (parallel to the floor within 0.5 degrees, 11.4 mm below it); the disc is
   not in the mesh, and the bed sat 3.9 degrees off square to the turntable
   axis. Evidence: `/home/ben/scans/diagnostics/20261110-truck-bed/checks/`.
+- 2026-11-10, Stage 3's first count, read against what was written before
+  it: **outcome (2), the check stays as it is, and no false refusal was
+  found.** All 51 captures ran (five fleet jobs, 12,277 frames read). What
+  the bank is: 22 of the 51 repeat and register with the turntable model, so
+  they are turntable captures, not hand-held ones; 29 are registered frame
+  by frame. The pose-matched check had pairs to compare on 28 captures (all
+  22 turntable ones, 6 of the 29 others) and refuses 6. Three of the 6 the
+  image-matched check refuses too. **Three are new refusals:**
+  `20260827-212323` (one pair, 10% within 1.5 mm, median offset +2.66 mm),
+  `20260828-105933` (two pairs, 5% and 6%, offsets +6.95 and -6.95 mm, after
+  47 of 176 frames were dropped) and `20260906-165225` (a turntable capture:
+  18 pairs at 97% or better, one at 53%, frames 74 and 239, cameras 2.2 mm
+  and 0.6 degrees apart; the two depth images themselves differ by
+  millimetres over parts of the picture, so the model gave one pose to two
+  different views, and the 25 image-matched samples had missed it). Is the
+  rotation-only pairing comparing views that are not the same view? In the
+  two hand-held refusals the cameras stand 13 to 26 mm apart, but 15 pairs
+  in two other captures (`20260831-215029`, `20260904-120602`) stand 11 to
+  48 mm apart and agree at 92 to 99% with median offsets of 0.00 to 0.03 mm.
+  So standing apart does not make a pair disagree, the refused pairs are off
+  by 2.7 and 7 mm, and outcome (3) is not what happened: no position
+  condition is added. What the count shows beyond its lines: 21 of the 29
+  frame-by-frame captures never come back to an earlier view, so **neither
+  check says anything about them** and they stay "not checkable", as before.
+  A hand-held pass is only checked if it revisits; Sitting 3's captures end
+  over the surface they started on, which gives the check its pairs. Drift
+  in the refused passes is Stage 3's first item, with the owner's rule as
+  the remedy (drop the stretch that disagrees, keep the rest). Evidence:
+  `/home/ben/scans/diagnostics/20261110-stage3/count/` (`hh-count.txt` is
+  the table).
