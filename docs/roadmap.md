@@ -1884,3 +1884,40 @@ settled is not called settled. `TurntableRegistration.settled`, with a test.
   right there. It goes into reconstruct, the window and the export only
   after (1) to (4) hold, and it is a mechanism shown on turntable motion:
   what it does for a hand-held pass is Sitting 3's to say.
+- 2026-11-10, dropping the stretch that disagrees, read against its lines
+  (five fleet jobs; evidence `20261110-stage3/drift/drop`, `drop-read.txt`
+  is the table; its 15 tests pass on the fleet). **(1), (2) and (4) hold,
+  (3) does not, so it is not put into reconstruct, the window or the
+  export.**
+  (1) `20260906-165225`: frames 239-242 dropped, 5 dropped in all (frame 51
+  as well), and the 354 kept read 1.26 mm at worst.
+  (2) `20260904-220515`: all of frames 0-90 dropped, 103 in all, and the
+  872 kept read 0.35 mm at worst, where the capture as registered read
+  22 mm at the 95th percentile.
+  (4) Both bad captures stay refused: `moved-01` would keep 324 of 1128
+  (not more than half) and the wrong-band `target-02` would keep 920 that
+  the ordinary check still refuses. What each would have kept is wrong by
+  the tool (15 and 45 mm), so the two guards are what holds there, not the
+  removal: on a smeared registration the removal alone leaves a wrong rest.
+  (3) Fifteen of the sixteen sound captures have no failing pair among 57
+  to 4897 judged and nothing would be dropped. **`20260831-175352` would
+  lose 15 of its 91 frames (16.5% against 1%)**, though the check passes it
+  and so the mechanism would never run on it. Cause, found: one pair fails
+  (frames 40 and 90). Frame 90, the last, reads 1.17 mm by the tool and
+  frame 40 reads 0.13; neither has another pair to say which is wrong, so
+  both go, and the 13 frames beside 40 that nothing vouches for (the
+  capture ends at 1.7 turns) go with it. Fourteen right frames for one
+  doubtful one. The same thing in small is frame 51 of `165225`: right by
+  the tool (0.08 mm), and dropped rather than frame 243 (1.26 mm) because
+  it had fewer pairs to speak for it.
+  (5) The four refused captures of unknown objects all stay refused: 0 to
+  6 frames of 91 to 151 are vouched for, so there is no rest to keep.
+  *What this comes to.* On a turntable capture of two turns or more with
+  one bad stretch, the rule does what the owner asked and what is kept is
+  right. Where a frame has one pair only, it cannot tell which of two is
+  wrong and pays for the doubt in right frames; and where little is
+  vouched for (every hand-like capture in the bank) it keeps nothing. The
+  rule is not changed and re-read on the same sixteen captures to make (3)
+  pass. The module, its tests and `tools/drop_disagreeing.py` stay as a
+  tool; whether and how it goes into the product is decided on Sitting 3's
+  hand-held captures, which are in range and have a ground truth.
