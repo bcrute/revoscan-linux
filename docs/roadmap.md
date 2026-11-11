@@ -295,7 +295,7 @@ recorded here even when it is negative.
 | R7 | Can a conditioning gate catch small-patch drift without refusing good frames on small objects? | replay bank with drift ground truth | tracker | open |
 | R8 | How much error accumulates across several views of a detailed part? | synthetic detailed part (the simulator needs a mesh shape and a hand-held path), then real | Stage 4 | synthetic answered (2026-11-10): on three target copies 276 mm long, the window's registration holds the span to 0.09 mm with both rings, 0.07 with one, 0.05 from half a loop with no revisit; without the joint refinement the same frames are 3.3 mm out (95th percentile) and the span up to 1.75 mm, so the refinement stays on in every recipe; the device's drift is not reproduced by clean depth. Real: Stage 4 |
 | R9 | How much of a detailed part is actually observed, and from which angles? | synthetic visibility, then printed part | viewing recipe | synthetic answered for the printed target (2026-11-09): rings at 30 and 60 degrees see 96.6% from two directions, within 0.5 points of every ring from 10 to 90 combined (97.0%); the 60 degree ring is what reaches the pocket floor (0% to 95%); about 3% (faces looking into narrow gaps) is seen from no ring. Real check: Sitting 3's target captures through the target gate |
-| R10 | Smallest hole and thinnest wall measured rather than inferred | printed hole and wall gauge | Stage 6 expectations | open |
+| R10 | Smallest hole and thinnest wall measured rather than inferred | printed hole and wall gauge | Stage 6 expectations | synthetic answered (2026-11-11): within one truncation of an outside edge the mesh stands proud, so holes in a 2 mm plate read 0.34 to 0.38 mm small under the shipped 3 voxels and in tolerance under 2, while hole centres hold to 0.04 mm; the replay on the device's own target (step 3) does not show it, that target having no thin plate or hole, so the truncation stays at 3; open for the forecast on the detailed part and the printed gauge |
 | R11 | Coating return and bias on steel and aluminium | spare part, one sitting | Stage 5 | open |
 | R12 | Does reconstruction scale to thousands of frames in many pieces, in acceptable time and memory? | concatenated recordings; profile the 7 minute run | Stage 4, Stage 6 | open; the tiled field (2026-11-09) fuses 574 mm at 0.45 mm in 0.61 GB, but at about 1.2 s a frame; step 1 (2026-11-09) failed, so every frame is fused (2300 target frames take 44 min); step 2 (2026-11-09) spreads blocks over processes with an identical mesh, 2 times faster on this loaded PC, short of its 0.3 s a frame line; the export and the window use the tiled field for large parts (2026-11-09); step 3 failed on the writers' 128 MiB byte ceiling and step 4 (2026-11-10) raised it and the tiled vertex ceiling to the writers' 4M/8M counts: a 2.46M-vertex surface exports in 200 s at 6.0 GB, 0.022 mm median from the truth; step 5 (2026-11-10) cached lattice offsets, bit-identical but 19.1% faster against a 20% line, dropped. Time decided by default 2026-11-10 (agent, owner may override): about 0.5 s a frame, some 30 minutes for a chassis export on 8 processes, is accepted for Stage 6; reopened if the owner objects or Stage 4 shows exports blocking iteration. What remains is Stage 6's real run |
 
@@ -1921,3 +1921,507 @@ settled is not called settled. `TurntableRegistration.settled`, with a test.
   pass. The module, its tests and `tools/drop_disagreeing.py` stay as a
   tool; whether and how it goes into the product is decided on Sitting 3's
   hand-held captures, which are in range and have a ground truth.
+- 2026-11-10, R10 step 1 (synthetic), written before its code. Question:
+  how small a hole and how thin a wall does the export hand back measured,
+  when the depth is clean and every frame is placed exactly, so that only
+  the fusion and the views stand between the part and the mesh? Part: a
+  hole and wall gauge that can also be printed for the real check
+  (`reference/targets/hole_wall_gauge_v1`): a plate 96 x 60 x 5 mm with
+  eight through holes in a row (1.5, 2, 2.5, 3, 4, 5, 6 and 8 mm, 12 mm
+  apart) and six standing walls 8 mm high and 20 mm long (0.6, 0.8, 1, 1.5,
+  2 and 3 mm thick, 14 mm apart), nothing under or behind it. Views: the
+  Sitting 3 and Stage 4 recipe, rings at 30 and 60 degrees elevation, 72
+  views each, the image centre on the middle of the plate's top at 170 mm,
+  factory intrinsics, band 60-250, Gaussian depth noise of 0.05 mm, the true
+  poses. Exported by `export_reconstruction` twice: (A) as the window would
+  for the gauge alone (its budget of 128^3 voxels, one dense field), and (B)
+  in blocks at 0.45 mm, which is the field a chassis gets. Measures, from the
+  mesh's vertices in the gauge's own frame. A hole: the vertices between 0.5
+  and 2.0 mm below the top and within 1 mm outside its nominal radius; it is
+  **resolved** when they fill at least 9 of 12 sectors of 30 degrees round
+  its axis, and then a least-squares circle gives its diameter and its
+  centre. A wall: the vertices between 3 and 6 mm above the plate, over the
+  middle 14 mm of its length, within 1.5 mm outside its nominal faces; it is
+  resolved with 20 or more on each face, and its thickness is the distance
+  between the two faces' medians. **Measured** means resolved, the size
+  within the owner's tolerance (0.2 mm + 0.3%), and for a hole the centre
+  within 0.2 mm of where it is. Pass (the fusion does not stand between a
+  scan and an M3-sized mounting hole): in both A and B the 3 mm hole and
+  every larger one is measured, and the 2 mm wall and the 3 mm wall are
+  measured. Fail: the smallest hole and wall that are measured, with all
+  larger ones, go into the Stage 4 part and the Stage 6 expectations as the
+  floor; a hole whose centre holds to 0.2 mm while its diameter does not is
+  scored by position and its diameter reported as inferred; and if the
+  3 mm hole's centre does not hold either, step 2 fuses the hole row at a
+  finer voxel to say whether a finer field is the fix. Limits: an upper
+  bound. No matching window (the device computes each depth from a patch of
+  the pattern, which blurs features of a few pixels; a pixel is 0.19 mm
+  here), no shadow between projector and camera, no misplacement, through
+  holes onto nothing, and the two rings see a hole's wall at most 1.7
+  diameters down. The real check is the printed gauge.
+- 2026-11-11, R10 step 1, one deviation, recorded before the registered run.
+  The views as written (one aim at the middle of the plate) crop the plate's
+  ends: the frame is about 121 x 76 mm at 170 mm and the row is 96 mm long,
+  which a single rendered frame showed before anything was measured (the
+  same fault as R9 step 1). Each direction is therefore aimed at three
+  points along the row (x = -30, 0 and 30 mm), 36 directions a ring, 216
+  frames. Nothing else changes. Said plainly: the tool was first run once on
+  24 frames (4 directions a ring) to see that it runs, and that run printed
+  its table, so those numbers were seen before this entry was written; the
+  three aims were already in the tool, and no measure or line was touched
+  after it.
+- 2026-11-11, R10 step 1 result: PASS on its lines, with little to spare on
+  the holes, and a finding beside the lines that matters more. 216 frames,
+  81 s on this PC. (A) one dense field at 0.395 mm, (B) blocks at 0.45 mm:
+  holes of 3, 4, 5, 6 and 8 mm read -0.151, -0.145, -0.142, -0.142, -0.136
+  (A) and -0.168, -0.166, -0.152, -0.136, -0.127 mm (B) against tolerances
+  of 0.209 to 0.224, every centre within 0.041 mm; walls of 2 and 3 mm read
+  -0.035 and -0.047 (A), -0.034 and -0.057 (B). Smallest hole measured with
+  all larger ones: 2 mm (A), 2.5 mm (B); thinnest wall: 0.6 mm (A), 0.8 mm
+  (B). The open plate is within 0.009 mm (95th percentile). **Every hole
+  reads small by about the same 0.15 mm whatever its size, and the cause
+  was found**: read slice by slice down the hole, the wall is right to
+  0.02 mm (3.01, 5.01, 8.01 mm) from about one truncation distance below the
+  rim (1.19 mm in A, 1.35 in B) to the bottom, and above that it stands
+  into the hole by up to 0.19 mm a side (2.63 mm for the 3 mm hole, 7.69
+  for the 8 mm), with the rim itself rounded off (3.4 to 4.0 mm at the top
+  face). The walls show the same thing at their crowns: right at
+  mid-height, 0.07 to 0.25 mm thick within a truncation distance of the top
+  edge. Mechanism: a ray that meets a face close to an edge at a slant
+  carries on under that face and out through the neighbouring one, and the
+  fusion marks one truncation distance along it as inside the part, so
+  free space beside every outside edge is counted partly solid. The
+  registered band (0.5 to 2 mm below the rim) straddled the two regimes,
+  which is why the pass is thin. What this changes: a hole's **position**
+  holds to 0.04 mm at every size down to 1.5 mm, so mounting holes are
+  scored by position; a diameter or a width is good where it is read more
+  than a truncation distance from an edge (the mid-height reading Stage 2's
+  scorer already takes), and a plate thinner than about 2.7 mm has no such
+  place on a hole's wall. Limits as registered: clean depth and true poses,
+  an upper bound. Evidence: `/home/ben/scans/diagnostics/20261111-r10-gauge/`
+  (`step1/r10-step1.json`, `run.log`, the vertices; `smoke-24-frames` is the
+  first run named above).
+- 2026-11-11, R10 step 2 (synthetic), written before its code. Step 1 put
+  the error within one truncation distance of an edge, and a chassis plate
+  is about as thick as that zone. Questions: what does a hole in a thin
+  plate come back as under the field a chassis gets, and which lever
+  shrinks the zone, a shorter truncation or a finer voxel? Parts: the gauge
+  as it is (5 mm plate) and the same gauge with its plate 2 mm thick. Views,
+  noise and poses as step 1 (216 frames). Fused by `tiled_surface`, the
+  function the export calls for a large part, with the export's own
+  weights and band, four ways: voxel 0.45 or 0.30 mm, truncation 3 or 2
+  voxels (0.45 with 3 is what ships). Measures, from the mesh's vertices.
+  A hole's whole wall: the vertices from 0.25 mm below the rim to 0.25 mm
+  above the plate's underside, within 1 mm outside the nominal radius;
+  resolved with 9 of 12 sectors filled; diameter and centre by a
+  least-squares circle; and, beside it, the worst 0.25 mm slice. The
+  plate's width (60 mm): the distance between the medians of its two long
+  edge faces over the same heights, |x| within 40 mm. A wall near its
+  crown: its thickness from 1.5 to 0.25 mm below the crown, over the middle
+  14 mm. Cover: the share of 1 mm squares of the open plate (beyond the
+  walls) that hold a vertex. A way of fusing **holds** when, on the 2 mm
+  plate, every hole of 3 mm and more has its diameter within tolerance and
+  its centre within 0.2 mm, the width is within tolerance (0.38 mm), the 2
+  and 3 mm walls are within tolerance near the crown, and cover is 99% or
+  more. Decisions. What ships holds: nothing changes. It does not, and a
+  2-voxel truncation at 0.45 holds: the shorter truncation is proposed as a
+  change to the fusion, and before it ships it is replayed on Stage 2's ten
+  acquisitions on the fleet, where every scored dimension must stay within
+  tolerance (three voxels were chosen so that a surface coarsens rather
+  than vanishes, and that has to survive). Only 0.30 holds: a finer field
+  is the lever, and its cost (about 3.4 times the voxels) goes to the owner
+  with the numbers. Nothing holds: holes in thin plates are scored by
+  position only and a thin plate's width carries a stated allowance, both
+  written into Stages 4 and 6. Limits as step 1.
+- 2026-11-11, R10 step 2 result (216 frames a plate, 4 min on this PC;
+  `step2/r10-step2.json` and `run.log` in the R10 folder). **What ships does
+  not hold on a 2 mm plate; the same voxel with a 2-voxel truncation does.**
+  On the 2 mm plate, holes of 3 mm and more, the plate's 60 mm width, and
+  the 2 and 3 mm walls near their crowns:
+  voxel 0.45, truncation 3 voxels (1.35 mm, what ships): holes -0.34 to
+  -0.38 mm against 0.21 to 0.22, worst slice -0.67; width +0.75 against
+  0.38; walls +0.14 and +0.17. Does not hold.
+  Voxel 0.45, truncation 2 voxels (0.9 mm): holes -0.08 to -0.10; width
+  +0.10; walls -0.03 and -0.07. Holds.
+  Voxel 0.30, truncation 3 voxels (0.9 mm): holes -0.09 to -0.10; width
+  +0.06; walls +0.05 and +0.10. Holds.
+  Voxel 0.30, truncation 2 voxels (0.6 mm): holes -0.02 to -0.03; width
+  +0.01; walls -0.01 and -0.03. Holds.
+  Every hole's centre is within 0.03 mm in the three that hold (0.12 at
+  worst in what ships), cover is 100% in all four, and on the 5 mm plate
+  all four hold (what ships reads the holes -0.06 to -0.07 over the whole
+  wall). So the error follows the truncation distance, not the voxel: 1.35,
+  0.9 and 0.6 mm give -0.36, -0.09 and -0.03 mm on a thin plate's hole, and
+  the two ways with 0.9 mm agree whichever voxel made it. The shorter
+  truncation costs nothing in time (19 against 22 s) where the finer voxel
+  costs 2.3 times the vertices and twice the time. Decision, as registered:
+  the 2-voxel truncation is proposed as a change to the fusion and is not
+  made until it has been replayed on Stage 2's ten acquisitions on the
+  fleet with every scored dimension still within tolerance; its lines are
+  written before that replay. Said plainly, as for step 1: the tool was run
+  once on 12 frames to see that it runs, and that run printed which ways
+  held (the same four answers), before the registered run.
+- 2026-11-11, R10 step 3 (replay on the device's own captures), written
+  before its code. A correction first: step 2 said the shorter truncation
+  would be replayed with "every scored dimension" of Stage 2 still in
+  tolerance, but Stage 2's scorers read the placed points and never the
+  mesh, so that line could not fail. This replay reads the mesh. Data:
+  Stage 2's five target acquisitions and `ball-10`, as packed for the fleet
+  (every second frame), each under the turntable poses its Stage 2 run
+  recorded. Each is fused twice by `tiled_surface` at 0.45 mm with the
+  export's weights and band, truncation 3 voxels and 2, on one lattice
+  (`tools/r10_truncation_replay.py`). The target's mesh is placed on the CAD
+  as printed (the drift tool's placement, then a point-to-plane fit of the
+  3-voxel mesh's open faces; the one placement serves both meshes). For
+  each vertex more than 1 mm above the table: its distance from the CAD
+  along the normal of the nearest CAD point (positive is proud). **Open
+  face**: 2.5 mm or more from every sharp CAD edge. **Near an outside
+  edge**: within 1.35 mm of a convex one. **Shell**: no CAD within 1 mm.
+  **Cover**: the share of CAD points with a vertex within 0.6 mm. **Base
+  width**, X and Y, from the vertices on the base's side faces at
+  mid-height (2 to 4 mm up) and near its top edge (0.25 to 1.35 mm below
+  it). The ball: a sphere fitted to the mesh's vertices.
+  (1) The mechanism, on the device: on every target acquisition the mean
+  distance near outside edges is smaller under 2 voxels than under 3, and
+  the base's width near its top edge is nearer its mid-height width.
+  (2) No harm, on every acquisition, 2 voxels against 3: open-face median
+  no worse by more than 0.01 mm and 95th percentile by more than 0.03;
+  shells no higher by more than 0.5 points; cover no lower by more than
+  0.5 points; mid-height X and Y within tolerance of the owner's calipers
+  (91.77 and 81.74, 0.475 and 0.445) under both; the ball's diameter within
+  0.372 of 57.265 under both and the two within 0.05 of each other.
+  Both hold: the export and the window fuse with a 2-voxel truncation, the
+  tests that state three are changed with the reason, and the full suite
+  runs. (1) fails: the mechanism is not shown on the device, nothing
+  changes, and Stage 4's printed gauge decides. (2) fails: nothing changes
+  and the measure that failed is the next question. One ball is a control,
+  not a sample: it has no edge for the change to act on.
+- 2026-11-11, R10 step 3, said before the registered run: the replay tool
+  was run once on this PC on `target-02`, every 16th frame of the full
+  capture (144 frames, not the registered 1150), to see that it runs, and
+  that run printed its numbers. Near outside edges the mean went from
+  +0.017 to -0.008 mm and the 95th percentile from 0.26 to 0.18; open faces
+  did not move (median 0.060 and 0.059, 95th percentile 0.159 and 0.158);
+  shells 1.6% to 1.1%; cover 91.2% and 91.1%; mid-height X 91.648 under
+  both, Y 81.614 and 81.617. The width near the top edge less the
+  mid-height width: X +0.023 to +0.004, Y -0.001 to -0.030, so the second
+  half of line (1) failed on that sample (Y moved 0.03 mm away). The lines
+  stand as written and the registered run on the fleet decides; "smaller"
+  in line (1) is read as smaller in size, which is what the tool computes
+  and was before this run. The sample is filed as `step3/smoke-target-02-
+  stride16.json`.
+- 2026-11-11, the full suite on the fleet (core, 31 min) with the
+  disagreement module in the tree at `1f8c14f`: 5595 passed, 45 skipped
+  (no display, no USB), ruff and mypy clean. Log:
+  `20261110-stage3/drift/drop/full-suite-1f8c14f.log`.
+- 2026-11-11, Stage 4's part (agent; the owner may override by offering a
+  printed part of their own). Stage 4 asks for a detailed part about 300 mm
+  long whose dimensions can be checked without the scanner, an existing RC
+  part if there is one, otherwise one the agent designs. None has been
+  offered, so one is designed, and the question goes to the owner with this
+  as the default: `reference/targets/detailed_part_v1` (generator, three
+  STLs, manifest). Two pieces of 150 x 64 mm that butt at x = 0, located by
+  a tongue and held by a splice plate and four M3 x 10 screws driven into
+  2.7 mm pilots, so each print fits a 180 mm bed. A 3 mm plate (R10: the
+  thin plate is where the fusion's lip costs most) with a 16 mm rail along
+  one side, lips, five ribs (1.2 to 3 mm), a 0.8 mm fin, two blocks with
+  pockets (7 and 4 mm deep), three steps, five bosses with bores, through
+  holes of 2 to 6 mm in the plate and one of 4 mm through a 10 mm block,
+  and a slot. Every piece is a plan with a height, so it prints flat with
+  no supports; nothing repeats along the length (slid along itself by
+  15 mm or more, its height map is 3.4 mm RMS from itself at best). The
+  manifest lists 52 dimensions to measure on the print, each with its tool:
+  the length by steel rule, the rest by calipers, bores under 3 mm by drill
+  shanks. What it does not have: holes through the rail's side, undersides,
+  and sloped or curved faces; the chassis's side holes wait for Stage 6's
+  first section.
+- 2026-11-11, Stage 4's part before it is printed (synthetic, R8's method
+  on the designed part), written before its code. Question: can the
+  window's registration hold this part at all? It is far flatter than R8's
+  three targets (62% of its plan is the 3 mm plate, nothing stands above
+  16 mm), and it will lie on something. Same path, speed, wobble, noise,
+  preparation and registration as R8 step 1 (two stadium loops, 30 then 60
+  degrees, 170 mm, 2.5 cm/s at 9 fps, 0.05 mm noise, `reconstruct_sweep`),
+  the image centre on the part's centreline 5 mm up, on the assembled part
+  (i) with nothing under it and (ii) lying on a table (a slab 700 x 500 mm
+  whose edges stay outside the band). Measures as R8 step 1: (a) the span
+  between the middles of the two end walls' tops (297 mm), each placed by
+  the frame that looks most squarely at it, and over all pairs of frames
+  aimed within 3 mm of the two ends; (b) every placed frame's aim point
+  after the best rigid fit to the truth; (c) frames dropped. Pass, each
+  variant: span error at most 1.1 mm and the 95th percentile of (b) at
+  most 1.1 mm. (i) fails: the part is too flat to register even alone, and
+  it is redesigned (taller, more relief) before the owner is asked to print
+  anything. (i) passes and (ii) fails: the table is what breaks it, and
+  Stage 4 needs the support taken out before registration, or the part
+  stood off the table, settled before the sitting. Both pass: the design
+  goes to the owner as it is. Limit, as R8: clean depth says only that the
+  arithmetic can.
+- 2026-11-11, Stage 4's part check, said before the registered run: the
+  tool (`tools/stage4_part_check.py`) was run once on this PC on every 12th
+  frame with nothing under the part (85 frames, 33 mm of camera travel
+  between them, which is not the registered path) to see that it runs, and
+  it printed its numbers: 34 of 85 frames placed and the rest lost, the
+  span meaningless. At that spacing the tracker has too little shared view
+  to follow anything, so it says nothing about the part; the registered run
+  on the fleet (every frame, both variants) decides.
+- 2026-11-11, Stage 4's scorer and forecast (synthetic), written before
+  either is run on a fused scan. The scorer (`tools/stage4_score.py`)
+  places a scan on the part's design only to find each feature, then reads
+  76 dimensions locally, as calipers would: thickness between a wall's own
+  two faces, openings between a pocket's own walls, a circle fitted to a
+  bore's own wall from 0.25 to 2.75 mm below its rim (R10 step 2's whole
+  wall), heights above the plate beside the feature, the length between the
+  end walls' outer faces, and distances between hole centres up to 274 mm.
+  A reading is resolved when both faces have 20 points or a circle is seen
+  in 9 of 12 sectors; it is held against the print's measured value where
+  a print record gives one, else the design, under 0.2 mm + 0.3%. Line on
+  the scorer itself (a test): on points sampled from the design it reads
+  every dimension within 0.02 mm, placed or displaced, and a stretched scan
+  reads stretched. The forecast (`tools/stage4_forecast.py`): the part,
+  alone and on a table, rendered from the recipe's two rings (30 and 60
+  degrees, 36 directions each) at ten aims 30 mm apart along its length
+  (720 frames, 170 mm, 0.05 mm noise), fused under the true poses at
+  0.45 mm with 3 voxels of truncation and with 2, each mesh scored against
+  the design. The registration is not in it. No pass line on the part: it
+  is the forecast. What it decides: (a) Stage 4's preselected features are
+  chosen from the readings that come back resolved and in tolerance on this
+  clean scan under the fusion that ships when Stage 4 is run; a reading
+  that fails here cannot be an exit feature, and is reported as what the
+  method does not measure. (b) R10 on this part: the bores in the 3 mm
+  plate are expected small under 3 voxels and nearer under 2; if they are
+  not, R10's synthetic finding does not carry to this part and that is
+  recorded. (c) The table: a reading that is in tolerance alone and not on
+  the table is a finding about the support, to settle before the sitting.
+- 2026-11-11, forecast smokes, recorded because they printed numbers before
+  the registered run: 40 frames (2 directions of 36), run here to see that
+  the tool ran. Alone: 3 voxels 69 of 76 resolved, 55 in tolerance, bores
+  9 of 19 in tolerance; 2 voxels 61 resolved, 61 in tolerance, bores 19 of
+  19. On the table: 3 voxels 72 resolved, 69 in tolerance, bores 19 of 19;
+  2 voxels 63 resolved, 63 in tolerance, bores 19 of 19. Forty frames are
+  not the recipe and neither is a forecast; no line is moved by them.
+  Reports: `20261111-stage4-part/forecast-smoke-40-{bare,table}.json`.
+- 2026-11-11, the scorer's own line, before any registered run: its test
+  failed on a part lying on a table. The placement took "up" from the
+  scan's principal axes, which the rail tilts by 2 to 4 degrees; over a
+  table's length that is more than the part's height, the far end of the
+  table came in as part, and the part was placed end for end (300 mm out)
+  with most readings unresolved. Fixed in the scorer, not by a wider gate:
+  up is the normal of the scan's widest flat (the plate's top or the table,
+  which are parallel), the part is what stands within its own height of the
+  highest points, the fit is finished on what lies above 1.5 mm in the
+  part's frame, and the four ways round are judged in both directions
+  (scan to design and design to scan). Probe: a table larger and denser
+  than the part, centred or not, 0.1 and 0.3 mm of noise, two poses: the
+  part comes back within 0.011 mm every time, and alone as before. The
+  test now carries a table wider than the part and off its centre. The
+  part's manifest lists what the scorer reads under the same names (78
+  dimensions, 76 of them scored; the two single-piece lengths are for the
+  print only), heights taken with the depth rod from the plate beside the
+  feature, as the scorer takes them. Added to the forecast before it is
+  run: each fused mesh is moved to an arbitrary pose and placed by the
+  scorer. Line: the part's corners come back within 0.1 mm and no reading
+  changes its verdict; otherwise the placement is fixed before a sitting
+  depends on it. (On the 40-frame table smoke: 0.003 and 0.007 mm, none.)
+- 2026-11-11, R10 step 3, the registered run (fleet, three jobs, 1150
+  frames each, both truncations on one lattice). **(1) fails; (2) holds on
+  every acquisition; nothing changes.** Under 2 voxels against 3:
+
+  | Acquisition | Edge mean, mm | Edge p95 | Shells, % | X top less mid | Y top less mid |
+  | --- | --- | --- | --- | --- | --- |
+  | target-01 | +0.012 to -0.017 | 0.309 to 0.216 | 3.51 to 2.58 | +0.032 to +0.012 | +0.001 to -0.019 |
+  | target-02 | +0.025 to -0.004 | 0.304 to 0.216 | 4.15 to 3.01 | +0.023 to +0.005 | +0.008 to -0.019 |
+  | target-03 | +0.019 to -0.011 | 0.318 to 0.214 | 3.40 to 2.42 | +0.036 to +0.015 | -0.006 to -0.022 |
+  | target-04 | +0.026 to +0.001 | 0.301 to 0.219 | 4.06 to 2.96 | +0.040 to +0.009 | -0.002 to -0.024 |
+  | target-05 | +0.031 to +0.005 | 0.302 to 0.215 | 3.97 to 2.84 | +0.031 to +0.012 | -0.006 to -0.028 |
+
+  Line (1), first half (edge mean smaller in size): fails on `target-01`
+  (0.012 to 0.017), holds on the other four. Second half (top-edge width
+  nearer mid-height): fails on all five, because Y, which stood within
+  0.01 mm of its mid-height width under 3 voxels, reads 0.02 to 0.03 mm
+  under it at 2; X does come nearer on all five. Line (2): open-face
+  median within 0.001 mm and p95 within 0.007 on every acquisition, shells
+  lower by about a point, cover within 0.11 points, mid-height widths
+  inside tolerance and within 0.006 mm of each other, and the ball 57.322
+  and 57.317 mm (+0.057, +0.052). What the run does show, without moving
+  the line: the shorter truncation pulls the surface near outside edges in
+  by 0.025 to 0.03 mm and trims the worst 5% there from 0.30 to 0.22 mm on
+  every acquisition, a tenth of what the synthetic gauge shows on a thin
+  plate. This target has no thin plate and no hole, so it cannot show the
+  finding that matters; the mechanism is not shown on the device, the
+  shipped truncation stays at 3 voxels, and Stage 4's forecast on the
+  detailed part and then the printed gauge decide. Evidence:
+  `20261111-r10-gauge/step3/` (six reports, three fleet logs; the first
+  submission died before reading data, on the packs' stride).
+- 2026-11-11, Stage 4's forecast, the registered run (fleet, 720 frames;
+  the three targeted test files, 30 tests, passed in the same job).
+
+  | Variant | Truncation | Resolved of 76 | In tolerance | Bores in tolerance | Bore error, mm |
+  | --- | --- | --- | --- | --- | --- |
+  | alone | 3 voxels | 73 | 72 | 19 of 19 | -0.09 to -0.19 |
+  | alone | 2 voxels | 73 | 73 | 19 of 19 | -0.02 to -0.07 |
+  | on the table | 3 voxels | 74 | 73 | 19 of 19 | -0.10 to -0.16 |
+  | on the table | 2 voxels | 74 | 74 | 19 of 19 | -0.03 to -0.06 |
+
+  (a) What a clean scan measures: every thickness (0.8 mm fin to 3 mm
+  walls), opening, size, depth, span and spacing, the length to 0.04 mm and
+  the 274 mm spacing to 0.04 mm. Out of tolerance under 3 voxels and in
+  under 2: the slot's 6 mm opening alone (-0.244) and the 14 mm boss's
+  diameter on the table (+0.285). Not resolved under either: three boss
+  heights alone and two others on the table; the scorer finds too few
+  vertices on the strip of plate it takes as the datum beside a boss, a
+  limit of the scorer and not of the scan, to be widened with its own test
+  before the sitting. (b) R10 carries to this part in direction and not in
+  size: every bore reads small under 3 voxels and 0.06 to 0.13 mm nearer
+  under 2, but all are inside tolerance under both, so on a 3 mm plate seen
+  from two rings the shipped truncation costs about half the tolerance and
+  does not fail it. Together with step 3 this leaves the shipped fusion as
+  it is; the printed gauge still decides for thinner plate. (c) The table:
+  nothing in tolerance alone goes out on it except that boss diameter at 3
+  voxels; the two widths read 0.09 mm narrower on the table, inside
+  tolerance. The placement check passed: corners back within 0.017 mm, the
+  largest change in any reading 0.0015 mm, no verdict changed. Evidence:
+  `20261111-stage4-part/forecast/`.
+- 2026-11-11, Stage 4's part before it is printed, the registered run
+  (fleet, 1014 frames each). **Both fail, grossly.** Alone: 983 placed,
+  span error -118.6 mm, aim residual p95 183.6 mm. On the table: 952
+  placed, span error -109.2 mm, p95 225.1 mm. As registered, the owner is
+  not asked to print this part. The cause was looked for before anything
+  else was changed, on the first 110 frames (a straight pass along the
+  part at 30 degrees, registered here, 79 placed), each frame's placement
+  held against the truth: the placement slides along the part's length
+  from the first frames, 0.7 mm a frame at frame 5 and 2.2 to 2.5 of the
+  2.8 mm travelled by frame 15, with rotation, height and the other axis
+  correct to 0.03 degrees and 0.02 mm; every one of those frames is
+  reported as placed. Three things were measured behind it:
+  (1) **The thinning aliases.** `prepare_frame` keeps every Nth valid
+  pixel in raster order; when N nearly divides the row length (N = 71:
+  640 = 9 x 71 + 1) the kept points fall in vertical stripes 13 mm apart
+  with gaps 2.8 times the even spacing. 22 of the first 110 frames are
+  striped (43 to 51, 59, 60, 84 to 87 among them), a striped frame matches
+  its neighbour at the true pose with 39% of its points more than 3 mm
+  from any neighbour, and the frames that could not be placed (44, 52 to
+  84) follow them. This is in every capture's preparation, not only here.
+  (2) **Nine hundred points are too few for this shape.** One frame onto
+  the one before, from the truth as the seed: at the tracker's 900 points
+  the fit loses 0.58 of 2.77 mm at frame 5; with all 2200 it loses 0.09.
+  The part is a plate, a rail and lips that do not change along the
+  length; what fixes a frame along it are rib and block faces a few
+  millimetres wide, seen edge-on from the side, and at 3 mm between points
+  they carry a handful of points. (3) **The slide feeds itself.** Later
+  frames are fitted to the model built from the earlier ones, already
+  smeared along the length, and to a motion prediction that has learned
+  the slide; the loss grows from 25% of the travel to all of it.
+  The straight pass also reported 132 revisit pairs, where there is no
+  revisit: along a shape that does not change, any two views agree.
+  What this is not: the support filter (not applied alone; the plate's top
+  is kept), the clouds (every prepared point within 0.6 mm of the design),
+  or the tool (R8's three copies of the target, 276 mm, held 0.09 mm under
+  the same path and code). **Decision (agent; the owner may override):**
+  the part is not redesigned to be easier. A chassis rail is this shape,
+  long and unchanging with small features across it, so a part the tracker
+  can only hold when it is made unlike the chassis would hide what Stage 6
+  will meet. The part stays; the fault is taken as the tracker's and the
+  preparation's, and the part is the test they must pass before it is
+  printed. This is R7's question with a ground truth it did not have.
+  Evidence: `20261111-stage4-part/part-check/` and its `diagnosis/`.
+- 2026-11-11, the scorer's boss heights: the top of a boss is now read
+  from the ring round its bore and its datum from the ring of plate round
+  the boss, in place of a strip to one side that held about 18 vertices of
+  a mesh against the 20 a reading needs. A test holds the scorer to a scan
+  as sparse as a mesh (a fifth of the design's points: every reading
+  resolved, within 0.05 mm). The four forecast meshes scored again: 76 of
+  76 resolved in each; in tolerance 75, 76, 75, 76 (alone at 3 and 2
+  voxels, on the table at 3 and 2), the same two readings out as before.
+- 2026-11-11, the striped thinning on real captures: every saved capture
+  read (113 captures, every 10th frame, 8585 frames). Three frames are
+  striped by the same measure (0.03%; two of 13 in `scan/20260828-110641`,
+  one of 27 in `scan/20260907-181004`); the median gap is 0.92 of the even
+  spacing on Stage 2's targets, the balls and the truck bed. The alias
+  needs a frame filled edge to edge, which the synthetic part gives and the
+  bank almost never does. Cause (1) above is real and belongs to the
+  simulation's frames; it is not what moved any saved capture, and causes
+  (2) and (3) are the ones to fix.
+- 2026-11-11, **one frame onto the one before, without sliding: what was
+  tried by hand, and the registered test.** Smoke runs first, recorded as
+  such (scratch scripts, straight pass of the part alone, not registered).
+  (a) The shipped pair fit (900 points, voxel 1.5 mm, normals from each
+  point's ten neighbours in the thinned cloud) from no motion as the seed,
+  27 pairs: median loss along the part 0.03 mm, rms 0.99, worst the whole
+  step (-3.5 of 2.8 mm); with 2200 points no better (rms 1.45). The losses
+  are whole steps in a stretch (aim x = -26 to +18 mm, the lands and the
+  splice) where less than a tenth of the surface faces along the part.
+  (b) The same fit rebuilt on what the depth image holds: every pixel as a
+  target point with its normal taken from its neighbours in the image, not
+  from a thinned cloud. From the truth as the seed it stays at the truth
+  (53 pairs: rms 0.004 mm, worst 0.01), so the minimum is where it should
+  be, which the shipped fit's is not (0.58 mm lost from the truth at frame
+  5). From no motion it still loses the whole step on the same five pairs
+  of 53: the minimum is right and too narrow to fall into from 2.8 mm
+  away. (c) A search finds it: after the fit, the fit is restarted from
+  offsets along the direction the matched normals constrain least (-6 to
+  +6 mm in 0.5 mm steps) and the one whose points lie closest to the
+  surface is kept (mean distance along the normal, capped at 1 mm). All 53
+  pairs then land within 0.01 mm; the slid answers cost 0.18 to 0.21
+  against 0.05 at the truth, so the two are told apart by a wide margin.
+  (d) On a real capture (Stage 2's `target-01`, 23 pairs 8 frames apart,
+  0.3 to 1.7 mm of travel): the image-normal fit differs from the accepted
+  poses' own relative motion by 0.012 mm median, 0.09 worst, with normals
+  from a 5-pixel window (0.014 / 0.08 unsmoothed, 0.024 / 0.14 at 9
+  pixels); the shipped pair fit by 0.17 median, 1.7 worst. The accepted
+  poses are the product's own, refined over the whole capture, and not an
+  independent truth; that a fit which never saw them agrees to a hundredth
+  of a millimetre speaks for both. (e) Which source points: spread evenly
+  over the image, the fit's rotation error per pair is 0.005 to 0.007
+  degrees (sd) with a mean of 0.002; picked to balance the normals'
+  directions it is 0.009 to 0.019 with a mean of 0.008 about the direction
+  of travel, which over 44 frames had turned the chain 0.42 degrees. Even
+  sampling for the fit. A chain of these fits over 44 frames stayed within
+  0.06 mm at the frame's centre.
+
+  **Mechanism under test** (a module beside the tracker, `scanner3d.
+  dense_fit`; nothing the product runs changes until the lines below and
+  the product's own are met): points and normals from the depth image
+  (normals over a 5-pixel window, pixels beside a depth step of more than
+  1 mm left out); source 2200 points spread evenly over the image; target
+  every such point of the reference frame; point-to-plane on nearest
+  neighbours within 3 mm, the worst tenth trimmed; then the search of (c)
+  and a last fit within 1 mm.
+
+  **Registered tests and lines**, written before the module:
+  T1, pairs with the truth (fleet): every adjacent pair of the part
+  check's path (1013), alone and on the table, from two seeds: the true
+  motion of the step before, and no motion. Error is the displacement of
+  the frame's centre against the truth. Lines, each seed and each scene:
+  no pair beyond 0.3 mm (a slide is 2.8); 99% of pairs within 0.05 mm; the
+  mean error along the direction of travel within 0.005 mm in size (108
+  frames of it are half the span's tolerance).
+  T2, the chain (fleet): the part check's path placed by this fit alone,
+  each frame onto the latest keyframe (a new keyframe when fewer than 70%
+  of the frame's points find the keyframe within 1 mm), with no loop
+  closure and no refinement; scored exactly as the part check scores.
+  Line: the part check's own (span error and aim-residual p95 both within
+  1.1 mm), alone and on the table. This is harder than the product needs,
+  which closes loops; if T1 passes and T2 fails by drift and not by a
+  slide, the fit still goes forward and the closures must carry it, and
+  that is said here before the run.
+  T3, real captures, no harm (this PC, the captures are here; light):
+  Stage 2's five target acquisitions and `ball-10`, pairs 8 frames apart
+  starting every 25th frame, against the accepted poses' relative motion
+  at the frame's centre, beside the shipped pair fit on the same pairs.
+  Lines, each acquisition: median within 0.05 mm, 95% within 0.2 mm, and
+  both no worse than the shipped pair fit's. `ball-10` is the hard one: a
+  ball constrains no rotation, so there the search has something to get
+  wrong.
+  After these: the fit goes into the tracker and the closures behind a
+  switch that is off, and the product's own lines decide whether it is
+  turned on: the part check (both scenes), R8's three copies (0.09 mm
+  now), Stage 2's six acquisitions in tolerance, and the bank placed no
+  worse. Those are registered with their numbers when the switch exists.
+- 2026-11-11, the full suite on the R10 and Stage 4 preparation work
+  (fleet, job `39baa5d9`, 30 minutes): 5626 passed, 45 skipped (no scanner,
+  no display), lint, format and types clean. It ran on the tree as it stood
+  before the entry above was written; since then the part check's scoring
+  was lifted into a function of its own (`measure`, so the chain test can
+  score with it), which no test covers and lint passes. Evidence:
+  `20261111-stage4-part/full-suite-stage4-prep.log`.

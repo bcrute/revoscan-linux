@@ -1,0 +1,1483 @@
+{
+  "part_id": "detailed-part-v1",
+  "units": "millimetres",
+  "purpose": "docs/roadmap.md Stage 4: a detailed part bigger than one view, about half the chassis long, whose dimensions can be checked without the scanner",
+  "frame": "the assembly: x along its length with the joint at 0, y across it with the rail at +y, z up from the print bed",
+  "assembly": {
+    "joint": "pieces a and b butt at x = 0; a's tongue sits in b's notch",
+    "splice": "the splice plate lies on the two lands, its underside at z = 8.0, held by four M3 x 10 screws driven into the pilot holes",
+    "notch_clearance_each_side": 0.2,
+    "screws": [
+      [
+        -14.0,
+        -18.0
+      ],
+      [
+        -14.0,
+        18.0
+      ],
+      [
+        14.0,
+        -18.0
+      ],
+      [
+        14.0,
+        18.0
+      ]
+    ]
+  },
+  "pieces": [
+    {
+      "name": "a",
+      "stl": {
+        "name": "detailed-part-v1-a.stl",
+        "triangles": 10340,
+        "sha256": "3e1ddd875adfd7b65c63bb62b0b53635149cca0052fd77e05c3642f0fd3c4015"
+      },
+      "bounds": {
+        "minimum": [
+          -150.0,
+          -32.0,
+          0.0
+        ],
+        "maximum": [
+          8.0,
+          32.0,
+          16.0
+        ]
+      },
+      "volume_mm3": 50089.139,
+      "rectangles": [
+        {
+          "name": "a-plate",
+          "kind": "plate",
+          "x": [
+            -150.0,
+            0.0
+          ],
+          "y": [
+            -32.0,
+            32.0
+          ],
+          "height": 3.0
+        },
+        {
+          "name": "a-end-wall",
+          "kind": "wall",
+          "x": [
+            -150.0,
+            -147.0
+          ],
+          "y": [
+            -32.0,
+            32.0
+          ],
+          "height": 10.0
+        },
+        {
+          "name": "a-lip",
+          "kind": "wall",
+          "x": [
+            -150.0,
+            -90.0
+          ],
+          "y": [
+            -32.0,
+            -30.0
+          ],
+          "height": 6.0
+        },
+        {
+          "name": "a-rib-1",
+          "kind": "rib",
+          "x": [
+            -121.2,
+            -120.0
+          ],
+          "y": [
+            -30.0,
+            29.0
+          ],
+          "height": 8.0
+        },
+        {
+          "name": "a-rib-2",
+          "kind": "rib",
+          "x": [
+            -86.0,
+            -84.0
+          ],
+          "y": [
+            -10.0,
+            29.0
+          ],
+          "height": 12.0
+        },
+        {
+          "name": "a-rib-3",
+          "kind": "rib",
+          "x": [
+            -53.0,
+            -50.0
+          ],
+          "y": [
+            -32.0,
+            29.0
+          ],
+          "height": 6.0
+        },
+        {
+          "name": "a-block",
+          "kind": "block",
+          "x": [
+            -78.0,
+            -58.0
+          ],
+          "y": [
+            -4.0,
+            22.0
+          ],
+          "height": 12.0
+        },
+        {
+          "name": "a-pocket",
+          "kind": "pocket",
+          "x": [
+            -74.0,
+            -62.0
+          ],
+          "y": [
+            0.0,
+            18.0
+          ],
+          "height": 5.0
+        },
+        {
+          "name": "a-fin",
+          "kind": "fin",
+          "x": [
+            -46.0,
+            -28.0
+          ],
+          "y": [
+            -27.0,
+            -26.2
+          ],
+          "height": 9.0
+        },
+        {
+          "name": "a-land",
+          "kind": "land",
+          "x": [
+            -22.0,
+            0.0
+          ],
+          "y": [
+            -32.0,
+            29.0
+          ],
+          "height": 8.0
+        },
+        {
+          "name": "a-tongue",
+          "kind": "tongue",
+          "x": [
+            0.0,
+            8.0
+          ],
+          "y": [
+            -8.0,
+            8.0
+          ],
+          "height": 8.0
+        },
+        {
+          "name": "a-rail",
+          "kind": "rail",
+          "x": [
+            -150.0,
+            0.0
+          ],
+          "y": [
+            29.0,
+            32.0
+          ],
+          "height": 16.0
+        }
+      ],
+      "rounds": [
+        {
+          "name": "a-boss-1",
+          "kind": "boss",
+          "centre": [
+            -136.0,
+            -12.0
+          ],
+          "rings": [
+            {
+              "diameter": 10.0,
+              "height_inside": 9.0
+            },
+            {
+              "diameter": 3.2,
+              "height_inside": 0.0
+            }
+          ]
+        },
+        {
+          "name": "a-hole-3.0",
+          "kind": "hole",
+          "centre": [
+            -136.0,
+            14.0
+          ],
+          "rings": [
+            {
+              "diameter": 3.0,
+              "height_inside": 0.0
+            }
+          ]
+        },
+        {
+          "name": "a-boss-2",
+          "kind": "boss",
+          "centre": [
+            -103.0,
+            8.0
+          ],
+          "rings": [
+            {
+              "diameter": 12.0,
+              "height_inside": 14.0
+            },
+            {
+              "diameter": 4.0,
+              "height_inside": 0.0
+            }
+          ]
+        },
+        {
+          "name": "a-hole-4.0",
+          "kind": "hole",
+          "centre": [
+            -110.0,
+            -20.0
+          ],
+          "rings": [
+            {
+              "diameter": 4.0,
+              "height_inside": 0.0
+            }
+          ]
+        },
+        {
+          "name": "a-hole-5.0",
+          "kind": "hole",
+          "centre": [
+            -95.0,
+            -20.0
+          ],
+          "rings": [
+            {
+              "diameter": 5.0,
+              "height_inside": 0.0
+            }
+          ]
+        },
+        {
+          "name": "a-hole-6.0",
+          "kind": "hole",
+          "centre": [
+            -79.0,
+            -23.0
+          ],
+          "rings": [
+            {
+              "diameter": 6.0,
+              "height_inside": 0.0
+            }
+          ]
+        },
+        {
+          "name": "a-boss-3",
+          "kind": "boss",
+          "centre": [
+            -68.0,
+            -18.0
+          ],
+          "rings": [
+            {
+              "diameter": 8.0,
+              "height_inside": 6.0
+            },
+            {
+              "diameter": 2.5,
+              "height_inside": 0.0
+            }
+          ]
+        },
+        {
+          "name": "a-hole-2.0",
+          "kind": "hole",
+          "centre": [
+            -40.0,
+            -18.0
+          ],
+          "rings": [
+            {
+              "diameter": 2.0,
+              "height_inside": 0.0
+            }
+          ]
+        },
+        {
+          "name": "a-hole-2.5",
+          "kind": "hole",
+          "centre": [
+            -40.0,
+            0.0
+          ],
+          "rings": [
+            {
+              "diameter": 2.5,
+              "height_inside": 0.0
+            }
+          ]
+        },
+        {
+          "name": "a-hole-3.0b",
+          "kind": "hole",
+          "centre": [
+            -34.0,
+            16.0
+          ],
+          "rings": [
+            {
+              "diameter": 3.0,
+              "height_inside": 0.0
+            }
+          ]
+        },
+        {
+          "name": "a-pilot-front",
+          "kind": "hole",
+          "centre": [
+            -14.0,
+            -18.0
+          ],
+          "rings": [
+            {
+              "diameter": 2.7,
+              "height_inside": 0.0
+            }
+          ]
+        },
+        {
+          "name": "a-pilot-back",
+          "kind": "hole",
+          "centre": [
+            -14.0,
+            18.0
+          ],
+          "rings": [
+            {
+              "diameter": 2.7,
+              "height_inside": 0.0
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "name": "b",
+      "stl": {
+        "name": "detailed-part-v1-b.stl",
+        "triangles": 9202,
+        "sha256": "96156965d8020dcd4e3dd136617c9459f2248d6af75a8ac38bdc4d43aa554d36"
+      },
+      "bounds": {
+        "minimum": [
+          0.0,
+          -32.0,
+          0.0
+        ],
+        "maximum": [
+          150.0,
+          32.0,
+          16.0
+        ]
+      },
+      "volume_mm3": 52290.938,
+      "rectangles": [
+        {
+          "name": "b-plate",
+          "kind": "plate",
+          "x": [
+            0.0,
+            150.0
+          ],
+          "y": [
+            -32.0,
+            32.0
+          ],
+          "height": 3.0
+        },
+        {
+          "name": "b-end-wall",
+          "kind": "wall",
+          "x": [
+            147.0,
+            150.0
+          ],
+          "y": [
+            -32.0,
+            32.0
+          ],
+          "height": 12.0
+        },
+        {
+          "name": "b-lip",
+          "kind": "wall",
+          "x": [
+            60.0,
+            150.0
+          ],
+          "y": [
+            -32.0,
+            -29.0
+          ],
+          "height": 10.0
+        },
+        {
+          "name": "b-land",
+          "kind": "land",
+          "x": [
+            0.0,
+            22.0
+          ],
+          "y": [
+            -32.0,
+            29.0
+          ],
+          "height": 8.0
+        },
+        {
+          "name": "b-notch",
+          "kind": "notch",
+          "x": [
+            0.0,
+            8.2
+          ],
+          "y": [
+            -8.2,
+            8.2
+          ],
+          "height": 0.0
+        },
+        {
+          "name": "b-slot",
+          "kind": "slot",
+          "x": [
+            30.0,
+            50.0
+          ],
+          "y": [
+            -22.0,
+            -16.0
+          ],
+          "height": 0.0
+        },
+        {
+          "name": "b-block",
+          "kind": "block",
+          "x": [
+            28.0,
+            52.0
+          ],
+          "y": [
+            -6.0,
+            24.0
+          ],
+          "height": 10.0
+        },
+        {
+          "name": "b-pocket",
+          "kind": "pocket",
+          "x": [
+            32.0,
+            48.0
+          ],
+          "y": [
+            -2.0,
+            10.0
+          ],
+          "height": 6.0
+        },
+        {
+          "name": "b-rib-4",
+          "kind": "rib",
+          "x": [
+            60.0,
+            61.5
+          ],
+          "y": [
+            -29.0,
+            29.0
+          ],
+          "height": 10.0
+        },
+        {
+          "name": "b-rib-5",
+          "kind": "rib",
+          "x": [
+            100.0,
+            102.0
+          ],
+          "y": [
+            0.0,
+            29.0
+          ],
+          "height": 16.0
+        },
+        {
+          "name": "b-step-1",
+          "kind": "step",
+          "x": [
+            108.0,
+            118.0
+          ],
+          "y": [
+            -24.0,
+            -8.0
+          ],
+          "height": 6.0
+        },
+        {
+          "name": "b-step-2",
+          "kind": "step",
+          "x": [
+            118.0,
+            128.0
+          ],
+          "y": [
+            -24.0,
+            -8.0
+          ],
+          "height": 9.0
+        },
+        {
+          "name": "b-step-3",
+          "kind": "step",
+          "x": [
+            128.0,
+            138.0
+          ],
+          "y": [
+            -24.0,
+            -8.0
+          ],
+          "height": 12.0
+        },
+        {
+          "name": "b-rail",
+          "kind": "rail",
+          "x": [
+            0.0,
+            150.0
+          ],
+          "y": [
+            29.0,
+            32.0
+          ],
+          "height": 16.0
+        }
+      ],
+      "rounds": [
+        {
+          "name": "b-pilot-front",
+          "kind": "hole",
+          "centre": [
+            14.0,
+            -18.0
+          ],
+          "rings": [
+            {
+              "diameter": 2.7,
+              "height_inside": 0.0
+            }
+          ]
+        },
+        {
+          "name": "b-pilot-back",
+          "kind": "hole",
+          "centre": [
+            14.0,
+            18.0
+          ],
+          "rings": [
+            {
+              "diameter": 2.7,
+              "height_inside": 0.0
+            }
+          ]
+        },
+        {
+          "name": "b-block-hole-4.0",
+          "kind": "hole",
+          "centre": [
+            40.0,
+            17.0
+          ],
+          "rings": [
+            {
+              "diameter": 4.0,
+              "height_inside": 0.0
+            }
+          ]
+        },
+        {
+          "name": "b-boss-4",
+          "kind": "boss",
+          "centre": [
+            76.0,
+            -12.0
+          ],
+          "rings": [
+            {
+              "diameter": 10.0,
+              "height_inside": 12.0
+            },
+            {
+              "diameter": 3.2,
+              "height_inside": 0.0
+            }
+          ]
+        },
+        {
+          "name": "b-boss-5",
+          "kind": "boss",
+          "centre": [
+            90.0,
+            12.0
+          ],
+          "rings": [
+            {
+              "diameter": 14.0,
+              "height_inside": 5.0
+            },
+            {
+              "diameter": 6.0,
+              "height_inside": 0.0
+            }
+          ]
+        },
+        {
+          "name": "b-hole-3.0",
+          "kind": "hole",
+          "centre": [
+            72.0,
+            16.0
+          ],
+          "rings": [
+            {
+              "diameter": 3.0,
+              "height_inside": 0.0
+            }
+          ]
+        },
+        {
+          "name": "b-hole-4.0",
+          "kind": "hole",
+          "centre": [
+            96.0,
+            -18.0
+          ],
+          "rings": [
+            {
+              "diameter": 4.0,
+              "height_inside": 0.0
+            }
+          ]
+        },
+        {
+          "name": "b-hole-5.0",
+          "kind": "hole",
+          "centre": [
+            112.0,
+            14.0
+          ],
+          "rings": [
+            {
+              "diameter": 5.0,
+              "height_inside": 0.0
+            }
+          ]
+        },
+        {
+          "name": "b-hole-2.5",
+          "kind": "hole",
+          "centre": [
+            126.0,
+            18.0
+          ],
+          "rings": [
+            {
+              "diameter": 2.5,
+              "height_inside": 0.0
+            }
+          ]
+        },
+        {
+          "name": "b-hole-2.0",
+          "kind": "hole",
+          "centre": [
+            126.0,
+            6.0
+          ],
+          "rings": [
+            {
+              "diameter": 2.0,
+              "height_inside": 0.0
+            }
+          ]
+        },
+        {
+          "name": "b-hole-3.0b",
+          "kind": "hole",
+          "centre": [
+            138.0,
+            12.0
+          ],
+          "rings": [
+            {
+              "diameter": 3.0,
+              "height_inside": 0.0
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "name": "splice",
+      "stl": {
+        "name": "detailed-part-v1-splice.stl",
+        "triangles": 1180,
+        "sha256": "ed90803423245bae7966d975cd96fd3cc3b8838bcf7f650f1156fd356f3352b8"
+      },
+      "bounds": {
+        "minimum": [
+          -22.0,
+          -26.0,
+          0.0
+        ],
+        "maximum": [
+          22.0,
+          26.0,
+          3.0
+        ]
+      },
+      "volume_mm3": 6755.224,
+      "rectangles": [
+        {
+          "name": "splice-plate",
+          "kind": "plate",
+          "x": [
+            -22.0,
+            22.0
+          ],
+          "y": [
+            -26.0,
+            26.0
+          ],
+          "height": 3.0
+        }
+      ],
+      "rounds": [
+        {
+          "name": "splice-clearance-1",
+          "kind": "hole",
+          "centre": [
+            -14.0,
+            -18.0
+          ],
+          "rings": [
+            {
+              "diameter": 3.4,
+              "height_inside": 0.0
+            }
+          ]
+        },
+        {
+          "name": "splice-clearance-2",
+          "kind": "hole",
+          "centre": [
+            -14.0,
+            18.0
+          ],
+          "rings": [
+            {
+              "diameter": 3.4,
+              "height_inside": 0.0
+            }
+          ]
+        },
+        {
+          "name": "splice-clearance-3",
+          "kind": "hole",
+          "centre": [
+            14.0,
+            -18.0
+          ],
+          "rings": [
+            {
+              "diameter": 3.4,
+              "height_inside": 0.0
+            }
+          ]
+        },
+        {
+          "name": "splice-clearance-4",
+          "kind": "hole",
+          "centre": [
+            14.0,
+            18.0
+          ],
+          "rings": [
+            {
+              "diameter": 3.4,
+              "height_inside": 0.0
+            }
+          ]
+        }
+      ]
+    }
+  ],
+  "circle_polygon_sides": 64,
+  "checks": [
+    {
+      "id": "length",
+      "kind": "span",
+      "what": "outer face of a-end-wall to outer face of b-end-wall, assembled",
+      "design": 300.0,
+      "tool": "steel rule",
+      "scored": true
+    },
+    {
+      "id": "a-length",
+      "kind": "span",
+      "what": "piece A alone, end wall to the joint face beside the tongue or notch",
+      "design": 150.0,
+      "tool": "calipers if they open to 150 mm, else the steel rule",
+      "scored": false
+    },
+    {
+      "id": "b-length",
+      "kind": "span",
+      "what": "piece B alone, end wall to the joint face beside the tongue or notch",
+      "design": 150.0,
+      "tool": "calipers if they open to 150 mm, else the steel rule",
+      "scored": false
+    },
+    {
+      "id": "rib-1-to-rib-3",
+      "kind": "span",
+      "what": "piece A, the face of a-rib-1 nearer the end wall to the far face of a-rib-3",
+      "design": 71.2,
+      "tool": "calipers",
+      "scored": true
+    },
+    {
+      "id": "rib-4-to-end",
+      "kind": "span",
+      "what": "piece B, the face of b-rib-4 nearer the joint to the outer face of b-end-wall",
+      "design": 90.0,
+      "tool": "calipers",
+      "scored": true
+    },
+    {
+      "id": "a-rib-1-thickness",
+      "kind": "thickness",
+      "what": "thickness of a-rib-1, between the plate and its top",
+      "design": 1.2,
+      "tool": "calipers",
+      "scored": true
+    },
+    {
+      "id": "a-rib-2-thickness",
+      "kind": "thickness",
+      "what": "thickness of a-rib-2, between the plate and its top",
+      "design": 2.0,
+      "tool": "calipers",
+      "scored": true
+    },
+    {
+      "id": "a-rib-3-thickness",
+      "kind": "thickness",
+      "what": "thickness of a-rib-3, between the plate and its top",
+      "design": 3.0,
+      "tool": "calipers",
+      "scored": true
+    },
+    {
+      "id": "a-fin-thickness",
+      "kind": "thickness",
+      "what": "thickness of a-fin, between the plate and its top",
+      "design": 0.8,
+      "tool": "calipers",
+      "scored": true
+    },
+    {
+      "id": "b-rib-4-thickness",
+      "kind": "thickness",
+      "what": "thickness of b-rib-4, between the plate and its top",
+      "design": 1.5,
+      "tool": "calipers",
+      "scored": true
+    },
+    {
+      "id": "b-rib-5-thickness",
+      "kind": "thickness",
+      "what": "thickness of b-rib-5, between the plate and its top",
+      "design": 2.0,
+      "tool": "calipers",
+      "scored": true
+    },
+    {
+      "id": "a-end-wall-thickness",
+      "kind": "thickness",
+      "what": "thickness of a-end-wall, above the plate",
+      "design": 3.0,
+      "tool": "calipers",
+      "scored": true
+    },
+    {
+      "id": "a-rail-thickness",
+      "kind": "thickness",
+      "what": "thickness of a-rail, above the plate, between x = -145 and -125",
+      "design": 3.0,
+      "tool": "calipers",
+      "scored": true
+    },
+    {
+      "id": "a-lip-thickness",
+      "kind": "thickness",
+      "what": "thickness of a-lip, above the plate, between x = -145 and -125",
+      "design": 2.0,
+      "tool": "calipers",
+      "scored": true
+    },
+    {
+      "id": "width-a",
+      "kind": "span",
+      "what": "outer face of a-rail to outer face of a-lip, above the plate, between x = -145 and -125",
+      "design": 64.0,
+      "tool": "calipers",
+      "scored": true
+    },
+    {
+      "id": "a-rail-height",
+      "kind": "height",
+      "what": "top of a-rail above the plate's top beside it, between x = -145 and -125",
+      "design": 13.0,
+      "tool": "calipers, depth rod",
+      "scored": true
+    },
+    {
+      "id": "a-lip-height",
+      "kind": "height",
+      "what": "top of a-lip above the plate's top beside the rail, between x = -145 and -125",
+      "design": 3.0,
+      "tool": "calipers, depth rod",
+      "scored": true
+    },
+    {
+      "id": "a-end-wall-height",
+      "kind": "height",
+      "what": "top of a-end-wall above the plate's top beside it, at the middle of the width",
+      "design": 7.0,
+      "tool": "calipers, depth rod",
+      "scored": true
+    },
+    {
+      "id": "a-block-size-x",
+      "kind": "size",
+      "what": "a-block along x, between its outer faces",
+      "design": 20.0,
+      "tool": "calipers",
+      "scored": true
+    },
+    {
+      "id": "a-block-size-y",
+      "kind": "size",
+      "what": "a-block along y, between its outer faces",
+      "design": 26.0,
+      "tool": "calipers",
+      "scored": true
+    },
+    {
+      "id": "a-pocket-opening-x",
+      "kind": "opening",
+      "what": "a-pocket along x, between its walls",
+      "design": 12.0,
+      "tool": "calipers, inside jaws",
+      "scored": true
+    },
+    {
+      "id": "a-pocket-opening-y",
+      "kind": "opening",
+      "what": "a-pocket along y, between its walls",
+      "design": 18.0,
+      "tool": "calipers, inside jaws",
+      "scored": true
+    },
+    {
+      "id": "a-pocket-depth",
+      "kind": "depth",
+      "what": "floor of a-pocket below the top of a-block",
+      "design": 7.0,
+      "tool": "calipers, depth rod",
+      "scored": true
+    },
+    {
+      "id": "a-block-height",
+      "kind": "height",
+      "what": "top of a-block above the plate's top beside the face nearer x = -150",
+      "design": 9.0,
+      "tool": "calipers, depth rod",
+      "scored": true
+    },
+    {
+      "id": "b-end-wall-thickness",
+      "kind": "thickness",
+      "what": "thickness of b-end-wall, above the plate",
+      "design": 3.0,
+      "tool": "calipers",
+      "scored": true
+    },
+    {
+      "id": "b-rail-thickness",
+      "kind": "thickness",
+      "what": "thickness of b-rail, above the plate, between x = 65 and 98",
+      "design": 3.0,
+      "tool": "calipers",
+      "scored": true
+    },
+    {
+      "id": "b-lip-thickness",
+      "kind": "thickness",
+      "what": "thickness of b-lip, above the plate, between x = 65 and 98",
+      "design": 3.0,
+      "tool": "calipers",
+      "scored": true
+    },
+    {
+      "id": "width-b",
+      "kind": "span",
+      "what": "outer face of b-rail to outer face of b-lip, above the plate, between x = 65 and 98",
+      "design": 64.0,
+      "tool": "calipers",
+      "scored": true
+    },
+    {
+      "id": "b-rail-height",
+      "kind": "height",
+      "what": "top of b-rail above the plate's top beside it, between x = 65 and 98",
+      "design": 13.0,
+      "tool": "calipers, depth rod",
+      "scored": true
+    },
+    {
+      "id": "b-lip-height",
+      "kind": "height",
+      "what": "top of b-lip above the plate's top beside the rail, between x = 65 and 98",
+      "design": 7.0,
+      "tool": "calipers, depth rod",
+      "scored": true
+    },
+    {
+      "id": "b-end-wall-height",
+      "kind": "height",
+      "what": "top of b-end-wall above the plate's top beside it, at the middle of the width",
+      "design": 9.0,
+      "tool": "calipers, depth rod",
+      "scored": true
+    },
+    {
+      "id": "b-block-size-x",
+      "kind": "size",
+      "what": "b-block along x, between its outer faces",
+      "design": 24.0,
+      "tool": "calipers",
+      "scored": true
+    },
+    {
+      "id": "b-block-size-y",
+      "kind": "size",
+      "what": "b-block along y, between its outer faces",
+      "design": 30.0,
+      "tool": "calipers",
+      "scored": true
+    },
+    {
+      "id": "b-pocket-opening-x",
+      "kind": "opening",
+      "what": "b-pocket along x, between its walls",
+      "design": 16.0,
+      "tool": "calipers, inside jaws",
+      "scored": true
+    },
+    {
+      "id": "b-pocket-opening-y",
+      "kind": "opening",
+      "what": "b-pocket along y, between its walls",
+      "design": 12.0,
+      "tool": "calipers, inside jaws",
+      "scored": true
+    },
+    {
+      "id": "b-pocket-depth",
+      "kind": "depth",
+      "what": "floor of b-pocket below the top of b-block",
+      "design": 4.0,
+      "tool": "calipers, depth rod",
+      "scored": true
+    },
+    {
+      "id": "b-block-height",
+      "kind": "height",
+      "what": "top of b-block above the plate's top beside the face nearer x = -150",
+      "design": 7.0,
+      "tool": "calipers, depth rod",
+      "scored": true
+    },
+    {
+      "id": "b-slot-opening-x",
+      "kind": "opening",
+      "what": "b-slot along x, between its walls",
+      "design": 20.0,
+      "tool": "calipers, inside jaws",
+      "scored": true
+    },
+    {
+      "id": "b-slot-opening-y",
+      "kind": "opening",
+      "what": "b-slot along y, between its walls",
+      "design": 6.0,
+      "tool": "calipers, inside jaws",
+      "scored": true
+    },
+    {
+      "id": "b-step-1-height",
+      "kind": "height",
+      "what": "top of b-step-1 above the plate's top beside b-step-1's free face",
+      "design": 3.0,
+      "tool": "calipers, depth rod",
+      "scored": true
+    },
+    {
+      "id": "b-step-2-height",
+      "kind": "height",
+      "what": "top of b-step-2 above the plate's top beside b-step-1's free face",
+      "design": 6.0,
+      "tool": "calipers, depth rod",
+      "scored": true
+    },
+    {
+      "id": "b-step-3-height",
+      "kind": "height",
+      "what": "top of b-step-3 above the plate's top beside b-step-1's free face",
+      "design": 9.0,
+      "tool": "calipers, depth rod",
+      "scored": true
+    },
+    {
+      "id": "b-steps-length",
+      "kind": "size",
+      "what": "the free face of b-step-1 to the free face of b-step-3",
+      "design": 30.0,
+      "tool": "calipers",
+      "scored": true
+    },
+    {
+      "id": "splice-height",
+      "kind": "height",
+      "what": "top of splice above the plate's top beside a-land, on piece A, assembled",
+      "design": 8.0,
+      "tool": "calipers, depth rod",
+      "scored": true
+    },
+    {
+      "id": "a-boss-1-diameter",
+      "kind": "diameter",
+      "what": "outside diameter of a-boss-1",
+      "design": 10.0,
+      "tool": "calipers",
+      "scored": true
+    },
+    {
+      "id": "a-boss-1-height",
+      "kind": "height",
+      "what": "top of a-boss-1 above the plate's top beside it",
+      "design": 6.0,
+      "tool": "calipers, depth rod",
+      "scored": true
+    },
+    {
+      "id": "a-boss-1-bore",
+      "kind": "bore",
+      "what": "bore of a-boss-1",
+      "design": 3.2,
+      "tool": "calipers, inside jaws, or drill shanks as pin gauges under 3 mm",
+      "scored": true
+    },
+    {
+      "id": "a-hole-3.0-bore",
+      "kind": "bore",
+      "what": "bore of a-hole-3.0",
+      "design": 3.0,
+      "tool": "calipers, inside jaws, or drill shanks as pin gauges under 3 mm",
+      "scored": true
+    },
+    {
+      "id": "a-boss-2-diameter",
+      "kind": "diameter",
+      "what": "outside diameter of a-boss-2",
+      "design": 12.0,
+      "tool": "calipers",
+      "scored": true
+    },
+    {
+      "id": "a-boss-2-height",
+      "kind": "height",
+      "what": "top of a-boss-2 above the plate's top beside it",
+      "design": 11.0,
+      "tool": "calipers, depth rod",
+      "scored": true
+    },
+    {
+      "id": "a-boss-2-bore",
+      "kind": "bore",
+      "what": "bore of a-boss-2",
+      "design": 4.0,
+      "tool": "calipers, inside jaws, or drill shanks as pin gauges under 3 mm",
+      "scored": true
+    },
+    {
+      "id": "a-hole-4.0-bore",
+      "kind": "bore",
+      "what": "bore of a-hole-4.0",
+      "design": 4.0,
+      "tool": "calipers, inside jaws, or drill shanks as pin gauges under 3 mm",
+      "scored": true
+    },
+    {
+      "id": "a-hole-5.0-bore",
+      "kind": "bore",
+      "what": "bore of a-hole-5.0",
+      "design": 5.0,
+      "tool": "calipers, inside jaws, or drill shanks as pin gauges under 3 mm",
+      "scored": true
+    },
+    {
+      "id": "a-hole-6.0-bore",
+      "kind": "bore",
+      "what": "bore of a-hole-6.0",
+      "design": 6.0,
+      "tool": "calipers, inside jaws, or drill shanks as pin gauges under 3 mm",
+      "scored": true
+    },
+    {
+      "id": "a-boss-3-diameter",
+      "kind": "diameter",
+      "what": "outside diameter of a-boss-3",
+      "design": 8.0,
+      "tool": "calipers",
+      "scored": true
+    },
+    {
+      "id": "a-boss-3-height",
+      "kind": "height",
+      "what": "top of a-boss-3 above the plate's top beside it",
+      "design": 3.0,
+      "tool": "calipers, depth rod",
+      "scored": true
+    },
+    {
+      "id": "a-boss-3-bore",
+      "kind": "bore",
+      "what": "bore of a-boss-3",
+      "design": 2.5,
+      "tool": "calipers, inside jaws, or drill shanks as pin gauges under 3 mm",
+      "scored": true
+    },
+    {
+      "id": "a-hole-2.0-bore",
+      "kind": "bore",
+      "what": "bore of a-hole-2.0",
+      "design": 2.0,
+      "tool": "calipers, inside jaws, or drill shanks as pin gauges under 3 mm",
+      "scored": true
+    },
+    {
+      "id": "a-hole-2.5-bore",
+      "kind": "bore",
+      "what": "bore of a-hole-2.5",
+      "design": 2.5,
+      "tool": "calipers, inside jaws, or drill shanks as pin gauges under 3 mm",
+      "scored": true
+    },
+    {
+      "id": "a-hole-3.0b-bore",
+      "kind": "bore",
+      "what": "bore of a-hole-3.0b",
+      "design": 3.0,
+      "tool": "calipers, inside jaws, or drill shanks as pin gauges under 3 mm",
+      "scored": true
+    },
+    {
+      "id": "b-block-hole-4.0-bore",
+      "kind": "bore",
+      "what": "bore of b-block-hole-4.0",
+      "design": 4.0,
+      "tool": "calipers, inside jaws, or drill shanks as pin gauges under 3 mm",
+      "scored": true
+    },
+    {
+      "id": "b-boss-4-diameter",
+      "kind": "diameter",
+      "what": "outside diameter of b-boss-4",
+      "design": 10.0,
+      "tool": "calipers",
+      "scored": true
+    },
+    {
+      "id": "b-boss-4-height",
+      "kind": "height",
+      "what": "top of b-boss-4 above the plate's top beside it",
+      "design": 9.0,
+      "tool": "calipers, depth rod",
+      "scored": true
+    },
+    {
+      "id": "b-boss-4-bore",
+      "kind": "bore",
+      "what": "bore of b-boss-4",
+      "design": 3.2,
+      "tool": "calipers, inside jaws, or drill shanks as pin gauges under 3 mm",
+      "scored": true
+    },
+    {
+      "id": "b-boss-5-diameter",
+      "kind": "diameter",
+      "what": "outside diameter of b-boss-5",
+      "design": 14.0,
+      "tool": "calipers",
+      "scored": true
+    },
+    {
+      "id": "b-boss-5-height",
+      "kind": "height",
+      "what": "top of b-boss-5 above the plate's top beside it",
+      "design": 2.0,
+      "tool": "calipers, depth rod",
+      "scored": true
+    },
+    {
+      "id": "b-boss-5-bore",
+      "kind": "bore",
+      "what": "bore of b-boss-5",
+      "design": 6.0,
+      "tool": "calipers, inside jaws, or drill shanks as pin gauges under 3 mm",
+      "scored": true
+    },
+    {
+      "id": "b-hole-3.0-bore",
+      "kind": "bore",
+      "what": "bore of b-hole-3.0",
+      "design": 3.0,
+      "tool": "calipers, inside jaws, or drill shanks as pin gauges under 3 mm",
+      "scored": true
+    },
+    {
+      "id": "b-hole-4.0-bore",
+      "kind": "bore",
+      "what": "bore of b-hole-4.0",
+      "design": 4.0,
+      "tool": "calipers, inside jaws, or drill shanks as pin gauges under 3 mm",
+      "scored": true
+    },
+    {
+      "id": "b-hole-5.0-bore",
+      "kind": "bore",
+      "what": "bore of b-hole-5.0",
+      "design": 5.0,
+      "tool": "calipers, inside jaws, or drill shanks as pin gauges under 3 mm",
+      "scored": true
+    },
+    {
+      "id": "b-hole-2.5-bore",
+      "kind": "bore",
+      "what": "bore of b-hole-2.5",
+      "design": 2.5,
+      "tool": "calipers, inside jaws, or drill shanks as pin gauges under 3 mm",
+      "scored": true
+    },
+    {
+      "id": "b-hole-2.0-bore",
+      "kind": "bore",
+      "what": "bore of b-hole-2.0",
+      "design": 2.0,
+      "tool": "calipers, inside jaws, or drill shanks as pin gauges under 3 mm",
+      "scored": true
+    },
+    {
+      "id": "b-hole-3.0b-bore",
+      "kind": "bore",
+      "what": "bore of b-hole-3.0b",
+      "design": 3.0,
+      "tool": "calipers, inside jaws, or drill shanks as pin gauges under 3 mm",
+      "scored": true
+    },
+    {
+      "id": "a-hole-3.0-to-a-hole-3.0b",
+      "kind": "spacing",
+      "what": "centre of a-hole-3.0 to centre of a-hole-3.0b: their bores are equal, so the edge of one to the same edge of the other",
+      "design": 102.0196,
+      "tool": "calipers if they open that far, else the steel rule",
+      "scored": true
+    },
+    {
+      "id": "b-hole-3.0-to-b-hole-3.0b",
+      "kind": "spacing",
+      "what": "centre of b-hole-3.0 to centre of b-hole-3.0b: their bores are equal, so the edge of one to the same edge of the other",
+      "design": 66.1211,
+      "tool": "calipers if they open that far, else the steel rule",
+      "scored": true
+    },
+    {
+      "id": "a-hole-3.0b-to-b-hole-3.0",
+      "kind": "spacing",
+      "what": "centre of a-hole-3.0b to centre of b-hole-3.0: their bores are equal, so the edge of one to the same edge of the other",
+      "design": 106.0,
+      "tool": "calipers if they open that far, else the steel rule",
+      "scored": true
+    },
+    {
+      "id": "a-boss-1-to-b-boss-4",
+      "kind": "spacing",
+      "what": "centre of a-boss-1 to centre of b-boss-4: their bores are equal, so the edge of one to the same edge of the other",
+      "design": 212.0,
+      "tool": "calipers if they open that far, else the steel rule",
+      "scored": true
+    },
+    {
+      "id": "a-hole-3.0-to-b-hole-3.0b",
+      "kind": "spacing",
+      "what": "centre of a-hole-3.0 to centre of b-hole-3.0b: their bores are equal, so the edge of one to the same edge of the other",
+      "design": 274.0073,
+      "tool": "calipers if they open that far, else the steel rule",
+      "scored": true
+    }
+  ],
+  "printing": "each piece flat on the bed as generated, no supports, white or matte filament; the sizes above are the design, and the printed part is measured before it is used as a reference"
+}

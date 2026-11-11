@@ -1,0 +1,185 @@
+{
+  "gauge_id": "hole-wall-gauge-v1",
+  "units": "millimetres",
+  "purpose": "docs/roadmap.md research question R10: the smallest hole and the thinnest wall a scan hands back measured rather than inferred",
+  "frame": "x along the hole row, y across the plate, z up from the print bed",
+  "plate": {
+    "x": [
+      -48.0,
+      48.0
+    ],
+    "y": [
+      -30.0,
+      30.0
+    ],
+    "z": [
+      0.0,
+      5.0
+    ]
+  },
+  "holes": [
+    {
+      "diameter": 1.5,
+      "centre": [
+        -42.0,
+        -18.0
+      ],
+      "through": true
+    },
+    {
+      "diameter": 2.0,
+      "centre": [
+        -30.0,
+        -18.0
+      ],
+      "through": true
+    },
+    {
+      "diameter": 2.5,
+      "centre": [
+        -18.0,
+        -18.0
+      ],
+      "through": true
+    },
+    {
+      "diameter": 3.0,
+      "centre": [
+        -6.0,
+        -18.0
+      ],
+      "through": true
+    },
+    {
+      "diameter": 4.0,
+      "centre": [
+        6.0,
+        -18.0
+      ],
+      "through": true
+    },
+    {
+      "diameter": 5.0,
+      "centre": [
+        18.0,
+        -18.0
+      ],
+      "through": true
+    },
+    {
+      "diameter": 6.0,
+      "centre": [
+        30.0,
+        -18.0
+      ],
+      "through": true
+    },
+    {
+      "diameter": 8.0,
+      "centre": [
+        42.0,
+        -18.0
+      ],
+      "through": true
+    }
+  ],
+  "hole_polygon_sides": 96,
+  "walls": [
+    {
+      "thickness": 0.6,
+      "x": [
+        -35.3,
+        -34.7
+      ],
+      "y": [
+        -2.0,
+        18.0
+      ],
+      "z": [
+        5.0,
+        13.0
+      ]
+    },
+    {
+      "thickness": 0.8,
+      "x": [
+        -21.4,
+        -20.6
+      ],
+      "y": [
+        -2.0,
+        18.0
+      ],
+      "z": [
+        5.0,
+        13.0
+      ]
+    },
+    {
+      "thickness": 1.0,
+      "x": [
+        -7.5,
+        -6.5
+      ],
+      "y": [
+        -2.0,
+        18.0
+      ],
+      "z": [
+        5.0,
+        13.0
+      ]
+    },
+    {
+      "thickness": 1.5,
+      "x": [
+        6.25,
+        7.75
+      ],
+      "y": [
+        -2.0,
+        18.0
+      ],
+      "z": [
+        5.0,
+        13.0
+      ]
+    },
+    {
+      "thickness": 2.0,
+      "x": [
+        20.0,
+        22.0
+      ],
+      "y": [
+        -2.0,
+        18.0
+      ],
+      "z": [
+        5.0,
+        13.0
+      ]
+    },
+    {
+      "thickness": 3.0,
+      "x": [
+        33.5,
+        36.5
+      ],
+      "y": [
+        -2.0,
+        18.0
+      ],
+      "z": [
+        5.0,
+        13.0
+      ]
+    }
+  ],
+  "stl": {
+    "name": "hole-wall-gauge-v1.stl",
+    "triangles": 6460,
+    "sha256": "a8cc2f91dad977945fedce59a62e98212d40de30cd7f3a7ac51ba0a8411bf14c"
+  },
+  "printing": "flat on the bed, plate down, no supports; the sizes above are the design, and the printed part is measured before it is used as a reference"
+}
