@@ -33,7 +33,9 @@ window runs the main checkout's code.
 
 - Every frame kept (the default); the frame-spacing controller off.
 - Start slowly over the middle of the object for 2-3 seconds before moving.
-- Move at 2-3 cm/s, keeping the median depth about 170 mm.
+- Move at 2-3 cm/s, keeping the median depth about 170 mm. The speed line in
+  the window (it is labelled ROTATION) should read GOOD, about 2-3 per frame.
+  If it reads TOO SLOW, move a little faster; TOO FAST, slower.
 - Go once around the object low (about 30 degrees above the table), then once
   around high (about 60 degrees), crossing corners rather than sweeping flat
   faces. That is about two minutes.

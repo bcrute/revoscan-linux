@@ -1570,3 +1570,21 @@ settled is not called settled. `TurntableRegistration.settled`, with a test.
   the remedy (drop the stretch that disagrees, keep the rest). Evidence:
   `/home/ben/scans/diagnostics/20261110-stage3/count/` (`hh-count.txt` is
   the table).
+- 2026-11-10, the speed readout at 9 frames a second, settled from results
+  already on disk (no new run). The question from 2026-11-09 was whether
+  `pipeline.travel_verdict` (good between 1.95 and 5.85 of surface travel a
+  frame) misleads at 9 frames a second. For the frame-by-frame chain it does
+  not: the quantity is per frame, and R6 step 2a showed why on 9 fps frames,
+  the worst error partway through a turn growing as the spacing shrinks
+  (2.5, 3.3, 3.7, 5.5 degrees at 2.1, 1.1, 0.5 and 0.3 mm a frame). Too
+  close is a real fault of a chain that does not revisit, at any rate.
+  Sitting 3's scripted 2-3 cm/s is 2.2 to 3.3 mm a frame at 9.04 fps, so the
+  readout reads GOOD at the scripted speed and TOO SLOW under about
+  1.8 cm/s, which is the right instruction. Decision (agent, the owner may
+  override): the band and the readout stay as they are for Sitting 3, and
+  the sitting script says what the readout should show. What stays wrong
+  and is left: on the turntable recipe (104 s a lap, about 0.3 mm a frame)
+  the window says ROTATION TOO SLOW although the turntable model registers
+  it; that readout was drawn for the chain. It misleads nobody in Stage 3
+  (the turntable is stopped) and is a wording fix for when the window is
+  next used for a turntable capture.
