@@ -1803,3 +1803,50 @@ settled is not called settled. `TurntableRegistration.settled`, with a test.
   clear of it by a factor of two. Nothing in the tracker or the checks
   changes on this run alone; it picks the captures the replay work has
   ground truth for.
+- 2026-11-10, the bank read in millimetres, against what was written before
+  it (five fleet jobs, all 51 captures; evidence
+  `20261110-stage3/drift/bank`, `bank-drift.txt` is the table).
+  **What the bank is.** 30 of the 51 captures are of the printed target by
+  the definition; 21 are of something else and are not read. **None of the
+  30 is hand-held.** 16 register with the turntable model, and the other 14,
+  registered frame by frame, turn steadily about one axis (every step's
+  axis within 0.6 degrees of the mean, the camera's height steady to
+  0.34 mm; `bank-motion-all.txt`), which a hand does not do: they are
+  turntable captures of less than a turn. The captures that move like a
+  hand (about a dozen) are all among the 21 of unknown objects. So the bank
+  gives no ground truth for hand-held drift at all, and Sitting 3's
+  captures will be the first that do.
+  **The floor out of range** is 0.82 mm by its definition: 13 of the 14
+  turntable captures that pass both checks read 0.14 to 0.28 mm at the
+  95th percentile, and `20260831-175352` reads 0.82, at its first and last
+  frames. That is over 0.75, so (1) is read only clear of 1.64 mm.
+  (1) **Passed by the checks: 15 read, none over** (the largest is that
+  0.82). **Refused: 2 read.** `20260904-220515` reads 22 mm, agreeing.
+  `20260906-165225` reads 0.21 mm at the 95th percentile, which by the line
+  is a disagreement, and is not one frame by frame: frames 239 to 242 read
+  5.2 to 6.9 mm and 11 to 14 degrees, every other frame about 0.11 mm, and
+  239 is the frame of the pair the check refused. The line used the wrong
+  statistic for a fault four frames long; the check was right, which also
+  settles the first count's doubt about that capture. In `220515` too the
+  fault is one stretch (frames 0 to 90 of 975 read 7 to 27 mm, the rest
+  0.06 to 0.16). In both, the owner's rule would drop the stretch and keep
+  the rest.
+  (2) **Not checkable by either check: 13 read, 2 over.**
+  `20260901-145316` wanders steadily to 14.9 mm (63 frames).
+  `20260906-161626` is two halves that each hold together and stand 5.0 mm
+  apart, the step falling in an 18-frame stretch the tool cannot read.
+  Three more read between the floor and the line (0.76, 0.84, 1.01 mm);
+  two of them also step, by 0.7 and 0.4 mm, across an unread stretch. Eight
+  read 0.41 mm or less.
+  (3) From the start against overall is in the table; the two shapes of
+  fault above (a steady wander, and a step across a weakly held stretch)
+  are what it separates.
+  **What follows.** The frame-by-frame chain, on turntable motion at 4.5
+  frames a second, came out within 0.65 mm of its start in 10 of 14
+  captures and failed four ways in the other four, and the checks could
+  speak about one of the 14. These 14 are the only replay captures with a
+  ground truth; they are out of range and not hand-held, so they can show
+  whether a mechanism works (dropping a stretch, catching a step) and
+  cannot set a threshold. The 51-capture replay results recorded earlier as
+  hand-held are, for the captures of the target, results on turntable
+  motion.
