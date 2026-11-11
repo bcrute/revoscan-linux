@@ -1850,3 +1850,37 @@ settled is not called settled. `TurntableRegistration.settled`, with a test.
   cannot set a threshold. The 51-capture replay results recorded earlier as
   hand-held are, for the captures of the target, results on turntable
   motion.
+- 2026-11-10, dropping the stretch that disagrees (the owner's rule for a
+  refused pass): the mechanism and its lines, **written before it is run**.
+  Today a capture the coherence check refuses is refused whole. The bank
+  shows the fault is often a stretch: four frames of 359, ninety of 975.
+  *Mechanism, run only when the check refuses.* Every frame, not 25 samples,
+  is paired with the frame nearest its pose at each of the next two times
+  the view comes back (the check's own rule: left by 30 degrees, back
+  within 5, inside one piece), and each pair is judged as the check judges
+  it (75% within 1.5 mm). A frame is **vouched for** when it has a passing
+  pair with a frame that is kept. Failing pairs are resolved by removing
+  frames, the one with most failing pairs first (then the larger share of
+  its pairs failing; frames still tied all go), until no failing pair is
+  left. **The stretch** is each removed frame and the frames beside it that
+  nothing vouches for, out to the nearest vouched frame on each side: a
+  frame nobody vouches for, next to one shown wrong, is not kept on trust.
+  The rest is accepted only if it is more than half the frames and the
+  ordinary check on it does not refuse; otherwise the capture stays refused
+  as now. The numbers are the check's own except "two returns" and "more
+  than half"; neither is fitted to a capture.
+  *Lines.* The drift tool is the truth and a frame is right at 1.5 mm or
+  less. (1) `20260906-165225`: frames 239-242 are dropped, no more than 8
+  frames in all, and every kept frame the tool reads is right.
+  (2) `20260904-220515`: every frame the tool read over 1.5 mm is dropped,
+  no more than 182 frames in all (twice the stretch), and every kept frame
+  read is right. (3) No harm: run although nothing refused, on the 14
+  turntable captures of the target that pass and on `target-02` and
+  `target-03`, it would drop no more than 1% of any capture. (4) Bad stays
+  bad or what is kept is right: on the wrong-band poses of `target-02` and
+  on `moved-01`, the capture stays refused, or every kept frame the tool
+  reads is right. (5) The refused captures of unknown objects are reported
+  (share dropped, accepted or not) with no line, since nothing says what is
+  right there. It goes into reconstruct, the window and the export only
+  after (1) to (4) hold, and it is a mechanism shown on turntable motion:
+  what it does for a hand-held pass is Sitting 3's to say.
