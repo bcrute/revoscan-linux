@@ -5553,3 +5553,46 @@ settled is not called settled. `TurntableRegistration.settled`, with a test.
   passed, 48 skipped, none failed.** Job
   `bc58531b1786f52e869ba87209607bf8` (heavy, 35 min 45 s). ruff and
   mypy clean here before it (254 files).
+- 2026-11-12, **same-facing pairs in the turntable refinement: F3
+  met on all six; Stage 2's width and CAD results stand.**
+  `facing/no-harm/` (`facing_registers.py`: each capture registered
+  twice in one process, the test on and off; 18 to 34 min and 2.3
+  to 2.8 GB a capture here, one at a time).
+  | Capture | Frames | A frame's cloud centroid between the two, worst | Median | Centre from the model's, with / without |
+  | --- | --- | --- | --- | --- |
+  | `bed-01` | 1950 | 0.010 mm (frame 1149) | 0.005 | 0.736 / 0.733 mm |
+  | `target-01` | 2300 | 0.019 (471) | 0.012 | 0.277 / 0.269 |
+  | `target-02` | 2300 | 0.021 (1571) | 0.014 | 0.299 / 0.289 |
+  | `target-03` | 2300 | 0.019 (1297) | 0.012 | 0.209 / 0.201 |
+  | `target-04` | 2300 | 0.020 (1447) | 0.015 | 0.338 / 0.328 |
+  | `target-05` | 2300 | 0.017 (1431) | 0.013 | 0.373 / 0.365 |
+  Line: no more than 0.05 mm at the worst frame: **met**, the worst
+  of the six 0.021. No capture is over it, so none is scored again.
+  The forecast was wrong both ways: `bed-01` was to move most (0.02
+  to 0.04) and moved least; the targets were to stay under 0.01 and
+  moved 0.017 to 0.021. On the targets the test moves the centre
+  about 0.01 mm further from the model's, and the solve with it
+  ends on a last step ten times smaller (0.00002 against 0.0002
+  mm), as on `bed-02`. Every run converged. With F1, F2 and F4
+  above, the block's lines are all read.
+- 2026-11-13, `bed-02`'s own export with the same-facing pairs:
+  **refused again, by the same gate at the same figure; the cause
+  is not the centre, and the forecast was wrong.**
+  `bed-02-flipped-export-facing.json`, `.log` (47 min, 3.7 GB peak
+  under the 8 GB cap). The registration is F2's (centre 0.661 mm
+  from the model's, coherent, 99% of revisit points within 1.5
+  mm); the field is 187 blocks, 407,279 vertices; and
+  `surface_unsupported_by_evidence` reads 0.849 of the fused
+  surface within 2.34 mm of a registered point (median 0.80 mm),
+  against 0.852 (median 0.93) before and the 0.900 the policy asks.
+  So moving every wall 1.3 mm changed the median and not the
+  share: about 15% of the fused surface lies where the 64 sampled
+  frames hold no point within 2.34 mm, whichever registration.
+  That is surface the gate's evidence never saw, not surface put
+  down twice. *Next, before anything changes:* where that 15% is.
+  The export is run once more with the gate's own inputs written
+  out (the fused vertices and the evidence sample it is judged
+  against; `surface_evidence` wrapped, nothing else touched), and
+  the unsupported vertices are looked at. Suspects, none shown:
+  the sheet's two faces inside one truncation band; surface from
+  frames between the 64 sampled; what the bed rests on.
