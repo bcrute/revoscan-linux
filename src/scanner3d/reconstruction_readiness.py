@@ -381,7 +381,14 @@ class ReadinessPolicy:
     #: other way round. A stride thins a target without preserving its spacing,
     #: so two clouds lying exactly on each other come out of it a random half
     #: spacing apart and a perfect surface measures as a poor one.
-    surface_sample_points: int = 20000
+    #:
+    #: 200000 since 2026-11-13 (20000 before). The ceiling is what the cell
+    #: doubles above, and a doubled cell is a doubled tolerance; it was sized
+    #: when the truncation grew with the object. The tiled field keeps the
+    #: voxel on any extent, so the surface grows and the cell must not: at a
+    #: 1.35 comparison cell this is about 0.36 square metres of surface before
+    #: the first doubling.
+    surface_sample_points: int = 200000
     #: The comparison cell, as a fraction of the base tolerance.
     surface_cell_fraction: float = 1.0
     #: How many times it may double before the measurement is abandoned. Each
@@ -390,19 +397,34 @@ class ReadinessPolicy:
     surface_max_coarsening: int = 16
     #: How many of the FULL-RESOLUTION frames the volume integrated are sampled
     #: for the surface gate's evidence, taken by uniform stride over the
-    #: sequence so the angular spread of the sweep is preserved. The same
-    #: ceiling and the same reasoning as :attr:`coverage_max_frames`.
-    fusion_sample_frames: int = 64
+    #: sequence so the angular spread of the sweep is preserved.
+    #:
+    #: 256 since 2026-11-13 (64 before, the ceiling of
+    #: :attr:`coverage_max_frames`). Coverage asks whether a cell was seen
+    #: twice; this asks whether the surface lies on what was seen, and a wall
+    #: seen at a slant for a few degrees of a turn was fused from frames a
+    #: 64-frame stride steps over. On the capture that showed it the supported
+    #: share stops rising with the sample here (docs/roadmap.md, Block E).
+    fusion_sample_frames: int = 256
     #: And how many pixels of each of those frames are examined, by uniform
     #: stride over the raster. This is a CANDIDATE count, not a point count: a
     #: candidate that carries no return, or a distance outside the fusion's own
     #: accepted interval, is skipped exactly as the fusion skipped it, so the
     #: points that come out are at most this many and usually far fewer.
-    #: 2048 of 256000 samples is one pixel in 125 - dense enough that a defect
-    #: covering a few percent of a frame lands in it many times over, and small
-    #: enough that the whole sample is bounded at
+    #:
+    #: 19693 of 256000 samples is one pixel in 13, since 2026-11-13 (2048, one
+    #: in 125, before). Two things decide the number. The spacing: the gate
+    #: compares at a cell of one truncation, and one pixel in 125 is a sample
+    #: every 9 to 13 pixels, several cells apart on a surface seen square on,
+    #: so the evidence reached half the cells a large surface occupied and the
+    #: surface was refused for the sample's gaps. One in 13 is about one sample
+    #: to a cell at the working distance. And the pattern: the stride walks the
+    #: raster row after row, so a stride that divides the 640-pixel row (16,
+    #: 32) puts every sample in the same columns - lines, not a lattice - and
+    #: leaves gaps as wide as the stride. 13 does not divide it and its lattice
+    #: is 3.2 by 4.1 pixels. The whole sample stays bounded at
     #: ``fusion_sample_frames * fusion_pixels_per_frame`` points.
-    fusion_pixels_per_frame: int = 2048
+    fusion_pixels_per_frame: int = 19693
 
     def __post_init__(self) -> None:
         for name in (

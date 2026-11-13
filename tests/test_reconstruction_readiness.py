@@ -1688,8 +1688,10 @@ def test_the_fusion_sample_is_bounded_in_frames_and_in_pixels() -> None:
     taking the first N, so the angular spread of the sweep survives the bound.
     """
     frame = raw_frame({index * PIXEL_STRIDE: 20000 for index in range(8)})
-    # The same bytes object 200 times: this is about the count, not the content.
-    frames = [frame] * 200
+    # The same bytes object many times over: this is about the count, not the
+    # content. Four times the ceiling less a few, so the stride is not 1.
+    offered = 4 * DEFAULT_POLICY.fusion_sample_frames - 24
+    frames = [frame] * offered
 
     evidence = fusion_evidence_sample(
         frames,
@@ -1700,16 +1702,102 @@ def test_the_fusion_sample_is_bounded_in_frames_and_in_pixels() -> None:
         max_depth=300.0,
     )
 
-    # A uniform stride, so 200 frames at a ceiling of 64 are sampled every
-    # fourth rather than the first 64 - fewer than the ceiling, and spread over
-    # the whole sweep, which is the property that matters.
-    stride = -(-200 // DEFAULT_POLICY.fusion_sample_frames)
-    sampled = len(range(0, 200, stride))
-    assert evidence.frames_offered == 200
+    # A uniform stride, so the frames are sampled every fourth rather than the
+    # first ceiling's worth - fewer than the ceiling, and spread over the whole
+    # sweep, which is the property that matters.
+    stride = -(-offered // DEFAULT_POLICY.fusion_sample_frames)
+    assert stride == 4
+    sampled = len(range(0, offered, stride))
+    assert evidence.frames_offered == offered
     assert sampled <= DEFAULT_POLICY.fusion_sample_frames
     assert evidence.frames_sampled == sampled
     assert evidence.samples_examined == sampled * DEFAULT_POLICY.fusion_pixels_per_frame
     assert len(evidence.points) == 8 * sampled
+
+
+def _sample_lattice(stride: int) -> tuple[float, float]:
+    """The two shortest independent steps between sampled pixels, in pixels.
+
+    The sampler walks the raster by a fixed stride, row after row, so the
+    pixels it examines are a lattice: (rows down, columns across) is a step
+    between two of them exactly when ``rows * FRAME_WIDTH + columns`` is a
+    multiple of the stride.
+    """
+    steps = sorted(
+        (math.hypot(rows, columns), rows, columns)
+        for rows in range(0, stride + 1)
+        for columns in range(-stride, stride + 1)
+        if (rows, columns) > (0, 0) and (rows * FRAME_WIDTH + columns) % stride == 0
+    )
+    shortest = steps[0]
+    second = next(step for step in steps if step[1] * shortest[2] - step[2] * shortest[1] != 0)
+    return shortest[0], second[0]
+
+
+def test_the_default_pixel_stride_samples_a_lattice_and_not_columns() -> None:
+    """A stride that divides the row puts every sample in the same columns.
+
+    16 and 32 both divide the 640-pixel row, so a budget that works out to
+    either examines the same columns of every row: lines a stride apart with
+    nothing between them, which one frame of a flat plane showed as a third of
+    the plane unsupported (docs/roadmap.md, 2026-11-13). The default must not
+    be such a budget, and its lattice must be about as wide as it is tall.
+    """
+    assert FRAME_WIDTH % PIXEL_STRIDE != 0
+    shortest, second = _sample_lattice(PIXEL_STRIDE)
+    assert second <= 1.5 * shortest
+    # And the helper sees the fault it is here for.
+    columns = _sample_lattice(16)
+    assert columns == (1.0, 16.0)
+
+
+def test_the_default_sample_reaches_every_cell_of_a_plane_seen_square_on() -> None:
+    """One frame of a plane, and the plane's own points: all of it is supported.
+
+    The surface here IS the evidence - every pixel of the frame, deprojected
+    with the sampler's own arithmetic - so any share the gate calls
+    unsupported is the sample's gaps and nothing else. At the working distance
+    and the export's voxel the default sample leaves none. The budget it
+    replaced (64 frames, one pixel in 125, a ceiling of 20000) left over a
+    quarter of this plane unsupported, which is how a sound surface larger
+    than the sample could cover came to be refused; that is asserted too, so
+    this stays a test of the budget and not of the plane.
+    """
+    distance = 170.0
+    code = round(distance / SAMPLE_SCALE)
+    frame = struct.pack("<H", code) * PIXELS_PER_FRAME
+    fx, fy = SAMPLE_INTRINSICS.values["fx"], SAMPLE_INTRINSICS.values["fy"]
+    cx, cy = SAMPLE_INTRINSICS.values["cx"], SAMPLE_INTRINSICS.values["cy"]
+    plane = [
+        ((column - cx) * distance / fx, (row - cy) * distance / fy, distance)
+        for row in range(PIXELS_PER_FRAME // FRAME_WIDTH)
+        for column in range(FRAME_WIDTH)
+    ]
+
+    def supported(policy: ReadinessPolicy) -> float:
+        evidence = fusion_evidence_sample(
+            [frame],
+            [Rigid.identity()],
+            intrinsics=SAMPLE_INTRINSICS,
+            depth_scale=SAMPLE_SCALE,
+            min_depth=60.0,
+            max_depth=300.0,
+            policy=policy,
+        )
+        agreement, _ = surface_evidence(
+            plane, evidence, voxel_size=0.45, truncation=1.35, policy=policy
+        )
+        assert agreement.sample_cell == pytest.approx(1.35)
+        return agreement.surface_supported_fraction
+
+    assert supported(DEFAULT_POLICY) >= 0.99
+    earlier = replace(
+        DEFAULT_POLICY,
+        fusion_sample_frames=64,
+        fusion_pixels_per_frame=2048,
+        surface_sample_points=20000,
+    )
+    assert supported(earlier) < DEFAULT_POLICY.surface_min_supported_fraction
 
 
 def test_the_fusion_sample_refuses_frames_that_do_not_have_poses() -> None:
