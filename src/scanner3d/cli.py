@@ -3430,7 +3430,7 @@ def _cmd_reconstruct(args: argparse.Namespace) -> int:
             result = turntable.as_reconstruction()
             progress(turntable.statement())
         elif in_pieces:
-            from scanner3d.pieces import TurntableFrames, assemble_capture
+            from scanner3d.pieces import DepthImages, TurntableFrames, assemble_capture
 
             registration_record["registration"] = "pieces"
             result = assemble_capture(
@@ -3449,6 +3449,14 @@ def _cmd_reconstruct(args: argparse.Namespace) -> int:
                     raws=raws,
                     depth_scale=depth_scale,
                     times=capture_frame_times(paths, project_path),
+                ),
+                # The last fit of a join reads its points from the images themselves.
+                images=DepthImages(
+                    raws=raws,
+                    depth_scale=depth_scale,
+                    intrinsics=intrinsics,
+                    band=band,
+                    supports=[frame.support for frame in prepared],
                 ),
             )
         else:

@@ -6272,3 +6272,132 @@ settled is not called settled. `TurntableRegistration.settled`, with a test.
   two joins made opposite ways round, on different frames, come
   to one place. The owner's calipers on the floor's thickness
   (asked, not yet answered) are the only outside check in reach.
+- 2026-11-13, **Block J as built, before any of its lines is
+  read.** `scanner3d.pieces`: `_both_ways_fit` (the fit, on
+  arrays), `_join_both_ways` (its use in a join and its record),
+  `_placed_by_its_surfaces` (the same-facing fit, then this one
+  where that was used), `DepthImages` and `_ImagePoints` (each
+  frame's points and normals from its depth image, read once).
+  `assemble(images=...)`; the window, the command line,
+  `tools/headless_export.py` and `tools/join_scans.py` hand it
+  over. The record of a join gains `facing_fit.both_ways`.
+  *Deviations from the mechanism as written,* each before a score:
+  - *The support plane.* Not in the mechanism: where the frames
+    handed over are the frames as captured (the command line, the
+    join tool), each image read is masked by the support plane its
+    cloud was prepared with; the window and the headless export
+    hand over the frames as they are fused, masked already. An
+    image must not hold the table its cloud does not: the table
+    lies elsewhere against the part in every pose. On the bed's
+    captures the plane was removed from 0 of 4250 frames, so the
+    probes' points and these are the same there.
+  - *Which 3000 points.* The probe drew them at random; the
+    product takes `DenseFrame.even`, one from each cell of a grid
+    on the image, as the mechanism said ("spread evenly"), about
+    3000 and not exactly.
+  - *The solve.* The probe solved by least squares about the
+    origin; the product solves about the piece's middle with the
+    turn scaled by its reach and leaves undetermined directions
+    unmoved, as the same-facing fit does. The same normal
+    equations; a sheet alone no longer takes a step along itself.
+  - *A stand-in agent decision:* a fit that raises leaves the
+    same-facing fit's placement and the record says what was
+    raised, as every other fit of the join does (agent; the owner
+    may override).
+  *Smoke, not a line:* the ten new tests of `tests/test_pieces.py`
+  and the four older same-facing tests called directly on this PC,
+  15 s: all pass. On the synthetic tray (a 1 mm floor seen from
+  both sides, four leaning walls both saw) the fit brings a piece
+  0.1 to 0.4 mm off to under 0.05 mm of the truth, pairs a third
+  to two thirds of each side and none of the floor, and is the
+  same placement to 0.005 mm with the sides swapped, also where
+  one side holds surface the other lacks.
+- 2026-11-13, **J1 met.** Fleet job
+  `1a605e62de15292c92d528145e3bd757` (core), T1's fourteen test
+  files: 312 passed in 194 s (T1's 302 and the ten new ones).
+- 2026-11-13, **a preview, not a line: the tool's join made again
+  with Block J's code lies 0.031 mm rms (0.051 worst) from the
+  probe's dense fit.** `tools/join_scans.py` on `bed-01` and
+  `bed-02-flipped` as on 2026-11-12 (325 and 192 frames, the
+  upright scan the anchor): the same-facing fit as before (73,321
+  pairs, moved 1.54 mm RMS), then the fit both ways on the depth
+  images: settled in 10 rounds on 130,917 and 255,241 pairs, moved
+  the piece's surface 0.29 mm RMS (0.53 at most) and 0.25
+  degrees; the join took 128 s in a run of 2 min 44 s (110 s
+  before), peak 1.7 GB. `j2_read.py` on the poses of T2's run
+  (the product's new run was still fusing): the tool's new join
+  against the probe's dense fit 0.031 mm; against the tool's own
+  join before Block J 0.290; against the product's join before
+  Block J 0.210. The probe moved the flipped piece on the upright
+  one from the product's join, with points drawn at random; the
+  tool moved it from its own same-facing fit, 0.28 mm away, with
+  the product's even sample. Two starts, two samples, one place to
+  0.03 mm.
+- 2026-11-13, **J2 met: the product's join of `bed-both` lies 0.010
+  mm rms (0.016 worst) from the tool's and 0.028 mm (0.047 worst)
+  from the probe's dense fit.** Lines 0.10 and 0.05. `bed-both`
+  through `tools/headless_export.py` with Block J's code; the poses
+  read by `j2_read.py` as soon as the join had written them, while
+  the run was still fusing (the placement is final at the join).
+  In the product the same-facing fit took 90,141 pairs (0.135 mm
+  weighted RMS) and moved the piece 1.44 mm RMS and 0.46 degrees;
+  the fit both ways then ran on the depth images, 141,541 and
+  259,088 pairs, and moved its surface 0.16 mm RMS. Before Block J
+  the two joins lay 0.197 mm apart (T2 read 0.20); the product's
+  new placement is 0.207 from its old one and the tool's new one
+  0.290 from its old one. Both moved, to one place. The upright
+  scan's own registration differs between this run and the tool's
+  poses by 0.004 mm rms, the flipped scan's by nothing.
+  *Forecast:* 0.03 to 0.06 from the tool's was wrong on the safe
+  side (0.010); I had taken the tool's distance from the probe
+  (0.031) as the floor, but the tool and the product share the
+  fit and the even sample and differ only in which frames each
+  holds, and the probe differs from both in its sample and start.
+  0.02 to 0.04 from the probe's held (0.028). What this does not
+  show stands as written under J2: one place, not the right
+  place. Evidence: `blockj/j2.{json,log}`, `blockj/tool-join.json`,
+  `blockj/bed-both-poses.json` under
+  `/home/ben/scans/diagnostics/20261113-bed-two-poses/`.
+- 2026-11-13, **J3 met: surfaces both poses saw from the same side
+  lie 0.059 mm apart (median), 0.235 at the 95th percentile.**
+  Lines 0.067 and 0.264 (T2 read 0.062 and 0.254). `facing_measure.py`
+  on the run's poses, 114,150 same-side points, 19.8% of the flipped
+  piece's. The measure's own one-way refit, started from this
+  placement, ends where it ended in T2 (0.058 and 0.241, to the
+  fifth digit) and that is 0.117 mm rms from here (0.201 from T2's
+  placement): the one-way fit's lean, read once more, and it buys
+  nothing on the measure it is fitted on (median 0.001 better, 95th
+  percentile 0.006 worse). The sheet between the two poses reads
+  1.065 mm (0.83 to 1.61, 5th to 95th percentile; T2 1.007, 0.68 to
+  1.60). *Forecast:* 0.058 to 0.062 held for the median; 0.24 to
+  0.26 for the 95th percentile was wrong on the safe side, and so
+  was "not expected to read better than the one-way refit": at the
+  95th percentile it does. Evidence: `blockj/facing-measure.{json,log}`.
+- 2026-11-13, **J5 met: the fit both ways added 12 s to the join;
+  the run peaked at 7.44 GB.** Lines under 6 min and under 9 GB.
+  The join took 1035.6 s (T2: 1024 s), the run 76 min 54 s for
+  4250 frames with other sessions loading this PC, exit 0. The
+  export is ready: 549,299 vertices, 1,053,154 faces
+  (`bed-both/reconstruction-0002`), the surface supported 0.993
+  and the evidence explained 0.900, as T3 (0.993 and 0.898);
+  coherence 0.997 on image-matched revisits. *Forecast:* 3 to 5
+  min was wrong, fifteen times too long: I had scaled the tool's
+  128 s join, most of which is its search and not this fit; the
+  peak held (7.4 GB, the fusion's). Evidence:
+  `blockj/bed-both-export.{json,log}`.
+- 2026-11-13, **J4 met: no harm on `20260930-160546`.** The
+  capture's three pieces through the join with and without its
+  frames handed over (`pieces_with_images.py`, 5 min 31 s, peak
+  1.0 GB): the same-facing fit is unused on both joins for C3's
+  reason ("it was still moving after 30 rounds"), no fit both ways
+  is run or recorded, every pose is the same to the last digit
+  with and without, and the placements are C3's to the last digit.
+  Evidence: `no-harm/pieces-160546-with-images.{json,log}`.
+  **J1 to J5 are met.** Open as before: the fit has only been
+  shown on one part, in one pair of poses, joined two ways; no
+  join of the bed has a truth; the hand-held capture cannot use
+  either fit until its same-facing fit settles (Sitting 3 data).
+- 2026-11-13, **the full suite for Block J: 5727 passed, 48 skipped
+  in 31 min 49 s.** Fleet job `bbfda111febc3b182a40f4808992d34d`
+  (core), the tree J1 to J5 were read on (the 5717 of Blocks E and
+  T and the ten new tests).

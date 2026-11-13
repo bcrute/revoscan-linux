@@ -272,6 +272,9 @@ def test_a_capture_in_pieces_is_joined_as_the_window_joins_it_and_exported(
     assert isinstance(frames, pieces_module.TurntableFrames)
     assert len(frames.raws) == VIEWS and frames.depth_scale > 0.0
     assert frames.times is None or len(frames.times) == VIEWS
+    images = call["images"]
+    assert isinstance(images, pieces_module.DepthImages)
+    assert len(images.raws) == VIEWS and images.supports is None
     # Pose-matched pairs are taken inside a piece: the check is told which frame is whose.
     assert checked == [(1,) * (VIEWS // 2) + (2,) * (VIEWS // 2)]
     assert summary["registration"]["registration"] == "pieces"

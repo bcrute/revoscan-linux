@@ -112,6 +112,9 @@ def test_the_motion_written_is_the_one_the_join_moved_the_second_scan_by(
     options = seen["options"]
     assert isinstance(options, dict)
     assert options["joint_refinement"] is False and options["use_live_joins"] is False
+    # The frames it thinned to go with their clouds as depth images, each with its support.
+    images = options["images"]
+    assert len(images.raws) == 11 and len(images.supports) == 11
     motion = record["motion"]
     assert isinstance(motion, dict)
     for row, expected in zip(motion["rotation"], MOTION.rotation, strict=True):

@@ -1273,6 +1273,249 @@ def test_a_fit_that_would_move_the_piece_further_than_its_halves_were_held_to_is
     assert cast(float, record["moved_surface_rms"]) > 0.9
 
 
+# --- the fit with no way round -------------------------------------------------------------
+
+#: The piece a little off its true placement: where the same-facing fit leaves one.
+NUDGED = rotation_about_axis((0.2, 1.0, 0.4), math.radians(0.05)).compose(
+    Rigid.of(Rigid.identity().rotation, (0.15, -0.1, 0.1))
+)
+
+
+def _two_sides(
+    registered: pieces_module._Registered,
+    assembly: pieces_module._Assembly,
+    clouds: Sequence[Sequence[Point]],
+    start: Rigid,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """The piece's surface under ``start`` and the assembly's, each with its normals."""
+    points, normals = pieces_module._seen_surface(clouds, registered.positions, registered.poses)
+    turn = np.asarray(start.rotation)
+    other_points, other_normals = assembly.seen_surface(clouds)
+    return (
+        points @ turn.T + np.asarray(start.translation),
+        normals @ turn.T,
+        other_points,
+        other_normals,
+    )
+
+
+def test_the_fit_both_ways_recovers_a_small_motion_of_a_sheet_seen_from_both_sides() -> None:
+    registered, assembly, clouds, nudged = _tray(NUDGED)
+    assert 0.1 < _off_the_truth(registered, clouds, nudged) < 0.4
+    points, normals, other_points, other_normals = _two_sides(registered, assembly, clouds, nudged)
+
+    rotation, shift, record = pieces_module._both_ways_fit(
+        points, normals, other_points, other_normals
+    )
+
+    assert record["ended"] == "settled" and record["undetermined_directions"] == 0
+    truth = pieces_module._surface(registered, clouds) @ np.asarray(
+        TRAY_MOVED.inverse().rotation
+    ).T + np.asarray(TRAY_MOVED.inverse().translation)
+    under = pieces_module._surface(registered, clouds) @ np.asarray(nudged.rotation).T
+    under = (under + np.asarray(nudged.translation)) @ rotation.T + shift
+    assert float(np.sqrt(((under - truth) ** 2).sum(axis=1).mean())) < 0.05
+    # The walls pair, both ways; the floor's two faces, a millimetre apart, do not.
+    assert 0.3 < cast(int, record["pairs"]) / len(points) < 0.7
+    assert 0.3 < cast(int, record["pairs_back"]) / len(other_points) < 0.7
+
+
+def test_the_fit_both_ways_finds_one_placement_whichever_side_is_called_moving() -> None:
+    registered, assembly, clouds, nudged = _tray(NUDGED)
+    points, normals, other_points, other_normals = _two_sides(registered, assembly, clouds, nudged)
+
+    rotation, shift, _ = pieces_module._both_ways_fit(points, normals, other_points, other_normals)
+    back_rotation, back_shift, _ = pieces_module._both_ways_fit(
+        other_points, other_normals, points, normals
+    )
+
+    one_way = points @ rotation.T + shift
+    other_way = (points - back_shift) @ back_rotation
+    assert float(np.linalg.norm(one_way - other_way, axis=1).max()) < 0.005
+
+
+def test_the_fit_both_ways_is_one_placement_where_one_side_holds_surface_the_other_lacks() -> None:
+    registered, assembly, clouds, nudged = _tray(NUDGED)
+    # The assembly saw the tray's rim as well; the piece did not. One side holds more.
+    rng = np.random.default_rng(5)
+    rim = np.column_stack(
+        [rng.uniform(49.0, 53.0, 3000), rng.uniform(-30.0, 30.0, 3000), np.full(3000, 24.0)]
+    )
+    camera = np.array([150.0, 0.0, 120.0])
+    clouds = [*clouds, tuple(map(tuple, rim - camera))]
+    assembly.add(3, [8], [Rigid.of(Rigid.identity().rotation, tuple(camera))])
+    points, normals, other_points, other_normals = _two_sides(registered, assembly, clouds, nudged)
+
+    rotation, shift, record = pieces_module._both_ways_fit(
+        points, normals, other_points, other_normals
+    )
+    back_rotation, back_shift, _ = pieces_module._both_ways_fit(
+        other_points, other_normals, points, normals
+    )
+
+    assert record["ended"] == "settled"
+    apart = (points @ rotation.T + shift) - (points - back_shift) @ back_rotation
+    assert float(np.linalg.norm(apart, axis=1).max()) < 0.005
+
+
+class _CloudsAsImages:
+    """Stands in for the depth images' points: the clouds' surface, and what was asked of it."""
+
+    def __init__(self, clouds: Sequence[Sequence[Point]]) -> None:
+        self.clouds = clouds
+        self.asked: list[tuple[int, ...]] = []
+
+    def placed(
+        self, positions: Sequence[int], poses: Sequence[Rigid]
+    ) -> tuple[np.ndarray, np.ndarray]:
+        self.asked.append(tuple(positions))
+        return pieces_module._seen_surface(self.clouds, positions, poses)
+
+
+def test_a_joined_piece_is_fitted_both_ways_on_the_clouds_where_no_images_were_handed_over() -> (
+    None
+):
+    registered, assembly, clouds, nudged = _tray(NUDGED)
+    confirmed = _tray(GLUED)[3]
+
+    placed, record = pieces_module._join_both_ways(
+        registered, registered.positions, confirmed, nudged, assembly, clouds
+    )
+
+    assert record["used"] is True and record["points_from"] == "the registration clouds"
+    assert _off_the_truth(registered, clouds, placed) < 0.05
+    assert cast(float, record["moved_surface_rms"]) == pytest.approx(
+        _off_the_truth(registered, clouds, nudged), abs=0.05
+    )
+    assert cast(float, record["from_confirmed_rms"]) > 0.9
+    assert placed.as_dict() == record["transform"]
+
+
+def test_a_joined_piece_is_fitted_both_ways_on_the_depth_images_points_when_handed_them() -> None:
+    registered, assembly, clouds, nudged = _tray(NUDGED)
+    images = _CloudsAsImages(clouds)
+    assembly.images = cast(pieces_module._ImagePoints, images)
+
+    placed, record = pieces_module._join_both_ways(
+        registered, registered.positions, nudged, nudged, assembly, clouds
+    )
+
+    assert record["used"] is True and record["points_from"] == "the depth images"
+    assert sorted(images.asked) == [(0, 1, 2, 3), (4, 5, 6, 7)]
+    assert _off_the_truth(registered, clouds, placed) < 0.05
+
+
+def test_a_fit_both_ways_that_does_not_end_leaves_the_same_facing_fits_placement(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    registered, assembly, clouds, nudged = _tray(NUDGED)
+    monkeypatch.setattr(pieces_module, "BOTH_WAYS_ROUNDS", 1)
+
+    placed, record = pieces_module._join_both_ways(
+        registered, registered.positions, nudged, nudged, assembly, clouds
+    )
+
+    assert placed is nudged
+    assert record["used"] is False and record["ended"] == "cap"
+    assert "still moving after 1 rounds" in str(record["reason"])
+
+
+def test_a_fit_both_ways_that_would_leave_the_piece_too_far_from_where_it_was_confirmed_is_not_used(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    registered, assembly, clouds, nudged = _tray(NUDGED)
+    confirmed = _tray(GLUED)[3]
+    monkeypatch.setattr(pieces_module, "HALF_SURFACE_RMS_MM", 0.5)
+
+    placed, record = pieces_module._join_both_ways(
+        registered, registered.positions, confirmed, nudged, assembly, clouds
+    )
+
+    assert placed is nudged
+    assert record["used"] is False and record["ended"] == "settled"
+    assert "over the 0.5 mm its halves were held to" in str(record["reason"])
+
+
+def test_a_fit_both_ways_that_raises_leaves_the_same_facing_fits_placement(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    registered, assembly, clouds, nudged = _tray(NUDGED)
+
+    def broken(*_args: object) -> object:
+        raise RuntimeError("no such image")
+
+    monkeypatch.setattr(pieces_module, "_join_both_ways", broken)
+
+    placed, record = pieces_module._try_join_both_ways(
+        registered, registered.positions, nudged, nudged, assembly, clouds
+    )
+
+    assert placed is nudged
+    assert record["used"] is False and "no such image" in str(record["reason"])
+
+
+def test_the_fit_both_ways_runs_after_a_same_facing_fit_that_was_used_and_not_otherwise(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    registered, assembly, clouds, glued = _tray(GLUED)
+    ran: list[Rigid] = []
+    fit = pieces_module._try_join_both_ways
+
+    def watched(*args: object) -> object:
+        ran.append(cast(Rigid, args[3]))
+        return fit(*args)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(pieces_module, "_try_join_both_ways", watched)
+
+    placed, record = pieces_module._placed_by_its_surfaces(
+        registered, registered.positions, glued, assembly, clouds
+    )
+
+    assert record["used"] is True
+    both = cast(dict[str, object], record["both_ways"])
+    assert both["used"] is True and len(ran) == 1
+    # It started where the same-facing fit ended, and ended nearer the truth or as near.
+    assert ran[0].as_dict() == record["transform"]
+    assert _off_the_truth(registered, clouds, placed) < 0.05
+    assert "then fitted both ways on the registration clouds" in pieces_module._facing_words(record)
+
+    monkeypatch.setattr(pieces_module, "FACING_MIN_PAIRS", 10**6)
+    placed, record = pieces_module._placed_by_its_surfaces(
+        registered, registered.positions, glued, assembly, clouds
+    )
+
+    assert placed is glued and record["used"] is False
+    assert "both_ways" not in record and len(ran) == 1
+
+
+def test_a_frames_points_are_read_from_its_depth_image_once_and_face_the_camera() -> None:
+    from scanner3d.metric_correction import calibrated_deprojection
+    from scanner3d.preparation import DepthBand, ensure_depth_band
+
+    intrinsics, depth_scale, _ = calibrated_deprojection()
+    rows, cols = np.mgrid[0:400, 0:640]
+    depth = 170.0 + 0.04 * (cols - 320) + 0.02 * (rows - 200)
+    raw = np.round(depth / depth_scale).astype("<u2").tobytes()
+    images = pieces_module._ImagePoints(
+        pieces_module.DepthImages(
+            raws=[raw],
+            depth_scale=depth_scale,
+            intrinsics=intrinsics,
+            band=ensure_depth_band(DepthBand(near=60.0, far=250.0)),
+        )
+    )
+
+    points, normals = images.frame(0)
+
+    assert 0.6 * pieces_module.IMAGE_POINTS < len(points) < 1.5 * pieces_module.IMAGE_POINTS
+    assert np.all(np.einsum("ij,ij->i", normals, points) < 0.0)
+    assert np.allclose(np.linalg.norm(normals, axis=1), 1.0)
+    assert images.frame(0)[0] is points
+    carried = Rigid.of(Rigid.identity().rotation, (1.0, 2.0, 3.0))
+    placed, facing = images.placed([0], [carried])
+    assert np.allclose(placed, points + np.array([1.0, 2.0, 3.0])) and np.allclose(facing, normals)
+
+
 def _wall_seen_from_both_sides() -> tuple[list[tuple[Point, ...]], list[Rigid], np.ndarray]:
     """Four frames of a wall a millimetre thick, two from each side; each point's true normal."""
     rng = np.random.default_rng(3)

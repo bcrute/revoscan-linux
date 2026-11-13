@@ -36,7 +36,7 @@ if (ROOT / "src").is_dir():
 from scanner3d.compute import AUTO_BACKEND  # noqa: E402
 from scanner3d.geometry import Point, Rigid  # noqa: E402
 from scanner3d.metric_correction import calibrated_deprojection  # noqa: E402
-from scanner3d.pieces import PieceInput, assemble  # noqa: E402
+from scanner3d.pieces import DepthImages, PieceInput, assemble  # noqa: E402
 from scanner3d.pipeline import SweepReconstruction  # noqa: E402
 from scanner3d.preparation import (  # noqa: E402
     RECONSTRUCT_POINTS,
@@ -44,6 +44,7 @@ from scanner3d.preparation import (  # noqa: E402
     ensure_depth_band,
     prepare_frame,
 )
+from scanner3d.support_plane import SupportPlaneResult  # noqa: E402
 
 
 def say(message: str) -> None:
@@ -52,13 +53,17 @@ def say(message: str) -> None:
 
 def read_scan(
     capture: Path, poses_path: Path, stride: int, frames: tuple[int, int] | None, band: DepthBand
-) -> tuple[list[int], list[tuple[Point, ...]], list[Rigid]]:
-    """The scan's frames taken every ``stride``: their indices, prepared clouds and poses."""
+) -> tuple[
+    list[int], list[tuple[Point, ...]], list[Rigid], list[bytes], list[SupportPlaneResult | None]
+]:
+    """The scan's frames taken every ``stride``: indices, clouds, poses, bytes and supports."""
     intrinsics, depth_scale, _ = calibrated_deprojection()
     records = json.loads(poses_path.read_text(encoding="utf-8"))
     indices: list[int] = []
     clouds: list[tuple[Point, ...]] = []
     poses: list[Rigid] = []
+    raws: list[bytes] = []
+    supports: list[SupportPlaneResult | None] = []
     for record in records:
         index = int(record["frame"])
         if frames is not None and not frames[0] <= index <= frames[1]:
@@ -66,15 +71,17 @@ def read_scan(
         if (index - (frames[0] if frames is not None else 0)) % stride:
             continue
         raw = (capture / Path(record["path"]).name).read_bytes()
-        cloud = prepare_frame(
+        prepared = prepare_frame(
             raw,
             target_points=RECONSTRUCT_POINTS,
             depth_band=band,
             intrinsics=intrinsics,
             depth_scale=depth_scale,
-        ).points
+        )
         indices.append(index)
-        clouds.append(tuple(cloud))
+        clouds.append(tuple(prepared.points))
+        raws.append(raw)
+        supports.append(prepared.support)
         poses.append(
             Rigid.of(
                 tuple(tuple(float(v) for v in row) for row in record["rotation"]),  # type: ignore[arg-type]
@@ -82,7 +89,7 @@ def read_scan(
                 repair_roundoff=True,
             )
         )
-    return indices, clouds, poses
+    return indices, clouds, poses, raws, supports
 
 
 def as_given(poses: list[Rigid]) -> SweepReconstruction:
@@ -116,6 +123,7 @@ def main(argv: list[str] | None = None) -> int:
 
     began = time.time()
     band = ensure_depth_band(DepthBand(near=args.depth_band[0], far=args.depth_band[1]))
+    intrinsics, depth_scale, _ = calibrated_deprojection()
     record: dict[str, object] = {
         "kind": "scan-join",
         "anchor": str(args.anchor),
@@ -140,7 +148,16 @@ def main(argv: list[str] | None = None) -> int:
     except (OSError, ValueError, KeyError) as exc:
         record["unusable"] = f"{type(exc).__name__}: {exc}"
         return finish(2)
-    (a_index, a_clouds, a_poses), (b_index, b_clouds, b_poses) = scans
+    (
+        (a_index, a_clouds, a_poses, a_raws, a_supports),
+        (
+            b_index,
+            b_clouds,
+            b_poses,
+            b_raws,
+            b_supports,
+        ),
+    ) = scans
     record["anchor_frames_used"] = len(a_index)
     record["other_frames_used"] = len(b_index)
     if len(a_index) <= len(b_index):
@@ -172,6 +189,13 @@ def main(argv: list[str] | None = None) -> int:
         use_live_joins=False,
         on_progress=say,
         register=register,
+        images=DepthImages(
+            raws=a_raws + b_raws,
+            depth_scale=depth_scale,
+            intrinsics=intrinsics,
+            band=band,
+            supports=a_supports + b_supports,
+        ),
     )
     record["pieces"] = list(result.pieces)
     placed = dict(zip(result.positions, result.poses, strict=True))

@@ -24,7 +24,13 @@ from scanner3d.capture_sequence import FRAME_TEMPLATE, CaptureSequence, publish_
 from scanner3d.cli import DEPTH_SCALE_METRES, main
 from scanner3d.geometry import Point, Rigid, rotation_about_axis
 from scanner3d.joint_refinement import skipped
-from scanner3d.pieces import ANCHOR, LEFT_OUT, PIECE_LEFT_OUT_TYPE, TurntableFrames
+from scanner3d.pieces import (
+    ANCHOR,
+    LEFT_OUT,
+    PIECE_LEFT_OUT_TYPE,
+    DepthImages,
+    TurntableFrames,
+)
 from scanner3d.pipeline import DroppedFrame, SweepReconstruction
 from scanner3d.simulate import FACTORY_INTRINSICS, Sphere, render
 
@@ -138,6 +144,12 @@ def test_a_capture_in_pieces_is_joined_piece_by_piece_and_each_piece_is_reported
     assert isinstance(frames, TurntableFrames)
     assert len(frames.raws) == _ROOT_FRAMES + _PIECE_FRAMES
     assert frames.times is None or len(frames.times) == len(frames.raws)
+    # The last fit of a join reads the depth images: the frames as captured, and the
+    # support plane each cloud was prepared with, so that an image holds what its cloud does.
+    images = call["images"]
+    assert isinstance(images, DepthImages)
+    assert len(images.raws) == _ROOT_FRAMES + _PIECE_FRAMES
+    assert images.supports is not None and len(images.supports) == len(images.raws)
     assert "scanned in 2 pieces (0 with a join recorded during the capture)" in out.out
     assert "registering piece by piece" in out.err
     assert "PIECES (2):" in out.out
@@ -153,6 +165,8 @@ def test_no_turntable_keeps_every_piece_frame_by_frame(
     assert main(["reconstruct", str(frames_dir), "--no-turntable"]) == 0
 
     assert [call["turntable"] for call in calls] == [None]
+    # The depth images are not the turntable model's: the join still has them.
+    assert isinstance(calls[0]["images"], DepthImages)
 
 
 def test_ignore_live_joins_reaches_the_assembly(

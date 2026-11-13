@@ -50,7 +50,7 @@ from scanner3d.capture_sequence import (
     read_tracking_loss,
 )
 from scanner3d.geometry import rotation_about_axis
-from scanner3d.pieces import TurntableFrames
+from scanner3d.pieces import DepthImages, TurntableFrames
 from scanner3d.relocalize import (
     MAX_ATTEMPTS,
     MAX_TENTATIVE_FRAMES,
@@ -497,3 +497,6 @@ def test_the_window_reconstruct_never_offers_a_capture_in_pieces_to_the_turntabl
     assert len(frames.raws) == call["clouds"]
     assert frames.times is None or len(frames.times) == call["clouds"]
     assert frames.depth_scale > 0.0
+    # And the frames as they are fused, as depth images, for the last fit of a join.
+    images = cast(DepthImages, call["images"])
+    assert len(images.raws) == call["clouds"] and images.supports is None

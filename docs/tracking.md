@@ -651,6 +651,41 @@ joining; it moves no placement). Evidence:
 `/home/ben/scans/diagnostics/20261112-truck-bed-flip/facing/`; lines and runs
 in docs/roadmap.md (C1 to C3, P1 to P3).
 
+### The last fit has no way round (since 2026-11-13)
+
+The same-facing fit above is point-to-plane one way: the piece's points
+against the assembly's normals. Any fit made one way leans by which side is
+held still. On the bed, swapping the two scans' roles moved the answer 0.08 to
+0.18 mm RMS at the piece's surface, and the registration clouds it reads
+(2,200 points a frame, many beside edges) moved it another 0.10 mm from what
+the depth images' own points give; other frames of the same scans moved it
+0.02 to 0.05. That, not a fit stopping short, was why the product's join of a
+two-pose capture and the tool's join of the same two scans lay 0.20 mm apart.
+
+So where the same-facing fit was used, and only there, `_both_ways_fit` fits
+once more with no direction. Each round pairs the piece's points with the
+assembly (the residual along the assembly's normals) and the assembly's points
+with the piece (along the piece's normals), same-facing pairs only, the first
+of 16 neighbours within 1.5 mm; each set keeps its nearest 0.9 and carries the
+same total weight; one motion is solved from both, about the piece's middle,
+to a step under 0.001 mm or 30 rounds. Its points are read from the depth
+images where the caller hands them over (`DepthImages`: about 3,000 a frame,
+spread evenly over the image, normals from the image itself), which the
+command line, the window, `tools/headless_export.py` and `tools/join_scans.py`
+all do; without them it reads the registration clouds. A fit that did not
+settle, that would leave the piece further than 2.0 mm RMS from where it was
+confirmed, or that raised leaves the same-facing fit's placement, and the
+record (`both_ways` under `facing_fit`) says why.
+
+| Measured 2026-11-13, the bed in two poses | Result |
+| --- | --- |
+| The product's join (`bed-both`, one paused capture) against the tool's (`bed-01` and `bed-02-flipped`, other frames) | 0.010 mm RMS at the piece's surface (0.20 before) |
+| Either against a dense fit made separately, from another start with another sample | 0.028 and 0.031 mm RMS |
+| The fit's roles swapped | 0.0002 mm RMS |
+
+What it does not show: that the place is right. The bed has no CAD, and two
+joins agreeing shows one place, not the true one.
+
 ### Two scans of one object (`tools/join_scans.py`)
 
 A part scanned once on the turntable, then turned over and scanned again: each

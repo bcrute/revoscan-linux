@@ -110,6 +110,23 @@ for such a piece, and nothing changes for one registered frame by frame.
   copies need not hold them; it is then not consulted, the piece is searched
   for, and the record says so.
 
+A join has no way round
+-----------------------
+The fit a confirmed piece is placed by (:func:`_facing_fit`) pairs the piece's
+points with the assembly's and measures along the assembly's normals: it
+treats one side as the surface and the other as points. On the truck bed in
+two poses (2026-11-13) that fit, and every other one made one way round, came
+to rest 0.08 to 0.18 mm elsewhere when the two sides changed roles, and
+another 0.10 mm apart by whether it was given the registration clouds, which
+keep points beside edges, or points of the depth images that have a clean
+neighbourhood. On other frames of the same two turns each fit moved 0.02 to
+0.05 mm. So the last fit of a join (:func:`_both_ways_fit`) pairs each side's
+points with the other and measures along the other's normals, both sets of
+pairs in one solve, and has no way round; and where the caller hands over the
+capture's frames (:class:`DepthImages`) its points are the depth images' own.
+It starts where the same-facing fit ended and runs only where that fit was
+used.
+
 What this does not do
 ---------------------
 It does not estimate a pose for anything the evidence does not place, relax a
@@ -157,7 +174,10 @@ if TYPE_CHECKING:
     from numpy.typing import NDArray
 
     from scanner3d.feature_search import FeatureCloud
+    from scanner3d.intrinsics import IntrinsicsRecord
     from scanner3d.joint_refinement import JointRefinement
+    from scanner3d.preparation import DepthBand
+    from scanner3d.support_plane import SupportPlaneResult
 
 SCHEMA_VERSION: Final = 1
 #: The segment points an offline search aligns: three times the live budget.
@@ -214,6 +234,15 @@ FACING_MIN_PAIRS: Final = 2000
 FACING_HUBER: Final = 1.5
 #: Directions of the normal matrix under this share of its largest eigenvalue take no step.
 FACING_UNDETERMINED: Final = 1e-8
+#: The fit with no way round (:func:`_both_ways_fit`), as it was probed 2026-11-13: a pair
+#: is the first same-facing one of so many neighbours within so many mm, and each of the
+#: two sets of pairs keeps this share of itself, the nearest by residual.
+BOTH_WAYS_GATE_MM: Final = 1.5
+BOTH_WAYS_NEIGHBOURS: Final = 16
+BOTH_WAYS_KEPT: Final = 0.9
+BOTH_WAYS_ROUNDS: Final = 30
+#: How many points of a depth image that fit is given, spread evenly over the image.
+IMAGE_POINTS: Final = 3000
 #: Why a frame of a left-out piece has no pose, in the dropped-frame record.
 PIECE_LEFT_OUT_TYPE: Final = "piece_not_joined"
 
@@ -258,6 +287,88 @@ class TurntableFrames:
     raws: Sequence[bytes]
     depth_scale: float
     times: Sequence[float] | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class DepthImages:
+    """The capture's frames as depth images, for the last fit of a join.
+
+    In sequence order, as the clouds are: the frames' bytes, the depth scale
+    and intrinsics they are deprojected with, and the band the clouds were
+    cut to. :func:`_both_ways_fit` then takes its points from the images
+    themselves (:func:`scanner3d.dense_fit.dense_frame`): a pixel is kept only
+    where its whole window is in the band and steps nowhere in depth, and its
+    normal is its own image's.
+
+    ``supports`` are the support planes the clouds were prepared with, one per
+    frame, where ``raws`` are the frames as captured: what a cloud does not
+    hold - the table the part stands on, which lies elsewhere against the part
+    in every pose - an image must not hold either, so each frame read is
+    masked by its own (:func:`scanner3d.preparation.mask_support_band`). None
+    where ``raws`` are already the frames as they are fused.
+    """
+
+    raws: Sequence[bytes]
+    depth_scale: float
+    intrinsics: IntrinsicsRecord
+    band: DepthBand
+    supports: Sequence[SupportPlaneResult | None] | None = None
+
+
+class _ImagePoints:
+    """Each frame's points and normals from its depth image, read once, in the camera's frame."""
+
+    def __init__(self, images: DepthImages) -> None:
+        self.images = images
+        self._frames: dict[int, tuple[NDArray[np.float64], NDArray[np.float64]]] = {}
+
+    def frame(self, position: int) -> tuple[NDArray[np.float64], NDArray[np.float64]]:
+        held = self._frames.get(position)
+        if held is None:
+            import numpy as np
+
+            from scanner3d import dense_fit
+
+            images = self.images
+            raw = images.raws[position]
+            if images.supports is not None:
+                from scanner3d.preparation import mask_support_band
+
+                raw = mask_support_band(
+                    raw,
+                    images.supports[position],
+                    intrinsics=images.intrinsics,
+                    depth_scale=images.depth_scale,
+                ).raw
+            dense = dense_fit.dense_frame(
+                dense_fit.depth_image(raw, images.depth_scale),
+                images.intrinsics,
+                images.band,
+            )
+            pick = dense.even(IMAGE_POINTS)
+            held = (
+                np.ascontiguousarray(dense.points[pick], dtype=np.float64),
+                np.ascontiguousarray(dense.normals[pick], dtype=np.float64),
+            )
+            self._frames[position] = held
+        return held
+
+    def placed(
+        self, positions: Sequence[int], poses: Sequence[Rigid]
+    ) -> tuple[NDArray[np.float64], NDArray[np.float64]]:
+        """These frames' points and normals, each carried by its pose."""
+        import numpy as np
+
+        points: list[NDArray[np.float64]] = []
+        normals: list[NDArray[np.float64]] = []
+        for position, pose in zip(positions, poses, strict=True):
+            own, facing = self.frame(position)
+            rotation = np.asarray(pose.rotation, dtype=np.float64)
+            points.append(own @ rotation.T + np.asarray(pose.translation, dtype=np.float64))
+            normals.append(facing @ rotation.T)
+        if not points:
+            return np.zeros((0, 3)), np.zeros((0, 3))
+        return np.concatenate(points), np.concatenate(normals)
 
 
 class _ProgressRaised(BaseException):
@@ -479,11 +590,14 @@ class _Assembly:
     #: True once a member is the thinned copy of a piece: the assembly then
     #: does not hold every placed frame of its members.
     thinned: bool = False
+    #: The capture's depth images, where the caller handed them over.
+    images: _ImagePoints | None = None
     _reference: tuple[Point, ...] | None = None
     _every: tuple[Point, ...] | None = None
     _model: object = None
     _grid: object = None
     _seen: object = None
+    _imaged: object = None
 
     def add(
         self,
@@ -500,6 +614,7 @@ class _Assembly:
         self.thinned = self.thinned or thinned
         self.version += 1
         self._reference = self._every = self._model = self._grid = self._seen = None
+        self._imaged = None
 
     def every_point(self, clouds: Sequence[Sequence[Point]]) -> tuple[Point, ...]:
         """Every point of every placed frame, in assembly coordinates: what a refinement fits."""
@@ -542,6 +657,15 @@ class _Assembly:
             order = sorted(self.poses)
             self._seen = _seen_surface(clouds, order, [self.poses[p] for p in order])
         return self._seen  # type: ignore[return-value]
+
+    def image_surface(self) -> tuple[NDArray[np.float64], NDArray[np.float64]]:
+        """Every placed frame's points from its depth image, and their normals."""
+        if self.images is None:
+            raise ValueError("the join was not handed the capture's depth images")
+        if self._imaged is None:
+            order = sorted(self.poses)
+            self._imaged = self.images.placed(order, [self.poses[p] for p in order])
+        return self._imaged  # type: ignore[return-value]
 
     def overlap(
         self, clouds: Sequence[Sequence[Point]], cloud: Sequence[Point], pose: Rigid
@@ -1179,10 +1303,274 @@ def _try_facing_fit(
         return confirmed, {"used": False, "reason": _failure("facing fit", exc)}
 
 
+def _same_facing_partners(
+    tree: object,
+    surface_normals: NDArray[np.float64],
+    points: NDArray[np.float64],
+    normals: NDArray[np.float64],
+) -> tuple[NDArray[np.bool_], NDArray[np.intp]]:
+    """Which points have a same-facing partner within the gate, and which partner each has."""
+    import numpy as np
+
+    has = np.zeros(len(points), dtype=bool)
+    partner = np.zeros(len(points), dtype=np.intp)
+    neighbours = min(BOTH_WAYS_NEIGHBOURS, len(surface_normals))
+    for start in range(0, len(points), 200_000):
+        block = slice(start, start + 200_000)
+        distance, index = tree.query(  # type: ignore[attr-defined]
+            points[block], k=neighbours, distance_upper_bound=BOTH_WAYS_GATE_MM, workers=-1
+        )
+        distance = distance.reshape(len(points[block]), -1)
+        index = index.reshape(len(points[block]), -1)
+        found = np.isfinite(distance)
+        safe = np.where(found, index, 0)
+        facing = found & (
+            np.einsum("nkj,nj->nk", surface_normals[safe], normals[block]) > FACING_COSINE
+        )
+        has[block] = facing.any(axis=1)
+        partner[block] = safe[np.arange(len(safe)), facing.argmax(axis=1)]
+    return has, partner
+
+
+def _both_ways_fit(
+    points: NDArray[np.float64],
+    normals: NDArray[np.float64],
+    other_points: NDArray[np.float64],
+    other_normals: NDArray[np.float64],
+) -> tuple[NDArray[np.float64], NDArray[np.float64], dict[str, object]]:
+    """The small motion of ``points`` that fits two surfaces to each other, neither one fixed.
+
+    Each round the moving side's points are paired with the other side and
+    their distance taken along the other side's normals, and the other side's
+    points are paired with the moving side and theirs taken along the moving
+    side's normals: same-facing pairs only (:data:`FACING_COSINE`), the first
+    such of :data:`BOTH_WAYS_NEIGHBOURS` neighbours within
+    :data:`BOTH_WAYS_GATE_MM`. Each set of pairs keeps the
+    :data:`BOTH_WAYS_KEPT` of itself with the smallest distances and weighs
+    as much as the other, and one motion is solved on both. Which side is
+    called moving then changes the arithmetic and not the answer: the two
+    sets of pairs change places and the motion is the inverse.
+
+    A fit made one way round leans (the module docstring, "A join has no way
+    round"). Returns the rotation and the shift, which carry ``points`` and
+    ``normals`` from where they were given, and what happened: ``ended`` is
+    "settled" where a round moved no point more than
+    :data:`FACING_SETTLED_MM`.
+    """
+    import numpy as np
+    from scipy.spatial import cKDTree
+
+    other_tree = cKDTree(other_points)
+    own_tree = cKDTree(points)
+    rotation = np.eye(3)
+    shift = np.zeros(3)
+    middle = points.mean(axis=0)
+    reach = max(float(np.sqrt(((points - middle) ** 2).sum(axis=1).max())), 1e-9)
+    record: dict[str, object] = {"points": len(points), "other_points": len(other_points)}
+    ended = "cap"
+    rounds = 0
+    step_mm = math.nan
+    held = 0
+    counts = (0, 0)
+    spread = (math.nan, math.nan)
+    while rounds < BOTH_WAYS_ROUNDS:
+        rounds += 1
+        moved = points @ rotation.T + shift
+        turned = normals @ rotation.T
+        centre = middle @ rotation.T + shift
+        # The moving side's points on the other side, along the other side's normals.
+        has, partner = _same_facing_partners(other_tree, other_normals, moved, turned)
+        here = moved[has]
+        along = other_normals[partner[has]]
+        first = np.einsum("ij,ij->i", here - other_points[partner[has]], along)
+        first_rows = np.concatenate([np.cross(here - centre, along) / reach, along], axis=1)
+        # The other side's points on the moving side, along its normals: the pairs are
+        # found where the moving side was given, the distances taken where it is now.
+        has, partner = _same_facing_partners(
+            own_tree, normals, (other_points - shift) @ rotation, other_normals @ rotation
+        )
+        there = other_points[has]
+        along = turned[partner[has]]
+        second = np.einsum("ij,ij->i", moved[partner[has]] - there, along)
+        second_rows = np.concatenate([np.cross(there - centre, along) / reach, along], axis=1)
+        counts = (len(first), len(second))
+        if min(counts) < FACING_MIN_PAIRS:
+            ended = "too few pairs"
+            break
+        matrix = np.zeros((6, 6))
+        vector = np.zeros(6)
+        spreads: list[float] = []
+        for residual, jacobian in ((first, first_rows), (second, second_rows)):
+            size = np.abs(residual)
+            keep = size <= np.quantile(size, BOTH_WAYS_KEPT)
+            kept = jacobian[keep]
+            matrix += kept.T @ kept / len(kept)
+            vector += kept.T @ residual[keep] / len(kept)
+            spreads.append(float(np.sqrt(np.mean(residual[keep] ** 2))))
+        spread = (spreads[0], spreads[1])
+        values, vectors = np.linalg.eigh(matrix)
+        determined = values > FACING_UNDETERMINED * values.max()
+        held = int((~determined).sum())
+        update = vectors[:, determined] @ (
+            (vectors[:, determined].T @ -vector) / values[determined]
+        )
+        if not np.all(np.isfinite(update)):
+            ended = "not finite"
+            break
+        change, carried = _small_motion(update[:3] / reach, update[3:], centre)
+        shift = change @ shift + carried
+        rotation = change @ rotation
+        step_mm = float(np.linalg.norm(update[:3]) + np.linalg.norm(update[3:]))
+        if step_mm < FACING_SETTLED_MM:
+            ended = "settled"
+            break
+    record.update(
+        ended=ended,
+        rounds=rounds,
+        pairs=counts[0],
+        pairs_back=counts[1],
+        kept_rms=spread[0],
+        kept_rms_back=spread[1],
+        last_step_mm=step_mm,
+        undetermined_directions=held,
+    )
+    return rotation, shift, record
+
+
+def _join_both_ways(
+    registered: _Registered,
+    frames: Sequence[int],
+    confirmed: Rigid,
+    fitted: Rigid,
+    assembly: _Assembly,
+    clouds: Sequence[Sequence[Point]],
+) -> tuple[Rigid, dict[str, object]]:
+    """``fitted``, the same-facing fit's placement, fitted once more with no way round.
+
+    :func:`_both_ways_fit` between the piece's frames that land and the
+    assembly, on the depth images' own points where the join was handed them
+    (:class:`DepthImages`) and on the registration clouds where it was not.
+    Used on the terms the same-facing fit is: it ended on its own and left the
+    piece's surface within :data:`HALF_SURFACE_RMS_MM` of where it was
+    confirmed. Otherwise ``fitted`` stands and the record says why.
+    """
+    import numpy as np
+
+    record: dict[str, object] = {"used": False, "frames": len(frames)}
+    poses = [registered.pose_at(position) for position in frames]
+    if assembly.images is not None:
+        record["points_from"] = "the depth images"
+        other_points, other_normals = assembly.image_surface()
+        points, normals = assembly.images.placed(frames, poses)  # type: ignore[arg-type]
+    else:
+        record["points_from"] = "the registration clouds"
+        other_points, other_normals = assembly.seen_surface(clouds)
+        points, normals = _seen_surface(clouds, frames, poses)  # type: ignore[arg-type]
+    if len(points) < FACING_MIN_PAIRS or len(other_points) < FACING_MIN_PAIRS:
+        record.update(points=len(points), other_points=len(other_points))
+        record["reason"] = f"fewer than {FACING_MIN_PAIRS} points to pair"
+        return fitted, record
+    began = np.asarray(fitted.rotation, dtype=np.float64)
+    rotation, shift, fit = _both_ways_fit(
+        points @ began.T + np.asarray(fitted.translation, dtype=np.float64),
+        normals @ began.T,
+        other_points,
+        other_normals,
+    )
+    record.update(fit)
+    if fit["ended"] != "settled":
+        record["reason"] = {
+            "cap": f"it was still moving after {BOTH_WAYS_ROUNDS} rounds",
+            "too few pairs": (
+                f"only {fit['pairs']} and {fit['pairs_back']} pairs face the same way, "
+                f"under {FACING_MIN_PAIRS} one way or the other"
+            ),
+            "not finite": "a step was not finite",
+        }[cast(str, fit["ended"])]
+        return fitted, record
+    both = Rigid.of(
+        tuple(tuple(float(v) for v in row) for row in rotation),  # type: ignore[arg-type]
+        tuple(float(v) for v in shift),  # type: ignore[arg-type]
+        repair_roundoff=True,
+    ).compose(fitted)
+    from_confirmed, _ = _surface_motion(points, confirmed, both)
+    moved, largest = _surface_motion(points, fitted, both)
+    record.update(
+        moved_surface_rms=moved,
+        moved_surface_largest=largest,
+        moved_rotation_degrees=math.degrees(fitted.inverse().compose(both).rotation_angle),
+        from_confirmed_rms=from_confirmed,
+        transform=both.as_dict(),
+    )
+    if from_confirmed > HALF_SURFACE_RMS_MM:
+        record["reason"] = (
+            f"it would leave the piece's surface {from_confirmed:.2f} mm RMS from where it was "
+            f"confirmed, over the {HALF_SURFACE_RMS_MM:g} mm its halves were held to"
+        )
+        return fitted, record
+    record["used"] = True
+    return both, record
+
+
+def _try_join_both_ways(
+    registered: _Registered,
+    frames: Sequence[int],
+    confirmed: Rigid,
+    fitted: Rigid,
+    assembly: _Assembly,
+    clouds: Sequence[Sequence[Point]],
+) -> tuple[Rigid, Mapping[str, object]]:
+    """:func:`_join_both_ways`, where a fit that raises leaves the same-facing fit's placement."""
+    try:
+        return _join_both_ways(registered, frames, confirmed, fitted, assembly, clouds)
+    except Exception as exc:
+        return fitted, {"used": False, "reason": _failure("fit both ways", exc)}
+
+
+def _placed_by_its_surfaces(
+    registered: _Registered,
+    frames: Sequence[int],
+    confirmed: Rigid,
+    assembly: _Assembly,
+    clouds: Sequence[Sequence[Point]],
+) -> tuple[Rigid, Mapping[str, object]]:
+    """Where a confirmed piece is joined: the two fits on same-facing surfaces, in their order.
+
+    The same-facing fit brings the piece from where nearest points left it,
+    a millimetre and more away on a sheet seen from both sides, to within a
+    few tenths; the fit with no way round was probed from there and starts
+    there. Where the first was not used the second is not run, and the piece
+    stays where it was confirmed.
+    """
+    placed, facing = _try_facing_fit(registered, frames, confirmed, assembly, clouds)
+    if not facing.get("used"):
+        return placed, facing
+    placed, both = _try_join_both_ways(registered, frames, confirmed, placed, assembly, clouds)
+    return placed, {**facing, "both_ways": both}
+
+
+def _both_ways_words(both: Mapping[str, object]) -> str:
+    """What the fit with no way round did to the same-facing fit's placement, in a clause."""
+    if not both.get("used"):
+        return f"the fit both ways was not used ({both.get('reason')})"
+    return (
+        f"then fitted both ways on {both.get('points_from')}: "
+        f"{int(cast(int, both['pairs']))} and {int(cast(int, both['pairs_back']))} pairs, "
+        f"which moved its surface {float(cast(float, both['moved_surface_rms'])):.2f} mm RMS"
+    )
+
+
 def _facing_words(facing: Mapping[str, object]) -> str:
     """What the same-facing fit did to a confirmed placement, in a line."""
     if not facing.get("used"):
         return f"placed as confirmed; the same-facing fit was not used ({facing.get('reason')})"
+    both = facing.get("both_ways")
+    return _same_facing_words(facing) + (
+        f"; {_both_ways_words(cast('Mapping[str, object]', both))}" if both else ""
+    )
+
+
+def _same_facing_words(facing: Mapping[str, object]) -> str:
     return (
         f"placed by the surfaces both saw from the same side: "
         f"{int(cast(int, facing['pairs']))} pairs, "
@@ -1221,7 +1609,9 @@ def _confirm(
 
     A piece that is confirmed is then placed by the surfaces it and the
     assembly saw from the same side (:func:`_facing_fit`), or left where it was
-    confirmed; either way the record says which.
+    confirmed; and where that fit was used, once more by a fit that takes
+    neither side as the fixed one (:func:`_join_both_ways`). The record says
+    which of them placed it.
     """
     first, _ = _landing(registered, initial, assembly, clouds)
     needed = 2 * MIN_HALF_FRAMES
@@ -1337,7 +1727,7 @@ def _confirm(
     used: Rigid | None = None
     facing: Mapping[str, object] | None = None
     if confirmed:
-        used, facing = _try_facing_fit(registered, landing, placement, assembly, clouds)
+        used, facing = _placed_by_its_surfaces(registered, landing, placement, assembly, clouds)
     return _Confirmation(
         confirmed,
         reason,
@@ -1780,9 +2170,10 @@ def _grow(
     backend: str,
     use_live_joins: bool,
     report: Callable[[str], None],
+    images: _ImagePoints | None = None,
 ) -> tuple[_Assembly, dict[int, PieceOutcome]]:
     """Join pieces to the assembly grown from ``seed``, best first, until none will."""
-    assembly = _Assembly()
+    assembly = _Assembly(images=images)
     assembly.add(seed.piece.number, seed.positions, seed.poses, thinned=seed.thinned)
     outcomes: dict[int, PieceOutcome] = {
         seed.piece.number: PieceOutcome(
@@ -1874,12 +2265,15 @@ def assemble(
     on_progress: Progress = None,
     register: Register | None = None,
     turntable: TurntableFrames | None = None,
+    images: DepthImages | None = None,
 ) -> SweepReconstruction:
     """Register each piece on its own, join them by evidence, and refine the whole together.
 
     ``turntable`` hands over what the turntable model needs for every frame;
     with it each piece is tried as a turn of the turntable first (the module
     docstring, "A part scanned on the turntable in more than one pose").
+    ``images`` hands over the frames as depth images; with them the last fit
+    of a join takes its points from the images ("A join has no way round").
 
     ``clouds`` are every frame of the capture in sequence order and
     ``frame_indices`` their global indices, which is what recorded joins name.
@@ -1958,6 +2352,7 @@ def assemble(
         """Every placed frame of the assembly's pieces, whatever copy they were joined on."""
         return sum(len(whole[number].positions) for number in grown.members)
 
+    image_points = None if images is None else _ImagePoints(images)
     seed, *candidates = views(registered[0], registered[1:])
     assembly, joined = _grow(
         seed,
@@ -1967,6 +2362,7 @@ def assemble(
         backend=backend,
         use_live_joins=use_live_joins,
         report=report,
+        images=image_points,
     )
     left = [r for r in registered[1:] if joined[r.piece.number].status == LEFT_OUT]
     # The largest joined assembly is the one exported. The pieces left out of
@@ -1983,6 +2379,7 @@ def assemble(
             backend=backend,
             use_live_joins=use_live_joins,
             report=report,
+            images=image_points,
         )
         if frames_in(other) > frames_in(assembly):
             for number in assembly.members:

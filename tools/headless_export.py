@@ -167,7 +167,7 @@ def main(argv: list[str] | None = None) -> int:
             say(turntable.statement())
             summary["registration"] = turntable.as_dict()
         elif in_pieces:
-            from scanner3d.pieces import TurntableFrames, assemble_capture
+            from scanner3d.pieces import DepthImages, TurntableFrames, assemble_capture
 
             result = assemble_capture(
                 sequence,
@@ -179,6 +179,12 @@ def main(argv: list[str] | None = None) -> int:
                     raws=raw_frames,
                     depth_scale=depth_scale,
                     times=capture_frame_times(paths, project_path),
+                ),
+                images=DepthImages(
+                    raws=raw_frames,
+                    depth_scale=depth_scale,
+                    intrinsics=intrinsics,
+                    band=band,
                 ),
             )
             for piece in result.pieces:

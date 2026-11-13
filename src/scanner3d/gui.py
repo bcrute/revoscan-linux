@@ -8450,7 +8450,7 @@ class ScannerWindow(QMainWindow):
                 result = turntable.as_reconstruction()
                 report_progress(turntable.statement())
             elif in_pieces:
-                from scanner3d.pieces import TurntableFrames, assemble_capture
+                from scanner3d.pieces import DepthImages, TurntableFrames, assemble_capture
 
                 registration_record["registration"] = "pieces"
                 result = assemble_capture(
@@ -8463,6 +8463,13 @@ class ScannerWindow(QMainWindow):
                         raws=raw_frames,
                         depth_scale=depth_scale,
                         times=capture_frame_times(paths, project_path),
+                    ),
+                    # The frames as they are fused: the support band is masked out already.
+                    images=DepthImages(
+                        raws=raw_frames,
+                        depth_scale=depth_scale,
+                        intrinsics=intrinsics,
+                        band=band,
                     ),
                 )
                 for piece in result.pieces:
