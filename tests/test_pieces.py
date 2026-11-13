@@ -571,6 +571,313 @@ def test_what_the_progress_callback_raises_stops_the_run_and_is_no_pieces_failur
         two_pieces(talkative, on_progress=stop)
 
 
+# -- pieces that are turns of the turntable (since 2026-11-13) -------------------------------------
+#
+# A part scanned on the turntable, turned over at Pause and scanned again is two
+# pieces, each a turn. The model and the geometry are tested where they live;
+# what is tested here is what the join does with a piece the model registered.
+
+SPINDLE = rotation_about_axis((0.1, 1.0, 0.05), math.radians(7.0), through=(4.0, 0.0, 170.0))
+CARRIED = rotation_about_axis((1.0, 0.2, 0.0), math.radians(170.0), through=(0.0, 3.0, 165.0))
+
+
+def _a_turn(count: int) -> SweepReconstruction:
+    """``count`` frames placed by one axis and one rate, as the turntable model places them."""
+    poses = [Rigid.identity()]
+    for _ in range(count - 1):
+        poses.append(SPINDLE.compose(poses[-1]))
+    return replace(
+        in_place([()] * count, lambda _message: None),
+        poses=tuple(poses),
+        limitations=("One axis and one rate.",),
+    )
+
+
+def _turns(*taken: bool) -> Callable[..., SweepReconstruction | None]:
+    """A stand-in for the model: each piece in turn is taken as a turn, or is not one."""
+    answers = iter(taken)
+
+    def as_a_turn(
+        piece: PieceInput, own: Sequence[object], _frames: object, **_kwargs: object
+    ) -> SweepReconstruction | None:
+        return _a_turn(len(own)) if next(answers) else None
+
+    return as_a_turn
+
+
+def _found_at(
+    placement: Rigid, seen: list[tuple[int, int]]
+) -> Callable[..., tuple[pieces_module._Placement, None]]:
+    """A search that finds ``placement`` and notes how many frames it was handed."""
+
+    def search(
+        registered: pieces_module._Registered,
+        frames: Sequence[int],
+        *_rest: object,
+        backend: str,
+    ) -> tuple[pieces_module._Placement, None]:
+        seen.append((registered.piece.number, len(registered.positions)))
+        return pieces_module._Placement(placement, None, tuple(frames)), None
+
+    return search
+
+
+def _with_turns(
+    monkeypatch: pytest.MonkeyPatch,
+    *taken: bool,
+    seen: list[tuple[int, int]] | None = None,
+    **kwargs: object,
+) -> SweepReconstruction:
+    """Two pieces of 24 frames joined on at most 8 and 6, the model standing in as ``taken``."""
+    accepted_everywhere(monkeypatch)
+    monkeypatch.setattr(pieces_module, "JOIN_ANCHOR_FRAMES", 8)
+    monkeypatch.setattr(pieces_module, "JOIN_PIECE_FRAMES", 6)
+    monkeypatch.setattr(pieces_module, "_as_a_turn", _turns(*taken))
+    monkeypatch.setattr(pieces_module, "_search", _found_at(CARRIED, [] if seen is None else seen))
+    monkeypatch.setattr(
+        pieces_module, "_refine", lambda *_a, **_k: pieces_module._Refined(CARRIED, {}, "")
+    )
+    monkeypatch.setattr(pieces_module, "reconstruct_sweep", lambda own, **_k: _a_turn(len(own)))
+    monkeypatch.setattr("scanner3d.joint_refinement.refine_poses", blows_up)
+    clouds = [[(float(k), 0.0, 100.0)] for k in range(48)]
+    pieces = [
+        PieceInput(1, None, "capture", tuple(range(24))),
+        PieceInput(
+            2,
+            "segment-0001",
+            "resume",
+            tuple(range(24, 48)),
+            cast(PieceJoin | None, kwargs.get("join")),
+        ),
+    ]
+    return assemble(
+        pieces,
+        clouds,
+        list(range(48)),
+        backend="scipy",
+        turntable=pieces_module.TurntableFrames(raws=[b""] * 48, depth_scale=1.0),
+    )
+
+
+def _apart(first: Rigid, second: Rigid) -> float:
+    """How far two poses are from each other: the larger of mm and of rotation in milliradians."""
+    off = first.inverse().compose(second)
+    return max(off.translation_magnitude, 1000.0 * off.rotation_angle)
+
+
+def test_every_frame_of_a_turn_joined_on_a_thinned_copy_carries_the_one_motion_found(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    seen: list[tuple[int, int]] = []
+
+    result = _with_turns(monkeypatch, True, True, seen=seen)
+
+    anchor, second = result.pieces
+    assert anchor["status"] == ANCHOR and second["status"] == JOINED_OFFLINE, second["statement"]
+    # Joined on the copies: 8 of the anchor's frames and 6 of the other's.
+    assert anchor["joined_on_frames"] == 8 and second["joined_on_frames"] == 6
+    assert seen and {frames for _number, frames in seen} == {6}
+    # Every frame of both is in the result, and the second's carry the one motion.
+    assert result.positions == tuple(range(48))
+    assert anchor["placed"] == 24 and second["placed"] == 24
+    own = _a_turn(24).poses
+    for position, pose in zip(result.positions, result.poses, strict=True):
+        expected = own[position] if position < 24 else CARRIED.compose(own[position - 24])
+        assert _apart(expected, pose) < 1e-9, position
+    assert "joined on 6 of them" in str(second["statement"])
+    assert any("joined on 6 of its 24 placed frames" in line for line in result.limitations)
+
+
+def test_a_piece_the_model_takes_and_one_it_does_not_are_each_recorded_as_they_were_registered(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    seen: list[tuple[int, int]] = []
+
+    result = _with_turns(monkeypatch, True, False, seen=seen)
+
+    anchor, second = result.pieces
+    assert anchor["registration"] == pieces_module.BY_TURNTABLE
+    assert second["registration"] == pieces_module.BY_FRAMES
+    assert "as a turn of the turntable" in str(anchor["statement"])
+    assert "turntable" not in str(second["statement"])
+    # The one registered frame by frame is joined on every frame of it, as it always was.
+    assert second["joined_on_frames"] is None and anchor["joined_on_frames"] == 8
+    assert {frames for number, frames in seen if number == 2} == {24}
+    assert result.positions == tuple(range(48))
+
+
+def test_nothing_is_refined_across_a_join_that_holds_a_turn_and_the_record_says_why(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # The refinement is stood in for by one that raises: it is not called at all.
+    result = _with_turns(monkeypatch, True, False)
+
+    refinement = result.joint_refinement
+    assert refinement is not None and not refinement.ran and not refinement.adopted
+    assert "registered as turns of the turntable" in refinement.reason
+    assert "failed" not in refinement.reason
+    assert refinement.statement() in result.limitations
+
+
+def test_pieces_the_model_does_not_take_come_out_exactly_as_without_the_attempt(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    accepted_everywhere(monkeypatch)
+    monkeypatch.setattr(pieces_module, "JOIN_ANCHOR_FRAMES", 8)
+    monkeypatch.setattr(pieces_module, "JOIN_PIECE_FRAMES", 6)
+    monkeypatch.setattr(pieces_module, "reconstruct_sweep", lambda own, **_k: _a_turn(len(own)))
+    monkeypatch.setattr(pieces_module, "_search", _found_at(CARRIED, []))
+    clouds = [[(float(k), 0.0, 100.0)] for k in range(48)]
+    pieces = [
+        PieceInput(1, None, "capture", tuple(range(24))),
+        PieceInput(2, "segment-0001", "resume", tuple(range(24, 48))),
+    ]
+
+    def run(**kwargs: object) -> SweepReconstruction:
+        return assemble(
+            pieces,
+            clouds,
+            list(range(48)),
+            backend="scipy",
+            joint_refinement=False,
+            **kwargs,  # type: ignore[arg-type]
+        )
+
+    without = run()
+    monkeypatch.setattr(pieces_module, "_as_a_turn", _turns(False, False))
+    attempted = run(turntable=pieces_module.TurntableFrames(raws=[b""] * 48, depth_scale=1.0))
+
+    assert attempted.poses == without.poses and attempted.positions == without.positions
+    assert attempted.pieces == without.pieces
+    assert attempted.limitations == without.limitations
+    assert [piece["registration"] for piece in attempted.pieces] == [pieces_module.BY_FRAMES] * 2
+    assert [piece["joined_on_frames"] for piece in attempted.pieces] == [None, None]
+
+
+def test_a_live_join_between_frames_the_thinned_copies_do_not_hold_is_not_consulted(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    join = PieceJoin(
+        kind="live-join",
+        reference_index=23,
+        anchor_index=24,
+        transform=Rigid.identity(),
+        evidence={"accepted": True},
+        limitations=(),
+        source="segment-0001/join.json",
+    )
+
+    result = _with_turns(monkeypatch, True, True, join=join)
+
+    second = result.pieces[1]
+    assert second["status"] == JOINED_OFFLINE, second["statement"]
+    assert "thinned copies" in str(second["live_join"])
+    assert "not consulted" in str(second["live_join"])
+
+
+def test_a_turn_is_offered_its_own_frames_and_times_from_its_first(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    handed: dict[str, object] = {}
+
+    class _Model:
+        def statement(self) -> str:
+            return "one axis, one rate"
+
+        def as_reconstruction(self) -> SweepReconstruction:
+            return _a_turn(3)
+
+    def model(own: Sequence[object], **kwargs: object) -> _Model:
+        handed.update(kwargs, clouds=len(own))
+        return _Model()
+
+    monkeypatch.setattr("scanner3d.turntable.register_turntable", model)
+    said: list[str] = []
+    frames = pieces_module.TurntableFrames(
+        raws=[b"a", b"b", b"c", b"d", b"e"], depth_scale=0.25, times=[0.0, 0.1, 5.0, 5.1, 5.3]
+    )
+    piece = PieceInput(2, "segment-0001", "resume", (2, 3, 4))
+
+    result = pieces_module._as_a_turn(
+        piece, [(), (), ()], frames, backend="scipy", progress=said.append
+    )
+
+    assert result is not None and len(result.poses) == 3
+    assert handed["raws"] == [b"c", b"d", b"e"] and handed["depth_scale"] == 0.25
+    assert handed["times"] == pytest.approx([0.0, 0.1, 0.3])
+    assert handed["clouds"] == 3 and handed["backend"] == "scipy"
+    assert said == ["one axis, one rate"]
+
+
+@pytest.mark.parametrize(
+    ("error", "said"),
+    [
+        pytest.param("TurntableNotDetected", "registering frame by frame: ", id="not-a-turn"),
+        pytest.param("TurntableUnusable", "the turntable model was refused: ", id="refused"),
+        pytest.param("RuntimeError", "the turntable attempt failed: RuntimeError: ", id="fails"),
+    ],
+)
+def test_a_piece_that_is_no_turn_or_whose_model_is_refused_is_registered_frame_by_frame(
+    monkeypatch: pytest.MonkeyPatch, error: str, said: str
+) -> None:
+    import scanner3d.turntable as turntable_module
+
+    def refuses(*_args: object, **_kwargs: object) -> object:
+        raise getattr(turntable_module, error, RuntimeError)("the frames do not repeat")
+
+    monkeypatch.setattr(turntable_module, "register_turntable", refuses)
+    heard: list[str] = []
+
+    result = pieces_module._as_a_turn(
+        PieceInput(1, None, "capture", (0, 1)),
+        [(), ()],
+        pieces_module.TurntableFrames(raws=[b"", b""], depth_scale=1.0),
+        backend="scipy",
+        progress=heard.append,
+    )
+
+    assert result is None
+    assert len(heard) == 1 and said in heard[0] and "the frames do not repeat" in heard[0]
+
+
+def test_a_piece_registered_frame_by_frame_is_never_thinned_however_long() -> None:
+    whole = _frames_in_place(1000)
+
+    assert pieces_module._join_view(whole, 192) is whole
+
+
+def test_a_thinned_copy_keeps_the_first_frame_and_stays_inside_the_limit() -> None:
+    whole = replace(_frames_in_place(2300), how=pieces_module.BY_TURNTABLE)
+
+    view = pieces_module._join_view(whole, pieces_module.JOIN_ANCHOR_FRAMES)
+
+    assert view.thinned and view.positions[0] == 0
+    assert view.positions == list(range(0, 2300, 6)) and len(view.positions) == 384
+    assert len(pieces_module._join_view(replace(whole), 192).positions) == 192
+    # A turn short enough is joined on every frame of it.
+    short = replace(_frames_in_place(192), how=pieces_module.BY_TURNTABLE)
+    assert pieces_module._join_view(short, 192) is short
+
+
+def test_a_thinned_piece_whose_frames_did_not_move_as_one_is_an_error() -> None:
+    whole = replace(
+        _frames_in_place(10),
+        how=pieces_module.BY_TURNTABLE,
+        poses=list(_a_turn(10).poses),
+    )
+    assembly = pieces_module._Assembly()
+    moved = [CARRIED.compose(whole.poses[k]) for k in (0, 5)]
+    assembly.add(2, [0, 5], moved, thinned=True)
+
+    assert _apart(pieces_module._one_motion(whole, assembly), CARRIED) < 1e-9
+
+    x, y, z = CARRIED.translation
+    shifted = Rigid.of(CARRIED.rotation, (x + 0.5, y, z))
+    assembly.add(2, [5], [shifted.compose(whole.poses[5])])
+    with pytest.raises(ValueError, match="one piece moved as one cannot"):
+        pieces_module._one_motion(whole, assembly)
+
+
 # -- several distinct placements: the choice is the whole set of frames' (since 2026-11-12) --------
 #
 # The truck bed scanned upright and again turned over (2026-11-12): its ends are

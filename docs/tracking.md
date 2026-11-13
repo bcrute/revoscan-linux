@@ -351,7 +351,8 @@ reads a capture from before 2026-09-30 as pieces whose joins are their
 recorded bridges. The card says `PIECE 2 - NOT JOINED YET` and "keep
 scanning"; Pause works again once the piece has eight tracked frames
 (`MIN_PAUSE_REFERENCE_CLOUDS`). The turntable model is not offered to a
-capture with pieces: one axis cannot describe a reposition.
+capture with pieces as a whole: one axis cannot describe a reposition. Since
+2026-11-13 each piece is offered to it on its own, at Reconstruct (below).
 
 ### The live search
 
@@ -503,6 +504,32 @@ more than one piece to it.
 Since 2026-11-12 a confirmed piece is joined at a placement fitted once more
 on the surfaces both sides saw from the same side (below); whether it joins is
 decided before that, by the gates above, which the fit does not touch.
+
+**A part scanned on the turntable in more than one pose** (since 2026-11-13).
+Scan the part, Pause, turn it over, Resume, scan it again: two pieces, each a
+turn of the turntable. In step 1 each piece is offered to the turntable model
+first (`register_turntable` on the piece's own clouds, frames and times, as a
+capture in one piece is); a piece that is no turn, whose model is refused, or
+on which the attempt fails is registered frame by frame as before, and the
+record says which (`registration` under each piece: `turntable` or `frame by
+frame`). `--no-turntable` makes no attempt. For a piece the model took:
+
+- It is rigid under its one axis and rate, so it is joined on a thinned copy:
+  at most 384 of its frames when it is the anchor, 192 otherwise, by uniform
+  stride (`JOIN_ANCHOR_FRAMES`, `JOIN_PIECE_FRAMES`; the strides the first
+  such join was shown on). Steps 2 to 5 run on those frames as they are. The
+  one motion the join finds then places every frame of the piece
+  (`joined_on_frames` in the record says how many the join saw).
+- Step 6 is skipped for an assembly that holds such a piece, with the reason
+  in the record: refining frames one by one across the join would undo the
+  one axis they were given.
+- A recorded live join names two frames the thinned copies need not hold; it
+  is then not consulted and the piece is searched for, which the record says.
+
+A piece registered frame by frame is joined on all its frames and refined
+across the join, exactly as before. Not built: anything live for a second
+pose (the live search lacks the facing tests), and a button for it; Pause and
+Resume are how a second pose is started.
 
 The CLI prints one line per piece (`the anchor`, `joined live`, `joined
 offline`, `LEFT OUT` with the reason, the halves and their spread) and

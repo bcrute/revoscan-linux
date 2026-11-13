@@ -50,6 +50,7 @@ from scanner3d.capture_sequence import (
     read_tracking_loss,
 )
 from scanner3d.geometry import rotation_about_axis
+from scanner3d.pieces import TurntableFrames
 from scanner3d.relocalize import (
     MAX_ATTEMPTS,
     MAX_TENTATIVE_FRAMES,
@@ -473,12 +474,16 @@ def test_the_window_reconstruct_registers_a_recovered_capture_piece_by_piece(
 def test_the_window_reconstruct_never_offers_a_capture_in_pieces_to_the_turntable_model(
     tmp_path: Path, meshable_clouds, mesh_budget, monkeypatch
 ) -> None:
-    """One axis and one rate cannot describe a reposition."""
+    """One axis and one rate cannot describe a reposition: never the capture as one turn.
+
+    Each piece is offered to the model on its own, inside the join, with the
+    frames and times handed over here.
+    """
 
     def turntable(*_args: object, **_kwargs: object) -> object:
         raise AssertionError("a capture in pieces was offered to the turntable model")
 
-    recording_assembly(monkeypatch)
+    seen = recording_assembly(monkeypatch)
     monkeypatch.setattr(gui, "register_turntable", turntable)
     capture = _recovered_capture_on_disk(tmp_path)
     window = CaptureWindow(frames=1)
@@ -487,3 +492,8 @@ def test_the_window_reconstruct_never_offers_a_capture_in_pieces_to_the_turntabl
 
     assert "one turntable axis cannot describe a reposition" in window.report
     assert "capture: This capture lost tracking 1 time(s)" in window.report
+    (call,) = seen
+    frames = cast(TurntableFrames, call["turntable"])
+    assert len(frames.raws) == call["clouds"]
+    assert frames.times is None or len(frames.times) == call["clouds"]
+    assert frames.depth_scale > 0.0

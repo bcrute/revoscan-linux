@@ -1051,13 +1051,14 @@ def test_the_cli_reconstruct_accepts_a_capture_whose_losses_are_all_closed(
 def test_the_cli_reconstruct_joins_a_scan_in_pieces_by_evidence_never_through_its_bridges(
     tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Never through the turntable model, and never quietly about what it left out.
+    """Never as one turn of the turntable, and never quietly about what it left out.
 
     Nine frames, a loss, a recovery of three frames and three more, then a
     second loss the capture ended in - 20260924-144314's shape - every frame the
     same rendered sphere, which is exactly what a turntable's repeating image
     looks like. The turntable model takes no bridges, so it would place the two
-    pieces about one axis as though nothing had moved: it must not be asked.
+    pieces about one axis as though nothing had moved: it must not be asked for
+    the capture as a whole (each piece is offered to it on its own).
     Since 2026-09-30 each piece is registered on its own and a recorded bridge
     is re-checked as a live join (:mod:`scanner3d.pieces`), never registered
     through on trust: a recovery of three frames cannot be confirmed by two
@@ -1113,8 +1114,14 @@ def test_the_cli_reconstruct_joins_a_scan_in_pieces_by_evidence_never_through_it
             bridges=(segment.name,),
         )
 
-    def refuse_turntable(*_args: object, **_kwargs: object) -> object:
-        raise AssertionError("a capture with recorded bridges was offered to the turntable model")
+    offered: list[int] = []
+
+    def refuse_turntable(clouds, **_kwargs: object) -> object:
+        # Since 2026-11-13 a piece is offered to the model on its own (a part
+        # scanned on the turntable in two poses is two turns); the capture as a
+        # whole never is. Here the model says the piece is no turn.
+        offered.append(len(clouds))
+        raise turntable.TurntableNotDetected("the frames do not repeat")
 
     # The one-chain path is stood in at pipeline, where the command imports it from. The
     # pieces path registers each piece through the name scanner3d.pieces bound when it was
@@ -1132,6 +1139,8 @@ def test_the_cli_reconstruct_joins_a_scan_in_pieces_by_evidence_never_through_it
     # registration.
     assert [call["frames"] for call in registered] == [9]
     assert not registered[0].get("bridges")
+    # The model was offered the one piece that is registered, and nothing else.
+    assert offered == [9]
     captured = capsys.readouterr()
     assert "one turntable axis cannot describe a reposition" in captured.err
     assert "capture: This capture ENDED while tracking was lost" in captured.out

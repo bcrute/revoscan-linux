@@ -18,7 +18,12 @@ The method
 1. Every piece is registered on its own by
    :func:`scanner3d.pipeline.reconstruct_sweep` - the live tracker's policy,
    frames it cannot place left out, revisits, the joint refinement - in its own
-   coordinates. A piece with fewer than
+   coordinates. Where the caller hands over the frames and their times
+   (:class:`TurntableFrames`, since 2026-11-13) a piece is tried first as a
+   turn of the turntable (:func:`scanner3d.turntable.register_turntable`),
+   exactly as a capture in one piece is, and registered frame by frame only
+   when it is not one or its model is refused - see "A part scanned on the
+   turntable in more than one pose" below. A piece with fewer than
    :data:`~scanner3d.capture_sequence.MIN_PIECE_FRAMES` placed frames cannot be
    confirmed (step 3) and is left out, with that reason.
 2. The largest piece is the ANCHOR. Every other piece is placed against the
@@ -82,6 +87,29 @@ The method
    and neither is anything the progress callback raises - the window's Stop
    does - which stops the run as it always has.
 
+A part scanned on the turntable in more than one pose
+-----------------------------------------------------
+The owner's way of scanning a part whole (2026-11-12): once on the turntable,
+Pause, turn it over, Resume, once more. Each pose is a piece, and each piece
+is a turn of the turntable: one axis and one rate place its frames far better
+than a chain of them does (:mod:`scanner3d.turntable`). Three things follow
+for such a piece, and nothing changes for one registered frame by frame.
+
+* It is RIGID under its model, so the one motion a join finds places every
+  frame of it. The join is therefore made on a thinned copy - at most
+  :data:`JOIN_ANCHOR_FRAMES` of its frames when it is the anchor,
+  :data:`JOIN_PIECE_FRAMES` otherwise, by uniform stride - with the search,
+  the choice, the refinement, the halves and the same-facing fit as they are;
+  the frames outside the copy are then placed by that motion and by nothing
+  else. Two turns of 2300 frames are joined on 384 and 192 in a minute or two
+  rather than on 4600.
+* Nothing is refined across a join that holds such a piece (step 6): moving
+  its frames one by one against another piece's would undo the one axis they
+  were given. The record says the refinement was skipped, and why.
+* A join the live search recorded for it names two frames, and the thinned
+  copies need not hold them; it is then not consulted, the piece is searched
+  for, and the record says so.
+
 What this does not do
 ---------------------
 It does not estimate a pose for anything the evidence does not place, relax a
@@ -95,7 +123,7 @@ import functools
 import math
 import time
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Final, cast
 
 from scanner3d.capture_sequence import MIN_PIECE_FRAMES, CaptureSequence, PieceJoin
@@ -200,6 +228,37 @@ Progress = Callable[[str], None] | None
 #: has to be quick, say - hands in another.
 Register = Callable[[Sequence[Sequence[Point]], Callable[[str], None]], SweepReconstruction]
 
+#: How a piece was registered on its own: by the chain every piece was until
+#: 2026-11-13, or as a turn of the turntable.
+BY_FRAMES: Final = "frame by frame"
+BY_TURNTABLE: Final = "turntable"
+#: The most frames of a piece registered as a turn that a join is made on: the
+#: anchor's, which the others are searched against, and any other piece's. The
+#: tool that first joined two turns (tools/join_scans.py) took every 6th frame
+#: of the anchor and every 12th of the other, of 1950 and 2300; these are those
+#: strides as counts, and the only configuration the join has been shown on.
+JOIN_ANCHOR_FRAMES: Final = 384
+JOIN_PIECE_FRAMES: Final = 192
+#: How far a frame of a thinned piece may sit from where its piece's one motion
+#: puts it before the join is called inconsistent. The motion is read off one
+#: frame and must reproduce the others to roundoff.
+ONE_MOTION_MM: Final = 1e-6
+
+
+@dataclass(frozen=True, slots=True)
+class TurntableFrames:
+    """What the turntable model needs beside the clouds, for every frame of a capture.
+
+    In sequence order, as the clouds are: the frames' bytes as they are fused
+    (the image period is measured on them), the depth scale they are read
+    with, and their delivery times in seconds, or None where the capture
+    carries none and the frames are taken as evenly spaced.
+    """
+
+    raws: Sequence[bytes]
+    depth_scale: float
+    times: Sequence[float] | None = None
+
 
 class _ProgressRaised(BaseException):
     """What the caller's progress callback raised, carried past every per-piece guard.
@@ -282,6 +341,12 @@ class PieceOutcome:
     #: The whole-piece placement's refinement over every frame of the piece
     #: that lands on the assembly: its fit, and how far it moved the placement.
     refinement: Mapping[str, object] | None = None
+    #: How the piece was registered on its own: :data:`BY_FRAMES` or
+    #: :data:`BY_TURNTABLE`.
+    registration: str = BY_FRAMES
+    #: For a piece joined on a thinned copy of itself, how many of its placed
+    #: frames the copy held; None where the join was made on all of them.
+    joined_on: int | None = None
 
     @property
     def joined(self) -> bool:
@@ -292,7 +357,12 @@ class PieceOutcome:
         return "the capture root" if self.segment is None else self.segment
 
     def statement(self) -> str:
-        head = f"piece {self.number} ({self.name}, {self.placed} of {self.frames} frames placed)"
+        how = ", as a turn of the turntable" if self.registration == BY_TURNTABLE else ""
+        thinned = "" if self.joined_on is None else f"; joined on {self.joined_on} of them"
+        head = (
+            f"piece {self.number} ({self.name}, {self.placed} of {self.frames} frames "
+            f"placed{how}{thinned})"
+        )
         if self.status == ANCHOR:
             return f"{head}: the anchor every other piece is joined to"
         halves = "; ".join(
@@ -326,6 +396,8 @@ class PieceOutcome:
             "placement": None if self.placement is None else dict(self.placement),
             "live_comparison": None if self.live_comparison is None else dict(self.live_comparison),
             "refinement": None if self.refinement is None else dict(self.refinement),
+            "registration": self.registration,
+            "joined_on_frames": self.joined_on,
             "statement": self.statement(),
         }
 
@@ -378,6 +450,9 @@ class _Registered:
     positions: list[int]
     poses: list[Rigid]
     result: SweepReconstruction
+    how: str = BY_FRAMES
+    #: True for the thinned copy of a piece a join is made on.
+    thinned: bool = False
 
     def pose_at(self, position: int) -> Rigid | None:
         try:
@@ -401,17 +476,28 @@ class _Assembly:
     poses: dict[int, Rigid] = field(default_factory=dict)
     members: list[int] = field(default_factory=list)
     version: int = 0
+    #: True once a member is the thinned copy of a piece: the assembly then
+    #: does not hold every placed frame of its members.
+    thinned: bool = False
     _reference: tuple[Point, ...] | None = None
     _every: tuple[Point, ...] | None = None
     _model: object = None
     _grid: object = None
     _seen: object = None
 
-    def add(self, number: int, positions: Sequence[int], poses: Sequence[Rigid]) -> None:
+    def add(
+        self,
+        number: int,
+        positions: Sequence[int],
+        poses: Sequence[Rigid],
+        *,
+        thinned: bool = False,
+    ) -> None:
         # Checked whole before any is kept: a mismatch leaves the assembly as it was.
         added = dict(zip(positions, poses, strict=True))
         self.poses.update(added)
         self.members.append(number)
+        self.thinned = self.thinned or thinned
         self.version += 1
         self._reference = self._every = self._model = self._grid = self._seen = None
 
@@ -1374,6 +1460,13 @@ def _join(
             f"its {piece.join.kind} ({piece.join.source}) relates it to frame "
             f"{piece.join.reference_index}, which is not placed in the assembly yet"
         )
+        if registered.thinned or assembly.thinned:
+            live_note = (
+                f"its {piece.join.kind} ({piece.join.source}) relates frame "
+                f"{piece.join.anchor_index} to frame {piece.join.reference_index}; this join is "
+                "made on thinned copies of pieces registered as turns of the turntable, which "
+                "need not hold those frames, so it is not consulted"
+            )
     if live is not None and piece.join is not None and use_live_joins:
         checked = _try_confirm(registered, live, assembly, clouds, backend=backend, searched=False)
         moved = checked.refinement or {}
@@ -1527,6 +1620,7 @@ def _register(
     joint_refinement: bool,
     report: Callable[[str], None],
     register: Register | None = None,
+    turntable: TurntableFrames | None = None,
 ) -> _Registered | PieceOutcome:
     base = {
         "number": piece.number,
@@ -1551,10 +1645,16 @@ def _register(
 
     try:
         own = [clouds[position] for position in piece.positions]
-        result = (
-            register(own, progress)
-            if register is not None
-            else reconstruct_sweep(
+        how = BY_FRAMES
+        result: SweepReconstruction | None = None
+        if register is not None:
+            result = register(own, progress)
+        elif turntable is not None:
+            result = _as_a_turn(piece, own, turntable, backend=backend, progress=progress)
+            if result is not None:
+                how = BY_TURNTABLE
+        if result is None:
+            result = reconstruct_sweep(
                 own,
                 backend=backend,
                 workers=workers,
@@ -1563,7 +1663,6 @@ def _register(
                 joint_refinement=joint_refinement,
                 on_progress=progress,
             )
-        )
         positions = [piece.positions[index] for index in result.positions]
         poses = list(result.poses)
         if len(poses) != len(positions):
@@ -1592,7 +1691,84 @@ def _register(
                 f"{MIN_PIECE_FRAMES} a piece is joined from"
             ),
         )
-    return _Registered(piece, positions, poses, result)
+    return _Registered(piece, positions, poses, result, how)
+
+
+def _as_a_turn(
+    piece: PieceInput,
+    own: Sequence[Sequence[Point]],
+    frames: TurntableFrames,
+    *,
+    backend: str,
+    progress: Callable[[str], None],
+) -> SweepReconstruction | None:
+    """The piece registered as a turn of the turntable, or None where it is not one.
+
+    What a capture in one piece is offered first, offered to a piece: the
+    model's own detection and its own card decide, and a piece it does not
+    take is registered frame by frame as every piece was. So is a piece the
+    attempt fails on in any other way: the attempt is an offer, and a piece is
+    never lost to it.
+    """
+    from scanner3d.turntable import TurntableNotDetected, TurntableUnusable, register_turntable
+
+    times: list[float] | None = None
+    if frames.times is not None:
+        began = frames.times[piece.positions[0]]
+        times = [frames.times[position] - began for position in piece.positions]
+    try:
+        model = register_turntable(
+            own,
+            raws=[frames.raws[position] for position in piece.positions],
+            depth_scale=frames.depth_scale,
+            times=times,
+            backend=backend,
+            on_progress=progress,
+        )
+    except TurntableNotDetected as exc:
+        progress(f"registering frame by frame: {exc}")
+        return None
+    except TurntableUnusable as exc:
+        progress(f"registering frame by frame; the turntable model was refused: {exc}")
+        return None
+    except Exception as exc:
+        progress(f"registering frame by frame; {_failure('the turntable attempt', exc)}")
+        return None
+    progress(model.statement())
+    return model.as_reconstruction()
+
+
+def _join_view(registered: _Registered, limit: int) -> _Registered:
+    """What a join is made on: the piece, or a thinned copy of a turn of the turntable."""
+    if registered.how != BY_TURNTABLE or len(registered.positions) <= limit:
+        return registered
+    stride = -(-len(registered.positions) // limit)
+    return _Registered(
+        registered.piece,
+        registered.positions[::stride],
+        registered.poses[::stride],
+        registered.result,
+        registered.how,
+        thinned=True,
+    )
+
+
+def _one_motion(whole: _Registered, assembly: _Assembly) -> Rigid:
+    """The one motion that carried a thinned piece into the assembly, checked on its last frame."""
+    held = [position for position in whole.positions if position in assembly.poses]
+    first, last = held[0], held[-1]
+    own_first, own_last = whole.pose_at(first), whole.pose_at(last)
+    if own_first is None or own_last is None:  # pragma: no cover - they were just found
+        raise ValueError(f"piece {whole.piece.number} has no pose for a frame it placed")
+    motion = assembly.poses[first].compose(own_first.inverse())
+    off = math.dist(motion.compose(own_last).translation, assembly.poses[last].translation)
+    if off > ONE_MOTION_MM:
+        raise ValueError(
+            f"piece {whole.piece.number} was joined on a thinned copy, and its frame {last} "
+            f"sits {off:.6f} from where the motion of its frame {first} puts it; one piece "
+            "moved as one cannot"
+        )
+    return motion
 
 
 def _grow(
@@ -1607,7 +1783,7 @@ def _grow(
 ) -> tuple[_Assembly, dict[int, PieceOutcome]]:
     """Join pieces to the assembly grown from ``seed``, best first, until none will."""
     assembly = _Assembly()
-    assembly.add(seed.piece.number, seed.positions, seed.poses)
+    assembly.add(seed.piece.number, seed.positions, seed.poses, thinned=seed.thinned)
     outcomes: dict[int, PieceOutcome] = {
         seed.piece.number: PieceOutcome(
             number=seed.piece.number,
@@ -1658,7 +1834,7 @@ def _grow(
         registered = remaining.pop(number)
         try:
             moved = [placement.compose(p) for p in registered.poses]
-            assembly.add(number, registered.positions, moved)
+            assembly.add(number, registered.positions, moved, thinned=registered.thinned)
         except Exception as exc:
             outcomes[number] = _left_out(outcome, _failure("join", exc))
             continue
@@ -1697,8 +1873,13 @@ def assemble(
     use_live_joins: bool = True,
     on_progress: Progress = None,
     register: Register | None = None,
+    turntable: TurntableFrames | None = None,
 ) -> SweepReconstruction:
     """Register each piece on its own, join them by evidence, and refine the whole together.
+
+    ``turntable`` hands over what the turntable model needs for every frame;
+    with it each piece is tried as a turn of the turntable first (the module
+    docstring, "A part scanned on the turntable in more than one pose").
 
     ``clouds`` are every frame of the capture in sequence order and
     ``frame_indices`` their global indices, which is what recorded joins name.
@@ -1741,6 +1922,7 @@ def assemble(
             joint_refinement=joint_refinement,
             report=report,
             register=register,
+            turntable=turntable,
         )
         if isinstance(found, PieceOutcome):
             outcomes[piece.number] = found
@@ -1753,9 +1935,33 @@ def assemble(
             + "; ".join(outcome.statement() for outcome in outcomes.values())
         )
     registered.sort(key=lambda r: (-len(r.positions), r.piece.number))
+    whole = {r.piece.number: r for r in registered}
+    joined_on: dict[int, int] = {}
+
+    def views(anchor: _Registered, others: Sequence[_Registered]) -> list[_Registered]:
+        """What a join is made on: a turn of the turntable thinned, any other piece as it is."""
+        made = [_join_view(anchor, JOIN_ANCHOR_FRAMES)]
+        made.extend(_join_view(other, JOIN_PIECE_FRAMES) for other in others)
+        for view in made:
+            joined_on.pop(view.piece.number, None)
+            if view.thinned:
+                joined_on[view.piece.number] = len(view.positions)
+                report(
+                    f"piece {view.piece.number} was registered as a turn of the turntable and "
+                    f"is rigid under it: it is joined on {len(view.positions)} of its "
+                    f"{len(whole[view.piece.number].positions)} placed frames, and every frame "
+                    "of it is placed by the one motion found"
+                )
+        return made
+
+    def frames_in(grown: _Assembly) -> int:
+        """Every placed frame of the assembly's pieces, whatever copy they were joined on."""
+        return sum(len(whole[number].positions) for number in grown.members)
+
+    seed, *candidates = views(registered[0], registered[1:])
     assembly, joined = _grow(
-        registered[0],
-        registered[1:],
+        seed,
+        candidates,
         clouds,
         positions_of,
         backend=backend,
@@ -1766,23 +1972,24 @@ def assemble(
     # The largest joined assembly is the one exported. The pieces left out of
     # this one could only make a larger one between them if they hold more
     # frames than it does, so they are only tried against each other then.
-    if len(left) >= 2 and sum(len(r.positions) for r in left) > len(assembly.poses):
+    if len(left) >= 2 and sum(len(r.positions) for r in left) > frames_in(assembly):
         report("the pieces left out hold more frames than the assembly; joining them to each other")
+        seed, *candidates = views(left[0], left[1:])
         other, among = _grow(
-            left[0],
-            left[1:],
+            seed,
+            candidates,
             clouds,
             positions_of,
             backend=backend,
             use_live_joins=use_live_joins,
             report=report,
         )
-        if len(other.poses) > len(assembly.poses):
+        if frames_in(other) > frames_in(assembly):
             for number in assembly.members:
                 joined[number] = _left_out(
                     joined[number],
-                    f"its assembly of {len(assembly.poses)} frames is smaller than the "
-                    f"{len(other.poses)} joined from piece(s) "
+                    f"its assembly of {frames_in(assembly)} frames is smaller than the "
+                    f"{frames_in(other)} joined from piece(s) "
                     f"{', '.join(str(m) for m in other.members)}",
                 )
             assembly = other
@@ -1797,13 +2004,41 @@ def assemble(
                         "assembly is smaller than the one exported",
                     )
     outcomes.update(joined)
-    order = sorted(assembly.poses)
+    # What each registered piece's outcome says of the piece itself, not of the
+    # copy it was joined on: every placed frame, how it was registered, and how
+    # many of its frames the join was made on where that was not all of them.
+    for r in registered:
+        outcomes[r.piece.number] = replace(
+            outcomes[r.piece.number],
+            placed=len(r.positions),
+            registration=r.how,
+            joined_on=joined_on.get(r.piece.number),
+        )
+    # A piece joined on a thinned copy is placed whole by the one motion that
+    # carried the copy: it is rigid under its model, and nothing else moved it.
+    placed_at = dict(assembly.poses)
+    for number in assembly.members:
+        if number not in joined_on:
+            continue
+        motion = _one_motion(whole[number], assembly)
+        for position, pose in zip(whole[number].positions, whole[number].poses, strict=True):
+            placed_at[position] = motion.compose(pose)
+    order = sorted(placed_at)
     piece_of = {position: r.piece.number for r in registered for position in r.positions}
-    poses = [assembly.poses[position] for position in order]
+    poses = [placed_at[position] for position in order]
     from scanner3d.joint_refinement import refine_poses, skipped
 
+    turns = [number for number in assembly.members if whole[number].how == BY_TURNTABLE]
     refinement: JointRefinement
-    if joint_refinement and len(assembly.members) > 1:
+    if joint_refinement and len(assembly.members) > 1 and turns:
+        why = (
+            f"piece(s) {', '.join(str(number) for number in sorted(turns))} of this join were "
+            "registered as turns of the turntable, each rigid about its one axis, and refining "
+            "frames one by one across the join would undo that"
+        )
+        report(f"no joint refinement across the pieces: {why}")
+        final, refinement = tuple(poses), skipped(why, len(order))
+    elif joint_refinement and len(assembly.members) > 1:
         report(f"joint refinement across the {len(assembly.members)} joined pieces")
         try:
             final, refinement = refine_poses(
@@ -1853,6 +2088,17 @@ def assemble(
         "independently. What became of each piece, and the evidence, is under pieces.",
         refinement.statement(),
     ]
+    for number in sorted(turns):
+        thinned = (
+            f", joined on {joined_on[number]} of its {len(whole[number].positions)} placed frames "
+            "and placed whole by the one motion found"
+            if number in joined_on
+            else ""
+        )
+        limitations.append(
+            f"Piece {number} was registered as a turn of the turntable{thinned}: "
+            + " ".join(whole[number].result.limitations)
+        )
     report(f"pieces joined in {time.monotonic() - began:.1f} s")
     return SweepReconstruction(
         poses=tuple(final),
@@ -1876,22 +2122,7 @@ def assemble(
 
 
 def _left_out(outcome: PieceOutcome, reason: str) -> PieceOutcome:
-    return PieceOutcome(
-        number=outcome.number,
-        segment=outcome.segment,
-        started_by=outcome.started_by,
-        frames=outcome.frames,
-        placed=outcome.placed,
-        status=LEFT_OUT,
-        reason=reason,
-        live=outcome.live,
-        overlap=outcome.overlap,
-        frames_on_assembly=outcome.frames_on_assembly,
-        halves=outcome.halves,
-        placement=outcome.placement,
-        live_comparison=outcome.live_comparison,
-        refinement=outcome.refinement,
-    )
+    return replace(outcome, status=LEFT_OUT, reason=reason)
 
 
 def assemble_capture(

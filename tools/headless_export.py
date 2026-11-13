@@ -8,11 +8,12 @@ order with the window's own settings:
 
 * the capture reader, the shared preparation path and the depth band;
 * the support band masked out of the frames that are fused;
-* the turntable model first, the frame-by-frame chain if it is not one;
+* the turntable model first, the frame-by-frame chain if it is not one; a
+  capture scanned in pieces is joined piece by piece as the window joins it
+  (:func:`scanner3d.pieces.assemble_capture`), each piece offered to the
+  turntable model on its own;
 * the coherence check, refusing a definite disagreement;
 * the export, with the window's voxel budget and tiling decision.
-
-A capture scanned in pieces is not handled here (the window is, for that).
 
     .venv/bin/python tools/headless_export.py CAPTURE SUMMARY.json \
         [--depth-band 60 250] [--poses-out POSES.json] [--workers N]
@@ -103,14 +104,12 @@ def main(argv: list[str] | None = None) -> int:
     except ScannerError as exc:
         summary["unusable"] = f"{type(exc).__name__}: {exc}"
         return finish(2)
-    if len(sequence.as_pieces()) > 1:
-        summary["unusable"] = "scanned in pieces; use the window"
-        return finish(2)
+    in_pieces = len(sequence.as_pieces()) > 1
     paths = sequence.paths
     if len(paths) < 3:
         summary["unusable"] = f"{len(paths)} usable frame(s); a sweep needs at least three"
         return finish(2)
-    boundaries = sequence.boundaries()
+    boundaries = () if in_pieces else sequence.boundaries()
     intrinsics, depth_scale, correction = calibrated_deprojection()
 
     prepared = []
@@ -140,7 +139,13 @@ def main(argv: list[str] | None = None) -> int:
         say(correction.statement())
 
     turntable: TurntableRegistration | None = None
-    if not boundaries:
+    if in_pieces:
+        say(
+            f"registering piece by piece: this capture was scanned in "
+            f"{len(sequence.as_pieces())} pieces, and one turntable axis cannot describe a "
+            "reposition; each piece is tried as a turn of the turntable on its own"
+        )
+    elif not boundaries:
         try:
             turntable = register_turntable(
                 clouds,
@@ -161,6 +166,33 @@ def main(argv: list[str] | None = None) -> int:
             result = turntable.as_reconstruction()
             say(turntable.statement())
             summary["registration"] = turntable.as_dict()
+        elif in_pieces:
+            from scanner3d.pieces import TurntableFrames, assemble_capture
+
+            result = assemble_capture(
+                sequence,
+                clouds,
+                backend=AUTO_BACKEND,
+                workers=args.workers,
+                on_progress=say,
+                turntable=TurntableFrames(
+                    raws=raw_frames,
+                    depth_scale=depth_scale,
+                    times=capture_frame_times(paths, project_path),
+                ),
+            )
+            for piece in result.pieces:
+                say(f"  {piece.get('statement', '')}")
+            summary["registration"] = {
+                "registration": "pieces",
+                "placed_frames": len(result.poses),
+                "dropped_frames": len(result.dropped),
+                "pieces": [dict(piece) for piece in result.pieces],
+                "joint_refinement": (
+                    None if result.joint_refinement is None else result.joint_refinement.as_dict()
+                ),
+                "limitations": list(result.limitations),
+            }
         else:
             result = reconstruct_sweep(
                 clouds,
@@ -189,12 +221,20 @@ def main(argv: list[str] | None = None) -> int:
     summary["frames"] = {"read": len(paths), "placed": len(positions)}
     summary["converged"] = result.converged
 
+    piece_of: tuple[int, ...] | None = None
+    if in_pieces:
+        from scanner3d.pieces import piece_numbers
+
+        # Pieces share the object and not the table under it: the pose-matched
+        # pairs are taken inside a piece, as the window and the command take them.
+        piece_of = piece_numbers(sequence, positions)
     coherence = check_coherence(
         raw_frames,
         list(result.poses),
         intrinsics=intrinsics,
         depth_scale=depth_scale,
         depth_band=band,
+        pieces=piece_of,
     )
     say(f"coherence: {coherence.statement()}")
     summary["coherence"] = coherence.as_dict()

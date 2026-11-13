@@ -3378,14 +3378,16 @@ def _cmd_reconstruct(args: argparse.Namespace) -> int:
     # Not for a capture with recorded bridges. A bridge is the evidence for a
     # seam - a pause and reposition, or a recovered tracking loss - and the
     # turntable model takes no bridges: it would place the frames either side
-    # of a reposition about one axis as though nothing had moved. Scanning in
-    # pieces is registered frame by frame, through its bridges.
+    # of a reposition about one axis as though nothing had moved. A capture
+    # scanned in pieces is registered piece by piece, and each piece is tried
+    # as a turn of the turntable on its own (scanner3d.pieces, 2026-11-13): a
+    # part scanned on the turntable, turned over and scanned again is two turns.
     turntable: TurntableRegistration | None = None
     if in_pieces and not args.no_turntable:
         progress(
             f"registering piece by piece: this capture was scanned in {len(pieces)} pieces - "
             "paused and repositioned, or tracking was lost - and one turntable axis cannot "
-            "describe a reposition"
+            "describe a reposition; each piece is tried as a turn of the turntable on its own"
         )
     elif boundaries and not args.no_turntable:
         progress(
@@ -3428,7 +3430,7 @@ def _cmd_reconstruct(args: argparse.Namespace) -> int:
             result = turntable.as_reconstruction()
             progress(turntable.statement())
         elif in_pieces:
-            from scanner3d.pieces import assemble_capture
+            from scanner3d.pieces import TurntableFrames, assemble_capture
 
             registration_record["registration"] = "pieces"
             result = assemble_capture(
@@ -3441,6 +3443,13 @@ def _cmd_reconstruct(args: argparse.Namespace) -> int:
                 joint_refinement=not args.no_joint_refinement,
                 use_live_joins=not args.ignore_live_joins,
                 on_progress=progress,
+                turntable=None
+                if args.no_turntable
+                else TurntableFrames(
+                    raws=raws,
+                    depth_scale=depth_scale,
+                    times=capture_frame_times(paths, project_path),
+                ),
             )
         else:
             image = None

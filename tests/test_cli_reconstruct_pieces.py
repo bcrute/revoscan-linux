@@ -24,7 +24,7 @@ from scanner3d.capture_sequence import FRAME_TEMPLATE, CaptureSequence, publish_
 from scanner3d.cli import DEPTH_SCALE_METRES, main
 from scanner3d.geometry import Point, Rigid, rotation_about_axis
 from scanner3d.joint_refinement import skipped
-from scanner3d.pieces import ANCHOR, LEFT_OUT, PIECE_LEFT_OUT_TYPE
+from scanner3d.pieces import ANCHOR, LEFT_OUT, PIECE_LEFT_OUT_TYPE, TurntableFrames
 from scanner3d.pipeline import DroppedFrame, SweepReconstruction
 from scanner3d.simulate import FACTORY_INTRINSICS, Sphere, render
 
@@ -132,11 +132,27 @@ def test_a_capture_in_pieces_is_joined_piece_by_piece_and_each_piece_is_reported
     assert call["pieces"] == [1, 2] and call["joined"] == [False, False]
     assert call["frames"] == _ROOT_FRAMES + _PIECE_FRAMES
     assert call["use_live_joins"] is True
+    # Each piece is offered to the turntable model inside the join: the frames
+    # as they are fused, the depth scale and the times go with the clouds.
+    frames = call["turntable"]
+    assert isinstance(frames, TurntableFrames)
+    assert len(frames.raws) == _ROOT_FRAMES + _PIECE_FRAMES
+    assert frames.times is None or len(frames.times) == len(frames.raws)
     assert "scanned in 2 pieces (0 with a join recorded during the capture)" in out.out
     assert "registering piece by piece" in out.err
     assert "PIECES (2):" in out.out
     for statement in _STATEMENTS:
         assert statement in out.out
+
+
+def test_no_turntable_keeps_every_piece_frame_by_frame(
+    pieced: tuple[Path, list[dict[str, object]]],
+) -> None:
+    frames_dir, calls = pieced
+
+    assert main(["reconstruct", str(frames_dir), "--no-turntable"]) == 0
+
+    assert [call["turntable"] for call in calls] == [None]
 
 
 def test_ignore_live_joins_reaches_the_assembly(

@@ -16,6 +16,7 @@ from types import ModuleType
 
 import pytest
 
+from scanner3d.capture_sequence import FRAME_TEMPLATE, publish_piece
 from scanner3d.geometry import Rigid, rotation_about_axis
 from scanner3d.pipeline import SweepReconstruction
 from scanner3d.simulate import FACTORY_INTRINSICS, Sphere, render
@@ -210,6 +211,77 @@ def test_one_view_repeated_is_refused_by_readiness_and_exports_nothing(
     assert code == 1
     assert summary["refused_by"] == "readiness"
     assert [path for path in capture.iterdir() if path.is_dir()] == []
+
+
+def test_a_capture_in_pieces_is_joined_as_the_window_joins_it_and_exported(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, sphere_raw: bytes
+) -> None:
+    """Each piece offered to the turntable model inside the join; coherence read piece by piece."""
+    import scanner3d.pieces as pieces_module
+
+    tool = _tool()
+    _stand_in(tool, monkeypatch)
+    never = "a capture in pieces was registered as one"
+
+    def not_as_one(*_args: object, **_options: object) -> object:
+        raise AssertionError(never)
+
+    monkeypatch.setattr(tool, "register_turntable", not_as_one)
+    monkeypatch.setattr(tool, "reconstruct_sweep", not_as_one)
+    seen: list[dict[str, object]] = []
+
+    def joined(sequence: object, clouds: list[object], **options: object) -> SweepReconstruction:
+        seen.append({"clouds": len(clouds), **options})
+        return SweepReconstruction(
+            poses=_orbit(),
+            frames=len(clouds),
+            revisits_found=0,
+            chained_score=None,
+            optimised_score=None,
+            optimised=False,
+            converged=False,
+            limitations=("This capture was scanned in 2 pieces.",),
+            placed=tuple(range(VIEWS)),
+            pieces=(
+                {"piece": 1, "status": "anchor", "statement": "piece 1: the anchor"},
+                {"piece": 2, "status": "joined offline", "statement": "piece 2: joined offline"},
+            ),
+        )
+
+    monkeypatch.setattr(pieces_module, "assemble_capture", joined)
+    checked: list[object] = []
+
+    def coherence(*_args: object, **options: object) -> _Coherence:
+        checked.append(options.get("pieces"))
+        return _Coherence(None)
+
+    monkeypatch.setattr(tool, "check_coherence", coherence)
+    capture = _capture(tmp_path / "capture", sphere_raw, frames=VIEWS // 2)
+    piece = publish_piece(capture, number=2, start_index=VIEWS // 2, started_by="resume")
+    for index in range(VIEWS // 2, VIEWS):
+        (piece.directory / FRAME_TEMPLATE.format(index=index)).write_bytes(sphere_raw)
+    summary_path = tmp_path / "summary.json"
+
+    code = tool.main([str(capture), str(summary_path)])
+
+    summary = json.loads(summary_path.read_text())
+    assert code == 0, summary
+    (call,) = seen
+    assert call["clouds"] == VIEWS
+    frames = call["turntable"]
+    assert isinstance(frames, pieces_module.TurntableFrames)
+    assert len(frames.raws) == VIEWS and frames.depth_scale > 0.0
+    assert frames.times is None or len(frames.times) == VIEWS
+    # Pose-matched pairs are taken inside a piece: the check is told which frame is whose.
+    assert checked == [(1,) * (VIEWS // 2) + (2,) * (VIEWS // 2)]
+    assert summary["registration"]["registration"] == "pieces"
+    assert [piece["status"] for piece in summary["registration"]["pieces"]] == [
+        "anchor",
+        "joined offline",
+    ]
+    assert summary["frames"] == {"read": VIEWS, "placed": VIEWS}
+    assert summary["export"]["vertices"] > 0
+    assert Path(summary["export"]["directory"]).parent == capture
 
 
 def test_a_folder_that_is_not_a_capture_is_unusable(tmp_path: Path) -> None:

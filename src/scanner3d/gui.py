@@ -8409,12 +8409,16 @@ class ScannerWindow(QMainWindow):
             # Not for a capture with recorded bridges: the model takes none,
             # and would place the frames either side of a reposition about
             # one axis as though nothing had moved. A scan made in pieces is
-            # registered frame by frame, through its bridges.
+            # registered piece by piece, each piece tried as a turn of the
+            # turntable on its own (scanner3d.pieces, 2026-11-13): a part
+            # scanned on the turntable, turned over at Pause and scanned
+            # again is two turns.
             turntable: TurntableRegistration | None = None
             if in_pieces:
                 report_progress(
                     f"registering piece by piece: this capture was scanned in {len(pieces)} "
-                    "pieces, and one turntable axis cannot describe a reposition"
+                    "pieces, and one turntable axis cannot describe a reposition; each "
+                    "piece is tried as a turn of the turntable on its own"
                 )
             elif boundaries:
                 report_progress(
@@ -8446,7 +8450,7 @@ class ScannerWindow(QMainWindow):
                 result = turntable.as_reconstruction()
                 report_progress(turntable.statement())
             elif in_pieces:
-                from scanner3d.pieces import assemble_capture
+                from scanner3d.pieces import TurntableFrames, assemble_capture
 
                 registration_record["registration"] = "pieces"
                 result = assemble_capture(
@@ -8455,6 +8459,11 @@ class ScannerWindow(QMainWindow):
                     backend=backend,
                     workers=workers,
                     on_progress=report_progress,
+                    turntable=TurntableFrames(
+                        raws=raw_frames,
+                        depth_scale=depth_scale,
+                        times=capture_frame_times(paths, project_path),
+                    ),
                 )
                 for piece in result.pieces:
                     report_progress(f"  {piece.get('statement', '')}")

@@ -5596,3 +5596,679 @@ settled is not called settled. `TurntableRegistration.settled`, with a test.
   the unsupported vertices are looked at. Suspects, none shown:
   the sheet's two faces inside one truncation band; surface from
   frames between the 64 sampled; what the bed rests on.
+- 2026-11-13, `bed-02`'s export, **the cause: the gate's evidence
+  sample, not the surface.** `export-probe/` beside the capture
+  (`export_probe.py`: the export as it is, the gate's two inputs
+  written out as it is asked; refused at the same 0.849, 47 min).
+  `gate_look.py`: the vertices without a sampled point near them
+  are not one place: 10 to 40% of every slab of the bed along every
+  axis, most at its edges. `gate_dense.py`: the same fused vertices
+  against the same frames taken densely (every 8th frame, every 5th
+  pixel each way, masked and banded as the fusion's are: 1.16
+  million points against the gate's 51,742): 0.9907 lie within the
+  gate's 2.34 mm (median 0.22 mm, 99th percentile 2.29), and of the
+  vertices the gate's sample leaves unsupported 92% have a dense
+  point inside the tolerance. So the fused surface sits on the
+  points it was fused from; the gate's sample does not reach them.
+  *Why here:* the sample is 64 frames by one pixel in 125 whatever
+  the capture, about 800 points a frame 2.2 mm apart on a surface
+  seen square on and far sparser on one seen steeply, and the
+  comparison is at the field's truncation (1.35 mm cells, 2.34 mm).
+  The gate's own note says a bigger object gets a bigger cell,
+  because truncation followed the extent; since the export fuses in
+  blocks (2026-11-09) the voxel stays 0.45 mm on any extent and the
+  surface grows under a sample that does not. The upright bed
+  (248 thousand vertices, its walls seen from above) passed;
+  turned over it is 407 thousand vertices, much of it the inside
+  of walls seen at a slant from below. Nothing changes yet: the
+  gate itself is probed next at denser samples, and a change to
+  what it samples gets its own lines.
+- 2026-11-13, the gate probed at denser samples (probes; numbers
+  read before any line was written, so none of this is a result).
+  `export-probe/` beside `bed-02-flipped`: `gate_budget.py` (the
+  product's `fusion_evidence_sample` and `surface_evidence` on the
+  saved `bed-02` surface, only the policy's three budget fields
+  varied), `gate_pool.py` (the same on six exports already on disk
+  whose poses were saved beside them: `bed-01` twice, `target-02`
+  at four frame strides), `gate_shift.py` (`bed-01`'s mesh moved,
+  scaled and part lifted, the evidence unmoved), `slant_smoke2.py`
+  (one synthetic frame of a plane).
+  - The shipped budget reproduces every record to the last digit
+    on the six (0.9367 to 0.9832 supported) and reads 0.852 on
+    `bed-02`'s saved surface against the export's 0.849 (the
+    surface was saved in float32).
+  - *What the evidence missed.* At the shipped budget `bed-02`'s
+    surface fills 37,713 comparison cells and its evidence 18,695:
+    the sample reaches half the cells the surface occupies.
+  - *The ceiling matters as much as the sample.* A denser sample
+    under the shipped ceiling (`surface_sample_points` 20000)
+    passes `bed-02` at 0.958 to 0.994, but only because the thinned
+    evidence goes over the ceiling, the cell doubles to 2.7 mm and
+    the tolerance to 4.68 mm: a looser test, not a better-fed one.
+    With the ceiling at 200000 the cell stays 1.35 mm and the
+    tolerance 2.34 mm.
+  - *The first dense budget was a bad pattern, and one frame showed
+    it.* 16384 pixels a frame is a raster stride of 16, which
+    divides the 640-pixel row: the samples fall in columns 16
+    pixels apart, not a lattice. One synthetic frame of a plane
+    seen square on at 170 mm reads 0.658 supported at that stride
+    (0.716 at the shipped 125, whose lattice is 9.4 by 13.5
+    pixels); strides 13, 17, 19, 23 and 27 read 1.000. The real
+    captures hid it (256 frames at different angles smear the
+    columns: `bed-02` 0.971), and the first pass over the six
+    exports was at that stride (`pool/first-pass-stride-16/`, not
+    used). Stride 13 (19693 pixels a frame; lattice 3.2 by 4.1
+    pixels, about 1.1 by 1.4 mm at 170 mm: one sample to a
+    comparison cell on a surface seen square on) is the one kept.
+  - *`bed-02` by frames and stride* (ceiling 200000, cell 1.35,
+    tolerance 2.34 throughout; supported / explained):
+    | frames | stride 13 | stride 23 |
+    | --- | --- | --- |
+    | 64 | 0.948 / 0.930 | 0.929 / 0.945 |
+    | 128 | 0.979 / 0.899 | 0.964 / 0.919 |
+    | 256 | 0.988 / 0.873 | 0.978 / 0.897 |
+    256 frames at stride 13 reads what the independent dense sample
+    read (0.9907): the figure has stopped being the sample's. The
+    explained share falls as the sample grows (stray returns fill
+    cells the surface never occupied; a cell counts once however
+    many points are in it) and stays far above its 0.6.
+  - *The six exports at 256 frames, stride 13:* supported 0.9940,
+    0.9961 (`bed-01`), 0.9958, 0.9996, 0.9999, 0.9997
+    (`target-02`), against 0.9367 to 0.9832 as recorded; explained
+    0.940 to 0.972 against 0.995 to 0.997. None changes side.
+  - *Does the denser sample still see a surface that is not where
+    the frames put it?* `bed-01`'s mesh, shipped then dense
+    (supported; R = refused):
+    | case | shipped | dense |
+    | --- | --- | --- |
+    | as exported | 0.937 | 0.994 |
+    | moved 3 / 6 / 10 mm along x | 0.813 / 0.722 / 0.636 R | 0.893 / 0.806 / 0.706 R |
+    | moved 3 / 6 / 10 mm along y | 0.558 / 0.325 / 0.198 R | 0.647 / 0.412 / 0.283 R |
+    | moved 3 / 6 / 10 mm along z | 0.682 / 0.498 / 0.234 R | 0.772 / 0.609 / 0.317 R |
+    | scaled 3% about the centroid | 0.866 R | 0.953 passes |
+    | scaled 5% | 0.609 R | 0.711 R |
+    | a fifth lifted 40 mm | 0.755 R | 0.797 R |
+    One refusal is lost: the 3% scale, which moves nine tenths of
+    the vertices less than the 2.34 mm tolerance (3.7 mm at the
+    farthest), below what the gate says it sees (docs/registration.md: "a uniform scale
+    error; anything below about two truncations"). The shipped
+    sample refused it only because it started 0.06 short. The 3 mm
+    move along x (along the floor) is refused by 0.007. Said
+    plainly: with a sample that reaches the surface, sound exports
+    read 0.994 to 0.9999, so a defect must be the policy's 10% of
+    the surface to be refused, where on these captures it took 4 to
+    8% while the sample was thin. The 0.900 line is not moved in
+    either direction here (agent; the owner may override): there
+    is no real defective export to set a tighter one on.
+  - The pre-fix exports of the deliberately bad captures (wrong
+    band, subject moved) could not be put through: no poses were
+    saved with them, and both are refused by coherence today,
+    before this gate is reached.
+- 2026-11-13, **Block E: the surface gate's evidence sample.
+  Mechanism, lines and forecast, written before it is built.**
+  *Mechanism:* three defaults of `ReadinessPolicy` change and
+  nothing else: `fusion_sample_frames` 64 to 256,
+  `fusion_pixels_per_frame` 2048 to 19693 (raster stride 125 to
+  13), `surface_sample_points` 20000 to 200000. No field is added
+  (records carry their own policy and are read strictly by field,
+  so every record on disk stays readable and stays judged by the
+  policy it was written under). The tolerances, the two shares
+  (0.900, 0.600) and the comparison are untouched. *Why these:*
+  stride 13 is one sample to a comparison cell square on at the
+  working distance and a lattice, not columns; 256 frames is where
+  `bed-02`'s figure meets the independent dense reading; 200000
+  keeps the cell from doubling on anything up to about 0.36 m2 of
+  surface at this voxel (the bed is 0.07). *Cost:* at most 5.04
+  million candidate pixels (3.2 times the points on `bed-02`: 1.98
+  million, about 0.3 GB while the gate runs); 12 s in the probe
+  with the frames' preparation, against an export of 47 min.
+  *Limits, known now:* the frame budget is still a count, so a
+  capture of 10,000 frames is sampled every 40th and a surface
+  seen for under 4 s may have no evidence (a matter for Stage 5's
+  captures, not tuned here); the whole chassis in one field may
+  pass 200000 cells and coarsen as before, which the record
+  states (`sample_cell`, `tolerance`).
+  - **E1** (fleet, targeted): `tests/test_reconstruction_readiness.py`
+    and the export's tests pass with the new defaults, with two
+    tests added: one frame of a plane seen square on is supported
+    (at least 0.99) under the default policy and under 0.90 under
+    the budget it replaces; the default pixel stride does not
+    divide the frame's width and its lattice's two shortest
+    vectors are within a factor of 1.5 of each other.
+  - **E2** (`bed-02` through the product, `tools/headless_export.py`
+    as it is, 8 GB cap): exported, supported at least 0.900.
+    Forecast: 0.985 to 0.990, explained 0.86 to 0.88, 46 to 50
+    min, peak under 4.5 GB.
+  - **E3** (no harm): the six exports on disk through the product's
+    gate at its default policy: all pass both shares, at the
+    probe's figures. And one capture never exported before,
+    `target-03`, through the product: exported; forecast supported
+    0.99 or more.
+  - **E4** (teeth): `gate_shift.py` on `bed-01` at the default
+    policy: every bodily move of 3 mm or more, the lifted fifth
+    and the 5% scale are refused. The 3% scale passes (above).
+  - The full suite once, when E1 to E4 are read.
+- 2026-11-13, **Block T: a part scanned on the turntable in more
+  than one pose, joined at Reconstruct. Mechanism, lines and
+  forecast, written before it is built.** The owner's test
+  (2026-11-12: scan the bed, turn it over, scan it again, see that
+  they match) was met with a tool (`tools/join_scans.py`) on two
+  separate captures. This puts the same thing where a capture
+  made with Pause, turn the part, Resume ends up: a capture in
+  pieces, at Reconstruct. As it stands such a capture has each
+  piece registered frame by frame (the chain the turntable model
+  replaced) and joined over every frame of every piece.
+  *Mechanism,* all in `scanner3d.pieces` and its three callers:
+  1. *Each piece is tried as a turn of the turntable first*
+     (`register_turntable` on the piece's own clouds, frames and
+     times), exactly as a capture in one piece is; a piece that is
+     not one (`TurntableNotDetected`) or whose model is refused
+     (`TurntableUnusable`) is registered frame by frame as today,
+     and the record says which.
+  2. *A piece the model registered is joined on a thinned copy of
+     itself*: at most 384 of its frames when it is the anchor, 192
+     otherwise, by uniform stride (the tool's strides 6 and 12 on
+     the two bed scans, which is the only configuration this join
+     has been shown on). The search, the choice, the refinement,
+     the halves and the same-facing fit are what they are, on
+     those frames. The piece is rigid under its model, so the one
+     motion the join finds places every frame of it; the frames
+     outside the copy are placed by that motion and by nothing
+     else. A piece registered frame by frame is joined on all its
+     frames, as today, so nothing changes for hand-held pieces.
+  3. *Nothing is refined across a join that holds a piece the
+     model registered* (the tool's `joint_refinement=False`):
+     moving its frames one by one against another piece undoes
+     the one axis they were given. The record says the refinement
+     was skipped and why.
+  4. `tools/headless_export.py` takes a capture in pieces through
+     the same join the window uses (it refused them: "use the
+     window"), so the line below is read through the product.
+  A join the live search recorded for such a piece names frames
+  the thinned copy may not hold; it is then not consulted and the
+  piece is searched for, which the record says.
+  *Not in this block:* the live side (what the window shows while
+  the second pose is scanned; the live search lacks the facing
+  tests), a button or wording for "another pose", and more than
+  the two poses of one part on disk.
+  *The test capture:* `20261113-bed-two-poses/bed-both`
+  (`two_piece_capture.py` beside it): `bed-01`'s first 1950 frames
+  as the capture root and `bed-02-flipped`'s 2300 as piece 2,
+  started by resume and not joined, written by the product's own
+  `publish_piece` and `record_piece_end`, frames copied with
+  their times. The larger piece is the anchor, so here the
+  flipped scan anchors and the upright one is joined to it, on
+  384 and 178 frames: the tool's join the other way round, and so
+  not a repeat of it.
+  - **T1** (fleet, targeted): the pieces', export's, command line's
+    and window's reconstruct tests pass, with tests added for: a
+    piece that is a turn is registered by the model inside the
+    join and one that is not falls back, the record saying which;
+    every frame of a thinned piece carries the one motion its
+    copy was joined by; pieces registered frame by frame come out
+    of a run with the turntable attempt exactly as without it;
+    the refinement across pieces is skipped, with its reason,
+    when a member was registered by the model;
+    `tools/headless_export.py` takes a capture in pieces.
+  - **T2** (`bed-both` through `tools/headless_export.py`): both
+    pieces registered by the model; the upright piece joined
+    offline; surfaces both poses saw from the same side lie
+    within 0.10 mm of each other at the median and 0.35 mm at the
+    95th percentile (the tool's join: 0.060 and 0.243; within one
+    scan 0.040 and 0.144); and the placement is within 0.10 mm
+    rms, at the piece's surface, of the tool's join read the same
+    way round. Forecast: joined; 0.06 to 0.09 mm median; within
+    0.05 mm of the tool's.
+  - **T3** (the same run's export, with Block E): coherent,
+    exported, at least 0.900 of the surface supported. Forecast:
+    0.98 or more; 4250 frames fused in 80 to 100 min; peak 7 to 9
+    GB (run under a 12 GB cap, half of what is free).
+  - **T4** (no harm): `20260930-160546`, the hand-held capture in
+    three pieces, through the join with the turntable attempt
+    made: no piece is taken for a turn, and the pieces joined and
+    their placements are C3's, to the last digit. Forecast: so;
+    the attempt adds under 30 s a piece.
+  - **T5** (no line; a reading): the bed's skin in the two-pose
+    mesh against the same skin in the points (1.03 mm between the
+    two scans' points, 2026-11-12). *Why it is asked:* the fusion
+    writes "behind the surface" for one truncation (1.35 mm)
+    behind every sample (`scanner3d.tsdf`: accepted where the
+    signed distance is over minus the truncation, every sample
+    weighing 1), and this skin is thinner than that, so a voxel
+    just outside one face is also "behind" the other face's
+    samples. On paper each face of a sheet thinner than the
+    truncation, seen from both sides, is pushed outward by up to
+    the difference (0.3 mm here), which would be outside the
+    owner's tolerance and is not R10's finding (its plates were 2
+    mm and thicker). `bed-02`'s own mesh already holds walls seen
+    from both sides, so it is read first, as soon as E2 has made
+    it (`mesh_thickness.py`: wall thickness from the mesh's
+    vertices against the registered points', cell by cell).
+    Forecast: the mesh's walls read 0.2 to 0.6 mm thicker than
+    the points' where the wall is under 1.35 mm, and the same
+    within 0.1 mm where it is over 2.7 mm.
+  - The full suite once, when T1 to T4 are read.
+- 2026-11-13, **Block T as built, before any of its lines is
+  read: two things the mechanism above did not say.**
+  1. *A piece the turntable attempt fails on in any way is
+     registered frame by frame*, not only one that is no turn or
+     whose model is refused. The mechanism named those two; an
+     attempt that raises anything else would have left the piece
+     out of the scan ("registration failed"), and a piece must
+     never be lost to an offer (the owner's rule that a frame or a
+     piece that cannot be placed one way is not a reason to refuse
+     more than itself). The record says the attempt failed and
+     with what. Agent's decision; the owner may override.
+  2. *The order pieces are joined in* (best first, by frames on
+     the assembly) counts the frames of the copy a piece is joined
+     on, so a turn thinned to 192 frames is ranked beside a
+     hand-held piece by 192 and not by its 2000. It decides order
+     only, never whether a piece joins. Left as it is; it matters
+     only with three or more pieces of both kinds, which nothing
+     on disk is.
+  One older test said a capture in pieces is never offered to the
+  turntable model (`tests/test_tracking_recovery.py`); it now says
+  what is true: the capture as a whole never is, each piece is, and
+  the stand-in there answers "not a turn". The window's and the
+  command line's tests keep refusing the whole capture to the model
+  and now read the frames and times handed to the join.
+  *Smoke, not a line:* the thirteen new test functions of
+  `tests/test_pieces.py` called directly on this PC
+  (`t1_smoke.py`, a scratch script) pass; the first run failed two
+  of them on the test's own sizes (a thinned copy of 4 frames is
+  under the 6 the halves need), fixed in the test. ruff, the
+  format check and mypy (254 files) are clean.
+- 2026-11-13, **Block E read: E1 to E4 met; the flipped bed's own
+  mesh exports.** No criterion moved; three defaults did (256
+  frames, one pixel in 13, the cell held to 200000 points).
+  - **E1 met.** Fleet job `b5876d1246a3adcb12f71b76d074bbd4`
+    (heavy), the ten readiness and export test files: 314 passed
+    in 93 s. ruff, the format check and mypy (254 files) clean.
+    *Smoke, not a line:* the five test functions the change
+    touches were called directly on this PC first (`e1_smoke.py`,
+    a scratch script) and passed.
+  - **E2 met.** `bed-02-flipped` through
+    `tools/headless_export.py` as it stood, 8 GB cap: exported
+    (407,279 vertices, `bed-02-flipped/reconstruction-0001`),
+    supported 0.9880 against 0.900 (it was 0.852 and refused),
+    explained 0.8731, cell 1.35 mm, 37,714 surface points against
+    42,891 of evidence. Forecast 0.985 to 0.990 and 0.86 to 0.88:
+    right. Forecast 46 to 50 min: 44 min 21 s (load average about
+    20 from other sessions), just under. Forecast peak under 4.5
+    GB: wrong, 4.70 GB.
+  - **E3 met.** The six existing exports at the default policy:
+    supported 0.9940 to 0.9999, explained 0.9403 to 0.9719, every
+    one at the 1.35 mm cell (`block-e/e3-*.json`); and a fresh
+    export of `target-03` through the product: exported (192,644
+    vertices), supported 0.9969, explained 0.9641, 42 min 39 s,
+    peak 4.59 GB.
+  - **E4 met.** `bed-01`'s mesh at the default policy: as
+    exported 0.994, passes; moved 3, 6 and 10 mm along x 0.893,
+    0.806, 0.706; along y 0.647, 0.412, 0.283; along z 0.772,
+    0.609, 0.317; scaled 5% 0.711; a fifth of it lifted 40 mm
+    0.797: all refused. Scaled 3% 0.953, passes, as the line said
+    it would (nine tenths of its vertices move under the 2.34 mm
+    tolerance). `block-e/e4-bed-01-shift.json`.
+  - The full suite is run once with Block T's, below.
+  Evidence: `20261112-truck-bed-flip/export-probe/block-e/`.
+- 2026-11-13, **T5's first reading, on `bed-02`'s own mesh: the
+  fused mesh makes a wall thinner than the truncation, seen from
+  both sides, thicker than the points do. Forecast right; outside
+  the owner's tolerance for the thinnest walls; not fixed here.**
+  `mesh_thickness.py` on E2's export against the same run's poses
+  (every fourth frame, 1,116,799 points; 407,279 vertices), wall
+  thickness from a surface point back along its normal to the
+  surface facing the other way, once on the points and once on the
+  mesh's vertices, compared in 4 mm cells holding five readings of
+  each (604 cells). Mesh minus points, by the thickness the points
+  give (`thickness_bins.py`):
+
+  | points' wall, mm | cells | median | 10th to 90th percentile |
+  |---|---|---|---|
+  | under 0.8 | 15 | +0.47 | +0.27 to +0.72 |
+  | 0.8 to 1.1 | 28 | +0.42 | +0.23 to +0.51 |
+  | 1.1 to 1.35 | 172 | +0.17 | 0.00 to +0.31 |
+  | 1.35 to 1.8 | 265 | +0.05 | -0.08 to +0.21 |
+  | 1.8 to 2.7 | 120 | -0.03 | -0.16 to +0.07 |
+
+  Under one truncation (215 cells) the median is +0.22 mm;
+  over it +0.02. Forecast: 0.2 to 0.6 mm thicker under 1.35 mm:
+  right. "The same within 0.1 mm over 2.7 mm" cannot be read:
+  four cells, and a reading that looks 4 mm around itself does not
+  hold a wall that thick; what can be said is that from 1.35 mm up
+  the mesh and the points agree to 0.05 mm at the median. *What it
+  means:* the registration and the join are not at fault (the
+  points read the skin at 1.03 mm); the fusion writes "behind the
+  surface" for one truncation at full weight, and a sheet thinner
+  than that has each face pushed out by the other face's samples.
+  A wall of 1 mm comes out of the mesh about 1.4 mm, against a
+  tolerance of 0.2 mm. *What is done about it:* nothing in this
+  block. It is a change to the fusion (a shorter band behind the
+  surface, weights that fall off behind it, which
+  `WeightPolicy.RAMPED_BEHIND` already is, or samples integrated
+  only into the side they face), it belongs to Stage 4, it changes
+  every mesh, and it gets its own lines before it is built. It is
+  reported to the owner. Evidence:
+  `20261113-bed-two-poses/thickness/`.
+- 2026-11-13, **T1 met.** Fleet job
+  `e3637d8c0f74ab53f57586338600c14e` (heavy), the fourteen test
+  files of the pieces, the join tool, the headless export, the
+  command line's and the window's reconstruct, pause and recovery:
+  302 passed in 220 s. The submission before it
+  (`bbedd2b18b7ac07eed5e09050d8769c9`) never ran a test: the
+  worker's `incus launch` failed on heavy and the job ended in
+  under a second; resubmitted unchanged. *Smoke, not a line:* the
+  six test functions of `tests/test_headless_export.py` called
+  directly on this PC (`t1_tool_smoke.py`) passed before the fleet
+  run.
+- 2026-11-13, **T2 read: the two poses join in the product; three
+  of its four parts met, the placement against the tool's not
+  (0.20 mm rms against 0.10). Cause found: the join's last fit
+  stops about 0.2 mm short of the place its own surfaces define.**
+  `bed-both` through `tools/headless_export.py` (12 GB cap).
+  - *Both pieces registered by the model:* met. Piece 1 (upright)
+    925.77 frames a turn, piece 2 (flipped) 928.33, each as the
+    scan alone registers.
+  - *The upright piece joined offline:* met. Joined on 178 of its
+    1950 frames to the flipped piece's 384 of 2300; 12 distinct
+    placements among its windows, 3 weighed; halves 0.07 and 0.08
+    mm RMS from the whole; the same-facing fit took 90,141 pairs
+    (0.135 mm weighted RMS) and moved the piece 1.44 mm RMS and
+    0.46 degrees from where it was confirmed; no refinement across
+    the pieces, with the reason. The join took 1024 s (two models
+    of about 8 min, the join itself about a minute). Coherent.
+  - *Same-side surfaces within 0.10 mm at the median and 0.35 at
+    the 95th percentile:* met, 0.062 and 0.254 (the tool's join:
+    0.060 and 0.243; the floor inside one scan 0.040 and 0.144;
+    the skin reads 1.01 mm). Forecast 0.06 to 0.09: right. Read
+    with `facing_measure.py`, the script the tool's join was read
+    with, on the same frames.
+  - *The placement within 0.10 mm rms of the tool's, at the
+    piece's surface:* **not met**, 0.20 mm rms (0.31 at worst)
+    over the flipped scan's points, the two scans' own
+    registrations being the same in both runs (to 0.004 mm).
+    Forecast "within 0.05": wrong. *Cause, found before anything
+    changes* (`two_pose_optimum.py`): each join, refitted on its
+    same-side partners by the measuring script (each point's
+    normal from its own frame, 30 rounds, every point of the
+    sample), moves about 0.20 mm, and the two refitted joins then
+    lie 0.017 mm rms apart (0.031 at worst). So there is one
+    place, both joins are about 0.2 mm from it in different
+    directions, and the 0.10 line asked the join to repeat better
+    than its last fit does. The same-side reading barely feels it
+    (0.062 to 0.058 at the median), which is why J4 and this
+    block's third part pass either way. The line is not moved.
+    What would meet it is the join's same-facing fit carried to
+    the place the measuring refit finds (per-frame normals, more
+    rounds, more points); that is a change of mechanism with its
+    own lines, and it is the next block, not this one.
+  *A wrong instrument, recorded:* the first reading of the third
+  part was by a script written for this block
+  (`two_pose_measure.py`) that takes normals from the merged
+  cloud. It read 0.076 and 0.753, a failure at the 95th
+  percentile. The same script reads the tool's join 0.071 and
+  0.703 (`two_pose_tail.py`), and the tail is one band along the
+  part where the "same-side" partner is the other face of the 1 mm
+  skin (signed distance -0.9 to -1.0 mm): the merged-cloud normal
+  mixes the two faces of a thin wall, which is what
+  `facing_measure.py` was written to avoid on 2026-11-12. That
+  reading is set aside and the line is read with the instrument
+  the reference figures came from. Its rigid-fit comparison of the
+  two placements does not use normals and stands.
+  Evidence: `20261113-bed-two-poses/run/`.
+- 2026-11-13, **T3 met: the two poses export as one mesh.** The
+  same run as T2: coherent (the weakest image-matched pair 100%
+  within 1.5 mm; of the frames given one pose, the weakest pair
+  99%), exported, 547,640 vertices and 1,049,949 faces at 0.45
+  mm in 251 blocks (`bed-both/reconstruction-0001`), 0.9930 of
+  the surface supported against 0.900, 0.8981 of the evidence
+  explained, cell 1.35 mm. Forecast 0.98 or more: right. Forecast
+  80 to 100 min: 79 min 36 s, just under. Forecast peak 7 to 9
+  GB: right, 7.43 GB.
+- 2026-11-13, **T5 on the two-pose mesh, and a correction to the
+  first reading's "what it means": the mesh thickens a thin wall
+  only where the wall was seen near square-on from both sides. The
+  bed's floor, seen at a slant in both poses, comes out right.**
+  `mesh_thickness.py` on `bed-both`'s export (every eighth frame,
+  1,044,030 points; 547,640 vertices; 1187 cells): where the
+  points give a wall under 1.35 mm (635 cells) the mesh reads it
+  0.00 mm thicker at the median, not the +0.22 of `bed-02`'s own
+  mesh. Split by the most square-on view any camera of the run had
+  of the wall (`thickness_by_facing.py`), mesh minus points:
+
+  | most square-on view, degrees off the normal | `bed-02` alone | the two poses |
+  |---|---|---|
+  | 0 to 15 | +0.20 (126 cells) | +0.19 (156) |
+  | 15 to 30 | +0.22 (83) | +0.18 (36) |
+  | 30 to 45 | (3 cells) | -0.05 (36) |
+  | 45 to 60 | none | -0.09 (279) |
+  | 60 to 90 | none | -0.02 (128) |
+
+  *Why:* the fusion's distance is taken along the camera's depth,
+  not along the surface normal, so a 1 mm sheet seen 45 degrees
+  off its normal is 1.4 mm deep along the ray, past the 1.35 mm
+  truncation, and the far face's samples never reach the voxels
+  outside the near face. The floor of the bed is seen from a
+  camera raised over the turntable, at 45 degrees and more in both
+  poses; the side walls turn to face the camera. The first
+  reading's sentence "a wall of 1 mm comes out of the mesh about
+  1.4 mm" is true of walls seen within about 30 degrees of
+  square-on from both sides and of nothing else; it is corrected
+  here and stands corrected in the memory note. The forecast (0.2
+  to 0.6 mm under 1.35 mm) was right for `bed-02` and wrong for
+  the floor, for a reason the paper argument left out. *What it
+  leaves:* thin walls seen square-on from both sides read about
+  0.2 mm thick (0.4 to 0.5 under 1.1 mm, on 43 cells of
+  `bed-02`), at or past the owner's tolerance; Stage 4's fusion,
+  its own lines, as before. The reading's own limit: the points'
+  thickness takes normals from the merged cloud, which mixes the
+  faces of walls much under 1 mm, so the rows under 0.8 mm are
+  few and soft.
+- 2026-11-13, **T4 met: the turntable attempt leaves the hand-held
+  capture in three pieces as it was.** `pieces_turn_attempt.py` on
+  `20260930-160546` (137 frames; pieces of 88, 21 and 28), the
+  join run without and with the attempt in one process: no piece
+  is taken for a turn ("the N frames do not repeat: less than one
+  turn of a turntable, or not a turntable at all", all three);
+  every pose is the same to the last digit with and without; the
+  placements are C3's record's to the last digit, and the pieces
+  are anchor, joined offline, joined offline as there. The attempt
+  took 0.2 s on piece 1 and under 0.05 s on the others. Forecast
+  "so; under 30 s a piece": right. The runner's own line "piece
+  records the same, with and without" reads false: the records
+  differ only in the feature search's clock readings (seconds
+  fields), which the runner compared with everything else; every
+  other field is equal. 5 min 33 s for both runs, peak 1.0 GB.
+  Record: `20261113-bed-two-poses/no-harm/`.
+- 2026-11-13, **the full suite, for Blocks E and T: 5717 passed, 48
+  skipped, in 34 min 30 s** (fleet job
+  `fab7f7ce8b5765c26c6a72a76d0d9055`, heavy, the tree T4 ran on;
+  nothing in `src`, `tests` or `tools` changed after). Block T's lines stand: T1, T3 and T4 met, T5 read, T2
+  met in three parts and not in its placement, which the probes
+  below take up.
+- 2026-11-13, **probe, T2's unmet placement line: the dense refit
+  is one place on disjoint halves of the points, and what
+  separates the product's join from it is mostly a shift across
+  the bed's width.** T2's entry called the two refitted joins "one
+  place" on their agreeing to 0.017 mm; both refits used the same
+  sampled points, so that showed one optimum of one sample and no
+  more. `refit_repeat.py` on `run/facing-measure.npz`: the refit
+  made again on disjoint random halves of the upright points and
+  of the flipped points lands 0.007 to 0.017 mm rms from the first
+  refit (0.033 worst), and the four half-fits 0.007 to 0.020 from
+  each other (0.042 worst). So it is one place as far as the
+  points go. Not shown: that other frames, or other registrations
+  of the two turns, find it; every fit here stands on the same
+  frames' poses. The first refit's motion of the flipped piece,
+  along the bed's own axes (long, wide, thin): means -0.006,
+  -0.146, +0.078 mm; rms 0.080, 0.163, 0.086. A shift across the
+  width and a smaller one through the thickness, not a slide along
+  the length.
+- 2026-11-13, **probe, the same line: both the data and the
+  estimator of the join's same-facing fit carry it off the dense
+  refit, about half each.** `fit_ablation.py`, the frames of
+  `facing_measure.py` (upright one in 6, flipped one in 12), four
+  fits from the product's join: the data the product fits on (each
+  frame's 2200-point registration cloud, normals by
+  `pieces._seen_surface`) or the dense refit's (3000 points a
+  frame from the depth image, each normal from its own image),
+  under the product's estimator (the first same-facing of 8
+  neighbours, gates 2 / 1.5 / 1 mm, Huber 1.5) or the refit's (of
+  16, gate 1.5 mm, the worst tenth trimmed). Where each leaves the
+  flipped piece, rms (worst) from the dense refit:
+
+  | | the refit's estimator | the product's estimator |
+  |---|---|---|
+  | dense data | 0.000 (the refit itself) | 0.064 (0.134) |
+  | the product's data | 0.095 (0.190) | 0.205 (0.388) |
+
+  The last cell is the product's own fit on these frames, and it
+  did not stay at the product's join (made on other frames, the
+  upright piece moving): it moved 0.213 mm from it. So the
+  product's fit lands some 0.2 mm apart on different frames of one
+  capture, which is the size of T2's miss. The dense refit is the
+  yardstick here and not a truth: no join of the bed has one. What
+  can be measured is which fit is one place whatever frames it is
+  given; `fit_frames_repeat.py` asks that next.
+- 2026-11-13, **probes, the same line: each fit is one place on
+  other frames, and none is one place when the two pieces swap
+  roles. The dense refit is not the yardstick T2's entry took it
+  for.** `fit_frames_repeat.py`: the four fits made again on
+  frames halfway between the first set's (no frame or point
+  shared; the two turns' registrations are), rms from the same
+  fit on the first frames: dense data 0.024 (refit's estimator)
+  and 0.023 (product's); the product's data 0.040 and 0.049. So
+  the 0.213 mm the product's fit moved off the product's join in
+  the ablation was not a scatter over frames. `fit_swapped.py`:
+  the same four fits with the upright piece moving onto the
+  flipped one, turned back, against the forward fit: dense data
+  0.115 (refit's estimator) and 0.080 (product's); the product's
+  data 0.142 and 0.178. The product's fit made that way round, as
+  the product made it, stays 0.058 mm from the product's join. So
+  every one of these fits leans one way or the other by which
+  piece it treats as the fixed surface, by 0.08 to 0.18 mm, and
+  the two refits that "agreed to 0.017 mm" agreed because both
+  were made the same way round. T2's line (0.10 mm against the
+  tool's join) set two such fits against each other. *Corrected:*
+  T2's "the join's last fit stops about 0.2 mm short of one place"
+  is withdrawn; what the readings show is a join known to 0.1 to
+  0.2 mm on this part, with the direction of the fit as the
+  largest term. The line is not moved. Next probe
+  (`fit_symmetric.py`): one motion solved on both sets of pairs at
+  once, which has no direction; whether it is one place on other
+  frames and on either data.
+- 2026-11-13, **probe: a fit with no direction is one place on
+  other frames (0.018 mm dense, 0.032 the product's data); the two
+  data still put it 0.10 mm apart.** `fit_symmetric.py`: each
+  round pairs the flipped piece's points with the upright one
+  along the upright one's normals and the upright one's points
+  with the flipped one along the flipped one's, same-facing only,
+  each set trimmed of its worst tenth and given the same total
+  weight, one motion solved on both. Roles swapped: the same
+  placement to 0.0002 mm, as the construction says. Other frames
+  against the first: 0.018 mm rms (0.030 worst) on dense data,
+  0.032 (0.050) on the product's. It lies 0.10 to 0.11 mm from the
+  one-way dense refit, 0.22 from the product's join on dense data
+  and 0.13 on the product's. The product's data against dense
+  data, same fit: 0.096 mm on the first frames, 0.113 on the
+  others, so a lean of the data and not a scatter. What in the
+  data, the points kept or the way the normal is taken, is
+  `fit_normals.py`'s question.
+- 2026-11-13, **probe: of the 0.10 mm between the two data, which
+  points are kept is the larger part (0.065) and how the normal is
+  taken the smaller (0.034).** `fit_normals.py`: the dense frame's
+  own points (the very points of `facing_measure.py`, to 0.00002
+  mm), their normals taken the product's way
+  (`pieces._seen_surface`), under the fit with no direction. From
+  the same points with each normal taken from its own image: 0.034
+  mm rms (0.052 worst). From the product's data: 0.065 (0.136).
+  The cloud's normal lies 6 degrees from the image's at the
+  median, 16 at the 90th percentile, and over 30 on 1.8% (upright)
+  and 2.6% (flipped) of the points. The dense frame keeps a pixel
+  only where every pixel of its window is in the band and no two
+  neighbours step in depth; the registration cloud keeps points
+  beside edges, where a structured-light pixel reads between the
+  two surfaces. So there is a reason beyond agreement to fit on
+  the dense frame's points: they are the ones that lie on one
+  surface.
+- 2026-11-13, **Block J: the join's last fit with no direction, on
+  the depth images' own points. Mechanism, lines and forecast,
+  written before it is built.** *What the probes above leave:* on
+  the bed in two poses the placement a join ends at depends on
+  which piece the fit treats as fixed (0.08 to 0.18 mm) and on
+  which points it is given (0.10 mm), and on nothing else that
+  was tried (other frames: 0.02 to 0.05 mm). T2's unmet line set
+  two joins made opposite ways round against each other. A join
+  should not have a way round.
+  *Mechanism,* in `scanner3d.pieces` and its callers:
+  1. *One more fit after the same-facing fit, where that fit was
+     used,* starting where it ended: each round pairs the piece's
+     points with the assembly along the assembly's normals and the
+     assembly's points with the piece along the piece's,
+     same-facing only (`FACING_COSINE`), the first such of 16
+     neighbours within 1.5 mm; each set of pairs is trimmed of its
+     worst tenth and given the same total weight; one motion is
+     solved on both. At most 30 rounds, ended when a round moves
+     the piece less than `FACING_SETTLED_MM`. This is
+     `fit_symmetric.py`'s fit and nothing is changed from it but
+     the stop.
+  2. *Its points are the depth images' own* where the caller hands
+     the join the capture's frames (the window, the command line
+     and `tools/headless_export.py` all hold them): 3000 points of
+     each frame of the join's copies, spread evenly over
+     `dense_fit.dense_frame`'s points, each with the normal of its
+     own image. Where the frames are not handed over, the
+     registration clouds and `_seen_surface`'s normals, as the
+     same-facing fit uses.
+  3. *It is used on the same terms as the fit before it:* ended on
+     its own, on at least `FACING_MIN_PAIRS` pairs each way, and
+     the piece's surface left within `HALF_SURFACE_RMS_MM` of
+     where it was confirmed; otherwise the same-facing fit's
+     placement stands. The record says which, why, the pairs each
+     way, and how far it moved the piece. Where the same-facing
+     fit was not used this fit is not run, so a join that fit
+     leaves alone (the hand-held capture `20260930-160546`) is
+     left alone.
+  *Not in this block:* the same-facing fit itself (its gates, its
+  Huber weights and its data stay; it is what brings a piece from
+  1.4 mm away to where this one starts, and this fit was only
+  probed from there); the search, the choice and the halves; the
+  turntable model's own pairs.
+  - **J1** (fleet, targeted): the pieces', export's, command
+    line's and window's reconstruct tests pass, with tests added
+    for: the fit finds the same placement with the roles of the
+    two sides swapped; it recovers a known small motion of a
+    thin sheet seen from both sides, on same-facing pairs only;
+    it is not run where the same-facing fit was not used; a fit
+    that does not end or would move the piece too far leaves the
+    same-facing fit's placement, with the reason; the depth
+    images' points are used when the frames are handed over and
+    the clouds when not.
+  - **J2** (`bed-both` through `tools/headless_export.py`, and the
+    tool's join of the two captures made again with the same
+    code): the product's placement is within 0.10 mm rms, at the
+    piece's surface, of the tool's (T2's line, unmoved, read as
+    `two_pose_optimum.py` read it); and within 0.05 mm rms of
+    `fit_symmetric.py`'s dense fit on the first frames. Forecast:
+    0.03 to 0.06 mm from the tool's; 0.02 to 0.04 from the
+    probe's.
+  - **J3** (the same run): surfaces both poses saw from the same
+    side, by `facing_measure.py`: no worse than T2's 0.062 mm
+    median and 0.254 mm 95th percentile by more than 0.005 and
+    0.010. Forecast: 0.058 to 0.062 and 0.24 to 0.26; the fit
+    with no direction is not expected to read better here than
+    the one-way refit, which was fitted on this very measure.
+  - **J4** (no harm): `20260930-160546` through the join with the
+    capture's frames handed over: the same-facing fit is unused
+    on every join as in C3's record, this fit is not run, and the
+    placements are C3's to the last digit.
+  - **J5** (cost, on J2's run): the fit and the reading of its
+    points add under 6 min to the join (17 min in T2) and the
+    run's peak stays under 9 GB. Forecast: 3 to 5 min; peak as T3
+    (7.4 GB, set by the fusion).
+  - The full suite once, when J1 to J5 are read.
+  *What J2 cannot show,* stated now: that the placement is right.
+  The bed has no CAD and no join of it has a truth; J2 shows that
+  two joins made opposite ways round, on different frames, come
+  to one place. The owner's calipers on the floor's thickness
+  (asked, not yet answered) are the only outside check in reach.
