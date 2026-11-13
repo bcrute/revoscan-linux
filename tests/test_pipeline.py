@@ -271,11 +271,10 @@ def test_main_scenario_has_enough_revisits_to_exercise_the_split() -> None:
     # BOTH scores, not ``optimised``. The split is what this precondition is
     # about, and the split ran whenever both scores exist. Whether the optimised
     # poses are then RETURNED is a separate judgement made against the held-out
-    # set, and on this scene it goes the other way: the tracker's chain is
-    # already within a few degrees of the truth, so the pose graph makes
-    # held-out agreement worse and ``reconstruct_sweep`` correctly hands back
-    # the chain. Asserting ``optimised`` here would be asserting that the
-    # chain is bad enough to need fixing.
+    # set, and asserting it here would be asserting that the chain is bad
+    # enough to need fixing. (Until 2026-11-11 it went against the pose graph
+    # on this scene, 0.38 degrees made worse, because the chain's steps were
+    # handed to it inverted; the right way round it is 0.38 made 0.26.)
     assert result.chained_score is not None
     assert result.optimised_score is not None
 
@@ -360,7 +359,7 @@ def test_held_out_partition_no_overlap_no_loss(monkeypatch: pytest.MonkeyPatch) 
 
     # The SPLIT, not the acceptance - see
     # ``test_main_scenario_has_enough_revisits_to_exercise_the_split`` for why
-    # the two came apart on this scene.
+    # the two are kept apart.
     assert result.chained_score is not None
     assert result.optimised_score is not None
     # Scored exactly twice: once against the chained poses, once against the
@@ -381,6 +380,38 @@ def test_held_out_partition_no_overlap_no_loss(monkeypatch: pytest.MonkeyPatch) 
         "a held-out closure was also given to the optimiser - the module's central "
         "claim (scoring against evidence the optimiser never fit) is false"
     )
+
+
+def test_the_chain_is_handed_to_the_pose_graph_as_steps_it_already_agrees_with(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The chain's own steps, as edges, are the chain: the pose graph must find
+    nothing to correct in them before a single revisit is added. Until
+    2026-11-11 each was handed over inverted, a disagreement of twice the
+    step on every one, and the optimiser was asked to reconcile the revisits
+    with a chain walked backwards.
+    """
+    import scanner3d.pipeline as pipeline_module
+    from scanner3d.posegraph import PoseEdge, edge_residuals
+    from scanner3d.posegraph import optimise_poses as original_optimise
+
+    handed: list[tuple[list[Rigid], list[PoseEdge]]] = []
+
+    def spy_optimise(nodes, edges, **kwargs):
+        handed.append((list(nodes), list(edges)))
+        return original_optimise(nodes, edges, **kwargs)
+
+    monkeypatch.setattr(pipeline_module, "optimise_poses", spy_optimise)
+    _run(_looping_clouds(), workers=1, backend="python")
+
+    assert len(handed) == 1
+    nodes, edges = handed[0]
+    steps = [edge for edge in edges if edge.protected]
+    assert len(steps) == len(nodes) - 1
+    assert [(edge.i, edge.j) for edge in steps] == [(k, k + 1) for k in range(len(nodes) - 1)]
+    for residual in edge_residuals(nodes, steps):
+        assert residual.rotation_error_radians < 1e-6
+        assert residual.translation_error < 1e-6
 
 
 # --- 2. too few revisits: the module must refuse to invent confidence -----------------

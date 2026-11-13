@@ -30,6 +30,7 @@ import dataclasses
 import functools
 import json
 import math
+import random
 from collections.abc import Sequence
 from types import SimpleNamespace
 from typing import cast
@@ -892,6 +893,62 @@ def test_eviction_is_deterministic_and_every_bound_holds_over_a_long_sequence() 
         runs.append(tracker.keyframes)
 
     assert runs[0] == runs[1]
+
+
+def _tilted_walk(seed: int, short: int) -> IncrementalTracker:
+    """Thirteen keyframes on turns about wandering axes, step ``short`` the smallest.
+
+    One more than the bound, so the last step evicts; the keyframes either side
+    of the short step are the closest pair, and both may go.
+    """
+    rng = random.Random(seed)
+    tracker = IncrementalTracker(policy=ADJACENT_ONLY_POLICY)
+    assert tracker.offer(_grid()).accepted
+    steps = []
+    for step in range(1, tracker.policy.max_keyframes + 1):
+        axis = (rng.gauss(0.0, 0.1), 1.0, rng.gauss(0.0, 0.1))
+        degrees = KEYFRAME_MIN_DEGREES + (0.1 if step == short else 1.0 + 0.5 * rng.random())
+        # About a spindle off the origin, as a turntable's is: the poses then
+        # carry translations, which is where the two ways round part company.
+        steps.append(rotation_about_axis(axis, math.radians(degrees), through=(9.0, -4.0, 60.0)))
+    _walk(tracker, steps)
+    return tracker
+
+
+def test_two_keyframes_are_as_far_apart_whichever_of_them_is_asked() -> None:
+    """The number an eviction ranks by, taken from either end of a pair.
+
+    From one pose to another and back are the same distance on paper and not in
+    the last bits; the pair's score must not be the one or the other by which
+    keyframe is being scored.
+    """
+    tracker = _tilted_walk(seed=0, short=6)
+    poses = tracker.poses
+    pairs = [(a, b) for a in tracker.keyframes for b in tracker.keyframes if a < b]
+    one_way = [IncrementalTracker._pose_distance(poses[a], poses[b]) for a, b in pairs]
+    back = [IncrementalTracker._pose_distance(poses[b], poses[a]) for a, b in pairs]
+    assert one_way != back, "these poses do not show the difference this test is about"
+    for a, b in pairs:
+        assert tracker._keyframe_gap(a, b) == tracker._keyframe_gap(b, a)
+
+
+def test_of_the_closest_pair_the_lower_index_is_evicted_whichever_way_the_rounding_falls() -> None:
+    """ "Ties go to the lowest index", for the tie every eviction has.
+
+    Found 2026-11-12: the closest pair's two scores were one distance taken both
+    ways, so the last bit chose the victim, and two runs of one capture whose
+    poses agreed to thirteen places held different keyframes from there on.
+    """
+    lower_is_further, lower_is_nearer = 0, 0
+    for seed in range(60):
+        before = _tilted_walk(seed, short=6)
+        poses = before.poses
+        one_way = IncrementalTracker._pose_distance(poses[5], poses[6])
+        back = IncrementalTracker._pose_distance(poses[6], poses[5])
+        lower_is_further += one_way > back
+        lower_is_nearer += one_way < back
+        assert 5 not in before.keyframes and 6 in before.keyframes, seed
+    assert lower_is_further and lower_is_nearer, "the rounding fell one way only"
 
 
 def test_the_anchor_and_the_most_recent_keyframes_are_never_evicted() -> None:

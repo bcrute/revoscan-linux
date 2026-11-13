@@ -476,7 +476,9 @@ more than one piece to it.
    that placement refined over every point of every frame that lands on the
    assembly (fitted to samples, 160546's pieces moved 0.3-1.0 degrees with the
    sample) and held to the search's convergence, residual, matched, used and
-   overlap gates.
+   overlap gates. Where the accepted windows name more than one distinct
+   placement (apart by more than 3 degrees or 1.95 mm at a frame), the choice
+   is no longer one window's: see "A choice among distinct placements" below.
 3. Self-confirmation replaces two agreeing searches. The landing frames are
    split into two disjoint halves of alternate frames (an earlier-and-later
    split refused a piece placed within 0.23 degrees of truth because the later
@@ -497,6 +499,10 @@ more than one piece to it.
    dropped as `piece_not_joined`). The largest joined assembly is exported.
 6. One joint refinement over every placed frame of every joined piece, with
    revisit pairs across the seams.
+
+Since 2026-11-12 a confirmed piece is joined at a placement fitted once more
+on the surfaces both sides saw from the same side (below); whether it joins is
+decided before that, by the gates above, which the fit does not touch.
 
 The CLI prints one line per piece (`the anchor`, `joined live`, `joined
 offline`, `LEFT OUT` with the reason, the halves and their spread) and
@@ -541,6 +547,94 @@ the stretch where tracking was about to lose the object). Readiness then
 refused 160546 for coverage (0.45 of the surface seen from two directions
 against 0.50) and 150210's first Resume likewise (0.38); 150210's second
 Resume passed (162 frames).
+
+### A choice among distinct placements (since 2026-11-12)
+
+Until 2026-11-12 the one accepted window with the most overlap said where a
+piece goes. On a part with a look-alike that is a coin toss: the truck bed
+scanned upright and again turned over, its ends out of frame, has two
+placements 179.6 degrees apart, and the whole scan was put end for end in every
+run (1.67 to 1.84 mm residual at 0.45 overlap) while its halves landed the
+right way round, so the cross-check refused the join every time.
+
+Now `_search` keeps every accepted window, `_distinct` groups them into
+placements that differ (by more than 3 degrees or 1.95 mm at a frame,
+`placement_agreement`), and where there is more than one `_choose` refines the
+best three (`MAX_CANDIDATES`, for cost only) over the frames and takes the one
+that clears the refinement's gates with the most overlap, then the least
+residual. A search with one distinct placement returns what it always did and
+fits nothing more. The record lists every candidate, weighed or not. On the
+bed the end-for-end candidate fits at 1.835 mm and 0.45 overlap and the right
+one at 0.811 and 0.55; the whole then lies 0.02 to 0.07 degrees from the
+reference in all three joins tried.
+
+Its limits. "Distinct" splits one placement into several (windows place a
+piece to half a degree and a few millimetres): five of the bed's seven were
+the right way round, so the three weighed need not include every real
+alternative. And a half of a single turn of the bed (39 frames) still cannot
+be told end for end by any of its windows, so a join of one turn against one
+turn is refused; with both turns of each scan it is made.
+
+### The placement from surfaces that face the same way (since 2026-11-12)
+
+The refinement that confirms a piece pairs each point with the nearest point
+of the assembly whichever way it faces. Where the piece shows the other face
+of a sheet the assembly already holds (a floor seen from above and then,
+turned over, from below) those pairs pull the two faces together through the
+sheet. On the bed the confirmed placement lay 1.5 to 1.7 mm RMS and half a
+degree from the one that fits the surfaces both scans saw from the same side.
+
+So once a piece is confirmed, and only then, `_facing_fit` fits its placement
+once more on pairs that face the same way and no others: every point carries a
+normal turned toward the camera that saw it, and a point of the piece is
+paired with the nearest of its eight nearest assembly points inside the gate
+whose normal lies within 60 degrees of its own (`FACING_COSINE`, the
+turntable's `SAME_FACING`). Point-to-plane, Huber weights, gates 2.0, 1.5 then
+1.0 mm, to a step under 0.001 mm or 30 rounds. It is used only where it ended
+on its own, on at least 2,000 pairs, and moved the piece's surface no further
+than the 2.0 mm its halves were held to; otherwise the confirmed placement
+stands and the record (`facing_fit` beside the placement) says why. Which
+pieces join is decided before it runs, by gates it does not touch.
+
+The normals matter as much as the pairs. A normal taken from a point's
+nearest neighbours among all the frames of a scan spans both faces of a wall
+a millimetre thick: on the upright bed one normal in seven was more than 30
+degrees out, on exactly the surfaces the two scans share, and the fit built
+that way left the floor between the scans tilted (0.10 to 1.65 mm thick). So
+a normal is taken first from the point's twelve nearest in its own frame (one
+frame sees one face), turned toward that frame's camera, and then again from
+those of its 24 nearest among every frame whose first normal lies within 60
+degrees of its own, where there are eight. A neighbourhood has to be of one
+face, as a pair has.
+
+| Measured 2026-11-12 | Result |
+| --- | --- |
+| The bed, upright and turned over, all frames of both (`tools/join_scans.py`) | joined; the surfaces both scans saw from the same side 0.060 mm apart (median), 0.243 at the 95th percentile; two turns of one scan read 0.040 / 0.144 |
+| The sheet between the two scans | 1.03 mm (0.61 to 1.58, 5th to 95th percentile) |
+| Known truth, 18 two-piece scenes, the pieces given their true poses | the confirmed placement 0.030 to 0.133 mm RMS from the truth, the fit 0.012 to 0.035, nearer in all 18, in 7 to 15 rounds |
+| The same scenes, the pieces registered by the tracker | 0.20 to 1.83 before, 0.22 to 1.78 after: the piece's own drift is the error and the fit does not touch it |
+| 160546, the real capture scanned in pieces | the same pieces joined; the fit was still moving at 30 rounds on both and was not used |
+
+Its limits. On 160546 the fit, let run, ends after 58 and 75 rounds 0.8 and
+1.4 mm from the confirmed placement; that capture has no truth, its anchor's
+registration is known to be smeared in places, and nothing says which
+placement is right, so the cap stays and the fit is left unused there. The
+overlap measure still counts a sheet's other face as overlap (generous toward
+joining; it moves no placement). Evidence:
+`/home/ben/scans/diagnostics/20261112-truck-bed-flip/facing/`; lines and runs
+in docs/roadmap.md (C1 to C3, P1 to P3).
+
+### Two scans of one object (`tools/join_scans.py`)
+
+A part scanned once on the turntable, then turned over and scanned again: each
+scan is registered on its own (the turntable model's poses, as
+`tools/headless_export.py --poses-out` writes them) and the tool finds the one
+rigid motion that puts the second on the first with the piece join above,
+every gate as it is; the two scans go in as two pieces whose registration is
+the poses given. It exits 0 joined, 1 not joined (the record says why), 2
+unusable input. The flipped scan needs the turntable's same-facing pairs
+(docs/registration.md) before it is worth joining: without them its own centre
+was 0.66 mm out.
 
 ### Joint refinement (`scanner3d.joint_refinement`, the last stage of `reconstruct_sweep`)
 

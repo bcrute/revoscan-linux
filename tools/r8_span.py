@@ -248,6 +248,11 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("output", type=Path)
     parser.add_argument("--workers", type=int, default=8)
     parser.add_argument("--step", type=int, choices=(1, 2), default=1)
+    parser.add_argument(
+        "--dense",
+        action="store_true",
+        help="step 1 with frames placed by the dense fit (scanner3d.dense_fit), its switch on",
+    )
     args = parser.parse_args(argv)
     args.output.mkdir(parents=True, exist_ok=True)
     if args.step == 2:
@@ -275,11 +280,19 @@ def main(argv: list[str] | None = None) -> int:
         for raw in raws
     ]
     began = time.time()
+    image = None
+    if args.dense:
+        from scanner3d.dense_fit import dense_frame, depth_image
+
+        def image(index: int) -> object:
+            return dense_frame(depth_image(raws[index], DEPTH_SCALE), FACTORY_INTRINSICS, band)
+
     result = reconstruct_sweep(
         clouds,
         backend="auto",
         workers=args.workers,
         on_progress=lambda line: print("  " + line, flush=True),
+        dense_frame=image,
     )
     registered = time.time() - began
     placed = list(result.positions)
@@ -326,6 +339,14 @@ def main(argv: list[str] | None = None) -> int:
         "pre_registration": "docs/roadmap.md, status log, 2026-11-10, R8 step 1",
         "frames": len(frames),
         "placed": len(placed),
+        "dense": args.dense,
+        "dense_closures": None
+        if not args.dense or result.tracking is None
+        else {
+            key: len(value) if isinstance(value, list) else value
+            for key, value in dict(result.tracking.get("dense_closures") or {}).items()
+        },
+        "revisits_found": result.revisits_found,
         "dropped": [{"frame": d.frame, "failure_type": d.failure_type} for d in result.dropped],
         "render_seconds": round(rendered),
         "register_seconds": round(registered),

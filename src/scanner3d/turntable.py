@@ -58,6 +58,10 @@ empty turntable), a frame in no pair, and a direction of the normal matrix
 that no pair determines keep their prior values, with the reason, where they
 used to be left to a ridge of 1e-9.
 
+Both of the refinement's fits pair points of two frames only where their
+surfaces face the same way (SAME_FACING): a sheet's two faces, seen in
+different frames, are not one surface.
+
 The result is judged against the CAD target through ``tools/target_gate.py``,
 not by the image-period coherence check: frames one period apart agree by
 construction here, so that check only confirms the rate. On the 2026-09-04
@@ -179,6 +183,16 @@ MIN_CHAIN: Final = 12
 #: below REFINE_PLANARITY); an edge's normal points nowhere useful.
 REFINE_NEIGHBOURS: Final = 12
 REFINE_PLANARITY: Final = 0.3
+#: Two frames' points are a pair only where their surfaces face the same way:
+#: each normal is turned toward the camera that saw it, and the cosine between
+#: the turned frame's normal and its partner's must exceed this (60 degrees).
+#: A sheet shows a camera its two faces a sheet's thickness apart, inside every
+#: gate here, and the nearest point to one face is often on the other; paired,
+#: they pull the faces together and hold the centre where that costs least
+#: (the flipped truck bed of 2026-11-12: a 1.1 mm skin seen from outside and,
+#: from below, from inside, left the centre 0.7 mm out). Not tuned: it is the
+#: angle the dense fit's edges use.
+SAME_FACING: Final = 0.5
 
 #: Fewest points a pair must keep inside the gate, on flat target points.
 REFINE_MIN_POINTS: Final = 40
@@ -1119,7 +1133,10 @@ def _refinement_unavailable(resolved: str) -> str | None:
 
 @dataclass(frozen=True)
 class _Surface:
-    """One frame as the refinement reads it: points, their KD-tree, normals, which are flat."""
+    """One frame as the refinement reads it: points, their KD-tree, normals, which are flat.
+
+    The normals point toward the camera.
+    """
 
     points: NDArray[np.float64]
     tree: Any  # scipy.spatial.cKDTree, imported where it is built
@@ -1142,7 +1159,26 @@ def _surface(cloud: Sequence[Point]) -> _Surface:
     covariance = np.einsum("nki,nkj->nij", centred, centred) / REFINE_NEIGHBOURS
     values, vectors = np.linalg.eigh(covariance)
     flatness = values[:, 0] / np.maximum(values[:, 1], 1e-12)
-    return _Surface(points, tree, vectors[:, :, 0], flatness < REFINE_PLANARITY)
+    normals = vectors[:, :, 0]
+    # Toward the camera, the origin of a frame's own cloud: which side was seen.
+    away = np.einsum("ij,ij->i", normals, points) > 0.0
+    normals = np.where(away[:, None], -normals, normals)
+    return _Surface(points, tree, normals, flatness < REFINE_PLANARITY)
+
+
+def _same_facing(
+    source: _Surface,
+    hit: NDArray[np.bool_],
+    rotation: NDArray[np.float64],
+    target: _Surface,
+    partner: NDArray[np.intp],
+) -> NDArray[np.bool_]:
+    """Which of the turned source's points face the way their partners do (SAME_FACING)."""
+    import numpy as np
+
+    turned = source.normals[hit] @ rotation.T
+    facing: NDArray[np.bool_] = np.einsum("ij,ij->i", turned, target.normals[partner]) > SAME_FACING
+    return facing
 
 
 def _turn(axis: NDArray[np.float64], radians: float) -> NDArray[np.float64]:
@@ -1191,13 +1227,14 @@ def _turn_between(
     offsets = source.points - centre
     information = 0.0
     for gate in ANGLE_GATES_MM:
-        moved = offsets @ _turn(axis, alpha).T + centre
+        rotation = _turn(axis, alpha)
+        moved = offsets @ rotation.T + centre
         distance, index = target.tree.query(moved, distance_upper_bound=gate)
         hit = np.isfinite(distance)
         if int(hit.sum()) < REFINE_MIN_POINTS:
             return None
         partner = index[hit]
-        keep = target.flat[partner]
+        keep = target.flat[partner] & _same_facing(source, hit, rotation, target, partner)
         if int(keep.sum()) < REFINE_MIN_POINTS:
             return None
         placed = moved[hit][keep]
@@ -1442,7 +1479,9 @@ def _joint_equations(
         if int(hit.sum()) < REFINE_MIN_POINTS:
             continue
         partner = index[hit]
-        keep = surfaces[k].flat[partner]
+        keep = surfaces[k].flat[partner] & _same_facing(
+            surfaces[j], hit, rotation, surfaces[k], partner
+        )
         if int(keep.sum()) < REFINE_MIN_POINTS:
             continue
         placed = moved[hit][keep]

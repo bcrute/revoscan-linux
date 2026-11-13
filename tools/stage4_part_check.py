@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import argparse
 import importlib.util
+import itertools
 import json
 import multiprocessing
 import sys
@@ -29,6 +30,7 @@ sys.path.insert(0, str(ROOT / "tools"))
 
 import r8_span  # noqa: E402
 
+from scanner3d.dense_fit import dense_frame, depth_image  # noqa: E402
 from scanner3d.errors import ScannerError  # noqa: E402
 from scanner3d.geometry import Rigid  # noqa: E402
 from scanner3d.pipeline import reconstruct_sweep  # noqa: E402
@@ -41,6 +43,8 @@ AIM_HEIGHT = 5.0
 #: The table: a slab under the part whose edges stay outside the depth band.
 TABLE_HALF = (350.0, 250.0)
 TABLE_THICKNESS = 10.0
+#: The side of a cell of the table's top; see :func:`slab`.
+TABLE_CELL = 25.0
 NEAR_END = 3.0
 
 
@@ -54,15 +58,35 @@ def part_module() -> ModuleType:
 
 
 def slab() -> np.ndarray:
-    """The table's twelve triangles, its top at z = 0."""
+    """The table's triangles, its top at z = 0 and in cells of :data:`TABLE_CELL`.
+
+    The renderer drops a triangle with a corner behind the camera and does not
+    clip it (``simulate_mesh.NEAR_PLANE``). Until 2026-11-11 the top was two
+    triangles 700 mm long, so it went out whole or by half whenever the camera
+    looked away from one of the table's corners: from frame 107 to frame 274 of
+    the check's path there was no table in the image at all, and at frame 275
+    all of it came back at once. In cells this small a triangle that reaches
+    behind the camera ends nearer than the depth band begins.
+    """
     hx, hy = TABLE_HALF
+    xs = np.linspace(-hx, hx, round(2 * hx / TABLE_CELL) + 1)
+    ys = np.linspace(-hy, hy, round(2 * hy / TABLE_CELL) + 1)
+    top = [
+        triangle
+        for x0, x1 in itertools.pairwise(xs)
+        for y0, y1 in itertools.pairwise(ys)
+        for triangle in (
+            [[x0, y0, 0.0], [x1, y0, 0.0], [x1, y1, 0.0]],
+            [[x0, y0, 0.0], [x1, y1, 0.0], [x0, y1, 0.0]],
+        )
+    ]
     corners = np.array(
         [[sx * hx, sy * hy, z] for z in (-TABLE_THICKNESS, 0.0) for sy in (-1, 1) for sx in (-1, 1)]
     )
-    quads = ((4, 5, 7, 6), (0, 2, 3, 1), (0, 1, 5, 4), (2, 6, 7, 3), (0, 4, 6, 2), (1, 3, 7, 5))
-    return np.array(
-        [corners[[q[i] for i in order]] for q in quads for order in ((0, 1, 2), (0, 2, 3))]
-    )
+    # Underneath and round the sides, which no frame holds inside the band.
+    quads = ((0, 2, 3, 1), (0, 1, 5, 4), (2, 6, 7, 3), (0, 4, 6, 2), (1, 3, 7, 5))
+    rest = [corners[[q[i] for i in order]] for q in quads for order in ((0, 1, 2), (0, 2, 3))]
+    return np.concatenate([np.array(top), np.array(rest)])
 
 
 def build(table: bool) -> TriangleMesh:
@@ -189,6 +213,16 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--table", action="store_true")
     parser.add_argument("--workers", type=int, default=4)
     parser.add_argument("--every", type=int, default=1, help="keep every Nth frame (a smoke run)")
+    parser.add_argument(
+        "--dense",
+        action="store_true",
+        help="place frames by the dense fit (scanner3d.dense_fit) instead of the thinned-cloud one",
+    )
+    parser.add_argument(
+        "--no-joint-refinement",
+        action="store_true",
+        help="leave the tracker's chain as it is (a control: the tracker apart from what follows)",
+    )
     args = parser.parse_args(argv)
     args.output.parent.mkdir(parents=True, exist_ok=True)
 
@@ -220,6 +254,16 @@ def main(argv: list[str] | None = None) -> int:
             backend="auto",
             workers=args.workers,
             on_progress=lambda line: print("  " + line, flush=True),
+            joint_refinement=not args.no_joint_refinement,
+            dense_frame=(
+                (
+                    lambda index: dense_frame(
+                        depth_image(raws[index], r8_span.DEPTH_SCALE), FACTORY_INTRINSICS, band
+                    )
+                )
+                if args.dense
+                else None
+            ),
         )
     except ScannerError as error:  # a refusal of the whole sweep is an answer too
         refusal = {
@@ -243,6 +287,22 @@ def main(argv: list[str] | None = None) -> int:
         "it is printed",
         "table": args.table,
         "every": args.every,
+        "dense": args.dense,
+        "joint_refinement": not args.no_joint_refinement,
+        "tracking": {
+            key: result.tracking[key]
+            for key in (
+                "origins",
+                "rescues",
+                "coarse_recoveries",
+                "dense",
+                "dense_closures",
+                "adjacent_checks",
+            )
+            if result.tracking and key in result.tracking
+        },
+        "revisits_found": result.revisits_found,
+        "optimised": result.optimised,
         "frames": len(frames),
         "placed": len(placed),
         "dropped": [{"frame": d.frame, "failure_type": d.failure_type} for d in result.dropped],

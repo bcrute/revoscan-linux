@@ -48,9 +48,13 @@ from scanner3d.v4l2_capture import FRAME_HEIGHT, FRAME_WIDTH
 
 FloatArray = npt.NDArray[np.float64]
 
-#: Triangles nearer the camera than this are dropped rather than clipped. A
-#: scanner frame never holds surface this close, and clipping would add code for
-#: a case no simulation here needs.
+#: A triangle with any corner nearer the camera than this, or behind it, is
+#: dropped whole rather than clipped. A scanner frame never holds surface this
+#: close, so nothing is lost of a mesh in small triangles; a triangle large
+#: enough to reach behind the camera while part of it is in view vanishes from
+#: the frame entirely, so a table, a bench or a wall has to be built in cells
+#: (a two-triangle table top went missing from half a simulated scan this way;
+#: tools/stage4_part_check.py, slab).
 NEAR_PLANE: Final = 1.0
 
 #: The STL header and record layout, from the format's own definition.

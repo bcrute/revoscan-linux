@@ -664,7 +664,7 @@ class _ScriptedTracker:
     def record(self) -> dict[str, object]:
         return {"frames": len(self._poses)}
 
-    def offer(self, cloud: object, *, adjacent_fit: object = None) -> object:
+    def offer(self, cloud: object, *, adjacent_fit: object = None, dense: object = None) -> object:
         from scanner3d.tracking import ADJACENT_ORIGIN, TrackDecision
 
         pose = self.script[len(self._poses)]

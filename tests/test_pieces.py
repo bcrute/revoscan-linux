@@ -25,7 +25,7 @@ pytest.importorskip("scipy")
 
 import scanner3d.pieces as pieces_module
 from scanner3d.capture_sequence import MIN_PIECE_FRAMES, PieceJoin
-from scanner3d.geometry import Point, Rigid
+from scanner3d.geometry import Point, Rigid, rotation_about_axis
 from scanner3d.pieces import (
     ANCHOR,
     JOINED_LIVE,
@@ -569,3 +569,435 @@ def test_what_the_progress_callback_raises_stops_the_run_and_is_no_pieces_failur
 
     with pytest.raises(Stopped):
         two_pieces(talkative, on_progress=stop)
+
+
+# -- several distinct placements: the choice is the whole set of frames' (since 2026-11-12) --------
+#
+# The truck bed scanned upright and again turned over (2026-11-12): its ends are
+# out of the picture and look alike, so windows of the second scan were accepted
+# both the right way round and end for end, and the single best window was an
+# end-for-end one. The search is stood in for here, window by window, so that
+# what is tested is the choice and nothing else.
+
+
+class _NoAssembly:
+    """An assembly whose reference and model nobody reads: the search is a stand-in."""
+
+    def reference(self, _clouds: object) -> tuple[Point, ...]:
+        return ()
+
+    def model(self, _clouds: object, _backend: str) -> None:
+        return None
+
+
+def _frames_in_place(count: int) -> pieces_module._Registered:
+    """A piece of ``count`` placed frames, each where it is."""
+    positions = list(range(count))
+    return pieces_module._Registered(
+        PieceInput(2, None, "the second scan", tuple(positions)),
+        positions,
+        [Rigid.identity()] * count,
+        cast(SweepReconstruction, None),
+    )
+
+
+END_FOR_END = Rigid.of(((-1.0, 0.0, 0.0), (0.0, 1.0, 0.0), (0.0, 0.0, -1.0)), (10.0, 0.0, 300.0))
+
+
+def _windows_found_at(
+    monkeypatch: pytest.MonkeyPatch, found: dict[int, tuple[Rigid, float, float]]
+) -> list[tuple[int, ...]]:
+    """Each window, known by its first frame, accepted at a placement with an overlap and residual.
+
+    Returns the list the stand-in refinement's calls are written to: the frames of each.
+    """
+
+    def relocalize(window: Sequence[Sequence[Point]], *_rest: object, **_kwargs: object) -> object:
+        bridge, overlap, rmse = found[int(window[0][0][0])]
+        return _Accepted(True, bridge, _Evidence(overlap, rmse))
+
+    asked: list[tuple[int, ...]] = []
+    monkeypatch.setattr(pieces_module, "relocalize", relocalize)
+    monkeypatch.setattr(
+        pieces_module, "_landing", lambda registered, *_rest: (list(registered.positions), 1.0)
+    )
+    return asked
+
+
+class _Evidence:
+    def __init__(self, overlap: float, rmse: float) -> None:
+        self.overlap = overlap
+        self.rmse = rmse
+
+
+class _Accepted:
+    def __init__(self, accepted: bool, bridge: Rigid, best: object) -> None:
+        self.accepted = accepted
+        self.bridge = bridge
+        self.best = best
+
+
+def _search_sixteen(
+    frames: Sequence[int] | None = None, *, of: int = 16
+) -> pieces_module._Placement:
+    """Search a piece of sixteen frames (three windows of eight), or ``frames`` of one ``of``."""
+    registered = _frames_in_place(of)
+    clouds = [((float(position), 0.0, 0.0),) for position in range(of)]
+    found, refused = pieces_module._search(
+        registered,
+        registered.positions if frames is None else frames,
+        cast(pieces_module._Assembly, _NoAssembly()),
+        clouds,
+        backend="scipy",
+    )
+    assert found is not None and refused is None
+    return found
+
+
+def _fits(
+    asked: list[tuple[int, ...]], figures: Callable[[Rigid], tuple[float, float, bool]]
+) -> Callable[..., pieces_module._Refined]:
+    """A refinement that leaves a placement where it is and reads what ``figures`` says of it."""
+
+    def refine(
+        _registered: object, frames: Sequence[int], initial: Rigid, *_rest: object, **_kw: object
+    ) -> pieces_module._Refined:
+        asked.append(tuple(frames))
+        overlap, rmse, cleared = figures(initial)
+        record = {"frames": len(frames), "overlap": overlap, "rmse": rmse}
+        return pieces_module._Refined(
+            initial if cleared else None, record, "" if cleared else "over the gate"
+        )
+
+    return refine
+
+
+def _is_end_for_end(placement: Rigid) -> bool:
+    return placement.rotation[0][0] < 0.0
+
+
+def test_of_two_distinct_placements_the_one_the_frames_together_fit_better_is_taken(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # The best single window is the end-for-end one, as it was on the bed.
+    asked = _windows_found_at(
+        monkeypatch,
+        {
+            0: (END_FOR_END, 0.59, 0.50),
+            4: (Rigid.identity(), 0.52, 0.45),
+            8: (Rigid.of(Rigid.identity().rotation, (0.2, 0.0, 0.0)), 0.50, 0.45),
+        },
+    )
+    monkeypatch.setattr(
+        pieces_module,
+        "_refine",
+        _fits(asked, lambda p: (0.45, 1.84, True) if _is_end_for_end(p) else (0.53, 0.69, True)),
+    )
+
+    found = _search_sixteen()
+
+    assert found.transform == Rigid.identity()
+    assert found.positions == tuple(range(4, 12))
+    # Two distinct placements, each refined once over the frames that land under it.
+    assert asked == [tuple(range(16)), tuple(range(16))]
+    assert [entry["taken"] for entry in found.candidates] == [False, True]
+    assert [entry["window_positions"][0] for entry in found.candidates] == [0, 4]  # type: ignore[index]
+    assert found.refined is not None and found.refined.record["rmse"] == 0.69
+    # The refinement is handed on for exactly the frames it ran over, and no others.
+    assert pieces_module._refined_already(found, range(16)) is found.refined
+    assert pieces_module._refined_already(found, range(8)) is None
+    words = pieces_module._chosen_words(found)
+    assert "2 distinct placements" in words
+    assert "taken: residual 0.690, overlap 0.53" in words
+
+
+def test_with_one_distinct_placement_the_best_window_stands_and_nothing_more_is_fitted(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    nudged = Rigid.of(Rigid.identity().rotation, (0.3, 0.0, 0.0))
+    _windows_found_at(
+        monkeypatch,
+        {
+            0: (Rigid.identity(), 0.50, 0.45),
+            4: (nudged, 0.52, 0.45),
+            8: (Rigid.identity(), 0.52, 0.45),
+        },
+    )
+    monkeypatch.setattr(pieces_module, "_refine", blows_up)
+
+    found = _search_sixteen()
+
+    # Most overlap, then least residual, and of two that tie the earlier: as before the choice.
+    assert found.transform == nudged
+    assert found.positions == tuple(range(4, 12))
+    assert found.candidates == () and found.refined is None
+
+
+def test_where_no_candidate_clears_its_gates_the_searchs_first_stands(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    asked = _windows_found_at(
+        monkeypatch,
+        {
+            0: (END_FOR_END, 0.59, 0.50),
+            4: (Rigid.identity(), 0.52, 0.45),
+            8: (Rigid.identity(), 0.50, 0.45),
+        },
+    )
+    monkeypatch.setattr(pieces_module, "_refine", _fits(asked, lambda _p: (0.30, 3.0, False)))
+
+    found = _search_sixteen()
+
+    assert found.transform == END_FOR_END
+    assert [entry["cleared"] for entry in found.candidates] == [False, False]
+    assert [entry["taken"] for entry in found.candidates] == [True, False]
+
+
+def test_a_refused_candidate_does_not_win_on_overlap(monkeypatch: pytest.MonkeyPatch) -> None:
+    asked = _windows_found_at(
+        monkeypatch,
+        {
+            0: (END_FOR_END, 0.59, 0.50),
+            4: (Rigid.identity(), 0.52, 0.45),
+            8: (Rigid.identity(), 0.50, 0.45),
+        },
+    )
+    monkeypatch.setattr(
+        pieces_module,
+        "_refine",
+        _fits(asked, lambda p: (0.80, 2.9, False) if _is_end_for_end(p) else (0.40, 0.7, True)),
+    )
+
+    assert _search_sixteen().transform == Rigid.identity()
+
+
+def test_a_half_is_chosen_over_its_own_frames(monkeypatch: pytest.MonkeyPatch) -> None:
+    asked = _windows_found_at(
+        monkeypatch,
+        {
+            0: (END_FOR_END, 0.59, 0.50),
+            8: (Rigid.identity(), 0.52, 0.45),
+            16: (Rigid.identity(), 0.50, 0.45),
+        },
+    )
+    monkeypatch.setattr(
+        pieces_module, "_landing", lambda *_args: pytest.fail("a half's frames are its own")
+    )
+    monkeypatch.setattr(
+        pieces_module,
+        "_refine",
+        _fits(asked, lambda p: (0.45, 1.84, True) if _is_end_for_end(p) else (0.53, 0.69, True)),
+    )
+    half = list(range(0, 32, 2))  # sixteen frames: windows that begin at frames 0, 8 and 16
+
+    found = _search_sixteen(half, of=32)
+
+    assert found.transform == Rigid.identity()
+    assert asked == [tuple(half), tuple(half)]
+    assert pieces_module._refined_already(found, half) is found.refined
+
+
+def test_more_distinct_placements_than_are_weighed_are_still_recorded(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(pieces_module, "MAX_CANDIDATES", 1)
+    asked = _windows_found_at(
+        monkeypatch,
+        {
+            0: (END_FOR_END, 0.59, 0.50),
+            4: (Rigid.identity(), 0.52, 0.45),
+            8: (Rigid.identity(), 0.50, 0.45),
+        },
+    )
+    monkeypatch.setattr(pieces_module, "_refine", _fits(asked, lambda _p: (0.45, 1.84, True)))
+
+    found = _search_sixteen()
+
+    assert found.transform == END_FOR_END and len(asked) == 1
+    assert [entry.get("weighed", True) for entry in found.candidates] == [True, False]
+
+
+# -- the placement from surfaces that face the same way (since 2026-11-12) ------------------------
+#
+# A tray of sheet a millimetre thick: a floor, and four outer walls that lean
+# outward. One piece saw it from above (the floor's top face), the other,
+# turned over, from below (its underside); both saw the walls from outside.
+# Nearest points pull the underside onto the top face; the walls say where the
+# piece is.
+
+SHEET_MM = 1.0
+LEAN = math.radians(20.0)
+#: The piece's own coordinates are the tray's moved by this; its true placement undoes it.
+TRAY_MOVED = rotation_about_axis((0.3, 1.0, 0.2), math.radians(25.0), through=(5.0, -3.0, 2.0))
+
+
+def _tray_frame(
+    side: int, above: bool, rng: np.random.Generator, noise: float = 0.03
+) -> tuple[np.ndarray, np.ndarray]:
+    """One view of the tray from outside wall ``side``: its points, and where the camera stood."""
+    count = 4000
+    u, v = rng.uniform(-40.0, 40.0, count), rng.uniform(-30.0, 30.0, count)
+    floor = np.column_stack([u, v, np.full(count, 0.0 if above else -SHEET_MM)])
+    floor[:, 2] += rng.normal(0.0, noise, count)
+    along, up = rng.uniform(-30.0, 30.0, count), rng.uniform(0.0, 25.0, count)
+    out = 40.0 + up * math.tan(LEAN) + rng.normal(0.0, noise, count)
+    quarter = side * math.pi / 2.0
+    spin = np.array(
+        [
+            [math.cos(quarter), -math.sin(quarter), 0.0],
+            [math.sin(quarter), math.cos(quarter), 0.0],
+            [0.0, 0.0, 1.0],
+        ]
+    )
+    wall = np.column_stack([out, along, up - SHEET_MM]) @ spin.T
+    camera = np.array([150.0, 0.0, 120.0 if above else -120.0]) @ spin.T
+    return np.concatenate([floor, wall]), camera
+
+
+def _tray(
+    start: Rigid,
+) -> tuple[pieces_module._Registered, pieces_module._Assembly, list[tuple[Point, ...]], Rigid]:
+    """The tray as an assembly (seen from above) and a piece (from below) that starts at ``start``.
+
+    The piece's own coordinates are the tray's moved by a known motion, so the
+    true placement is that motion undone; it is returned last.
+    """
+    rng = np.random.default_rng(20261112)
+    own = TRAY_MOVED
+    clouds: list[tuple[Point, ...]] = []
+    assembly = pieces_module._Assembly()
+    poses: list[Rigid] = []
+    for side in range(4):
+        points, camera = _tray_frame(side, True, rng)
+        clouds.append(tuple(map(tuple, points - camera)))
+        poses.append(Rigid.of(Rigid.identity().rotation, tuple(camera)))
+    assembly.add(1, range(4), poses)
+    piece_poses: list[Rigid] = []
+    for side in range(4):
+        points, camera = _tray_frame(side, False, rng)
+        clouds.append(tuple(map(tuple, points - camera)))
+        piece_poses.append(own.compose(Rigid.of(Rigid.identity().rotation, tuple(camera))))
+    registered = pieces_module._Registered(
+        PieceInput(2, None, "turned over", tuple(range(4, 8))),
+        list(range(4, 8)),
+        piece_poses,
+        cast(SweepReconstruction, None),
+    )
+    return registered, assembly, clouds, start.compose(own.inverse())
+
+
+#: The underside lifted onto the top face, and a little tilted: where nearest points leave it.
+GLUED = rotation_about_axis((1.0, 0.0, 0.0), math.radians(0.2)).compose(
+    Rigid.of(Rigid.identity().rotation, (0.0, 0.0, SHEET_MM))
+)
+
+
+def _off_the_truth(
+    registered: pieces_module._Registered,
+    clouds: Sequence[Sequence[Point]],
+    placement: Rigid,
+) -> float:
+    """How far, RMS, ``placement`` puts the piece's surface from where the truth puts it."""
+    surface = pieces_module._surface(registered, clouds)
+    return pieces_module._surface_motion(surface, TRAY_MOVED.inverse(), placement)[0]
+
+
+def test_a_sheet_seen_from_both_sides_is_placed_by_the_walls_both_saw() -> None:
+    registered, assembly, clouds, glued = _tray(GLUED)
+    assert _off_the_truth(registered, clouds, glued) > 0.9
+
+    placed, record = pieces_module._facing_fit(
+        registered, registered.positions, glued, assembly, clouds
+    )
+
+    assert record["used"] is True and record["ended"] == "settled"
+    assert _off_the_truth(registered, clouds, placed) < 0.1
+    assert record["undetermined_directions"] == 0
+    # The walls are a share of the piece; the floor's underside has no partner that faces its way.
+    assert 0.3 < cast(float, record["paired_share"]) < 0.7
+    assert cast(float, record["moved_surface_rms"]) == pytest.approx(
+        _off_the_truth(registered, clouds, glued), abs=0.1
+    )
+
+
+def test_without_the_facing_test_the_two_faces_stay_glued(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    registered, assembly, clouds, glued = _tray(GLUED)
+    monkeypatch.setattr(pieces_module, "FACING_COSINE", -2.0)
+
+    placed, record = pieces_module._facing_fit(
+        registered, registered.positions, glued, assembly, clouds
+    )
+
+    assert _off_the_truth(registered, clouds, placed) > 0.5
+    assert cast(float, record["paired_share"]) > 0.9
+
+
+def test_too_few_pairs_that_face_the_same_way_leave_the_confirmed_placement(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    registered, assembly, clouds, glued = _tray(GLUED)
+    monkeypatch.setattr(pieces_module, "FACING_MIN_PAIRS", 20_000)
+
+    placed, record = pieces_module._facing_fit(
+        registered, registered.positions, glued, assembly, clouds
+    )
+
+    assert placed is glued
+    assert record["used"] is False
+    assert "pairs face the same way, under 20000" in str(record["reason"])
+
+
+def test_a_fit_that_would_move_the_piece_further_than_its_halves_were_held_to_is_not_used(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    registered, assembly, clouds, glued = _tray(GLUED)
+    monkeypatch.setattr(pieces_module, "HALF_SURFACE_RMS_MM", 0.5)
+
+    placed, record = pieces_module._facing_fit(
+        registered, registered.positions, glued, assembly, clouds
+    )
+
+    assert placed is glued
+    assert record["used"] is False and record["ended"] == "settled"
+    assert "over the 0.5 mm its halves were held to" in str(record["reason"])
+    # What it would have done is still in the record.
+    assert cast(float, record["moved_surface_rms"]) > 0.9
+
+
+def _wall_seen_from_both_sides() -> tuple[list[tuple[Point, ...]], list[Rigid], np.ndarray]:
+    """Four frames of a wall a millimetre thick, two from each side; each point's true normal."""
+    rng = np.random.default_rng(3)
+    clouds: list[tuple[Point, ...]] = []
+    poses: list[Rigid] = []
+    truth: list[np.ndarray] = []
+    for frame in range(4):
+        side = 1.0 if frame % 2 else -1.0
+        y, z = rng.uniform(-15.0, 15.0, 1500), rng.uniform(-15.0, 15.0, 1500)
+        x = np.full(1500, SHEET_MM if side > 0 else 0.0) + rng.normal(0.0, 0.05, 1500)
+        camera = np.array([side * 150.0, 20.0 * (frame - 1.5), 40.0])
+        clouds.append(tuple(map(tuple, np.column_stack([x, y, z]) - camera)))
+        poses.append(Rigid.of(Rigid.identity().rotation, tuple(camera)))
+        truth.append(np.tile([side, 0.0, 0.0], (1500, 1)))
+    return clouds, poses, np.concatenate(truth)
+
+
+def _degrees_off(normals: np.ndarray, truth: np.ndarray) -> np.ndarray:
+    return np.degrees(np.arccos(np.clip(np.einsum("ij,ij->i", normals, truth), -1.0, 1.0)))
+
+
+def test_a_normal_is_taken_from_one_face_of_a_sheet_and_faces_the_camera_that_saw_it(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    clouds, poses, truth = _wall_seen_from_both_sides()
+
+    _, normals = pieces_module._seen_surface(clouds, range(4), poses)
+
+    # Against the true OUTWARD normal of the face each point is on: so the sign is tested too.
+    assert _degrees_off(normals, truth).max() < 10.0
+
+    # A neighbourhood among all the frames, whichever way they face, holds both faces.
+    monkeypatch.setattr(pieces_module, "FACING_COSINE", -2.0)
+    _, mixed = pieces_module._seen_surface(clouds, range(4), poses)
+    assert (_degrees_off(mixed, truth) > 30.0).mean() > 0.25

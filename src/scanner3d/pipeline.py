@@ -81,6 +81,7 @@ if TYPE_CHECKING:  # pragma: no cover - imported for types only
     # they import it and this module cannot import them back at module scope.
     # The one runtime use is a local import inside :func:`reconstruct_sweep`;
     # everything else here is a type.
+    from scanner3d.dense_fit import DenseFrame
     from scanner3d.joint_refinement import JointRefinement
     from scanner3d.relocalize import LocalFit
 
@@ -556,12 +557,20 @@ def _refine_jointly(
     enabled: bool,
     backend: str,
     report: Callable[[str], None],
+    dense: bool = False,
 ) -> tuple[tuple[Rigid, ...], JointRefinement]:
     """The last stage: every pose refined together, adopted only on held-out evidence."""
     from scanner3d.joint_refinement import refine_poses, skipped
 
+    reason = None
     if not enabled:
         reason = "it was not requested"
+    elif dense:
+        reason = (
+            "the frames were placed by the dense fit, and this refinement fits thinned clouds "
+            "pair by pair with the fit the dense one replaces"
+        )
+    if reason is not None:
         report(f"joint refinement not run: {reason}")
         return tuple(poses), skipped(reason, len(clouds))
     return refine_poses(clouds, poses, backend=backend, on_progress=report)
@@ -593,8 +602,28 @@ def reconstruct_sweep(
     bridges: Sequence[BridgeBoundary] | None = None,
     joint_refinement: bool = True,
     on_progress: object = None,
+    dense_frame: Callable[[int], DenseFrame] | None = None,
 ) -> SweepReconstruction:
     """Register one sweep, and score it against evidence it was not given.
+
+    ``dense_frame`` turns the tracker's dense fit on: given a position in
+    ``clouds`` it returns that frame as its depth image holds it
+    (:func:`scanner3d.dense_fit.dense_frame`), and every frame is then placed
+    by :mod:`scanner3d.dense_fit` against the images of its references
+    instead of by the thinned-cloud fit. It is asked for each frame once, in
+    order, as the frame is offered, and again afterwards for the two frames of
+    each closure tried, so a caller need not hold a sweep's images at once.
+    Adjacent pairs are then not fitted up front (see
+    :meth:`scanner3d.tracking.IncrementalTracker.offer`). The stages after
+    the tracker change with it. Revisits are the pairs the chain itself has
+    looking at the same place, each believed only when the dense fit holds
+    it (:func:`scanner3d.dense_track.dense_closures`), and not the pairs
+    whose depth images look alike: along a part that does not change along
+    its length all of them do, and the thinned fit verifies them. The joint
+    refinement is not run: it fits thinned clouds pair by pair with the fit
+    the dense one replaces, and measured 2026-11-11 from frames placed at
+    the truth its passes moved them 0.2 to 0.7 mm. ``None``, the default, is
+    the pipeline as it was.
 
     ``point_to_plane`` selects the matcher. Measured on a real capture, the
     point-to-point default drifts 14.4 degrees per lap where point-to-plane
@@ -669,7 +698,9 @@ def reconstruct_sweep(
     # a recorded bridge already answers. With no bridges this is the whole range
     # and ``pairs`` is the identical list, in the identical order, that this
     # function has always built.
-    fitted = [i for i in range(1, len(clouds)) if i not in boundaries]
+    fitted = (
+        [i for i in range(1, len(clouds)) if i not in boundaries] if dense_frame is None else []
+    )
     # The IDENTICAL two clouds the tracker's own adjacent candidate would be
     # built from: the offered frame thinned to the candidate source budget, and
     # the previous frame thinned exactly as the tracker retains it. An offline
@@ -731,6 +762,7 @@ def reconstruct_sweep(
         max_correspondence_distance=max_correspondence_distance,
         voxel_size=voxel_size,
         keep_fraction=keep_fraction,
+        dense=dense_frame is not None,
     )
     from scanner3d.tracking import TRACK_NO_CANDIDATE_TYPE, TrackDecision
 
@@ -774,11 +806,15 @@ def reconstruct_sweep(
             # and the transform recorded live is what places this one; the
             # tracker continues from there against the same accepted model.
             decision = tracker.seed(
-                clouds[index], tracker.poses[-1].compose(boundaries[index].transform)
+                clouds[index],
+                tracker.poses[-1].compose(boundaries[index].transform),
+                dense=None if dense_frame is None else dense_frame(index),
             )
         else:
             decision = tracker.offer(
-                clouds[index], adjacent_fit=fitted_at.get(index) if follows else None
+                clouds[index],
+                adjacent_fit=fitted_at.get(index) if follows else None,
+                dense=None if dense_frame is None else dense_frame(index),
             )
             check = decision.adjacent_check
             if check is not None:
@@ -826,8 +862,17 @@ def reconstruct_sweep(
     poses: list[Rigid] = [decision.pose for decision in decisions if decision.pose is not None]
     # Everything from here on sees the placed frames only, in sweep order.
     kept: list[Sequence[Point]] = [clouds[index] for index in placed]
+    # An edge's transform carries frame i's coordinates into frame j's
+    # (:class:`~scanner3d.posegraph.PoseEdge`), so the chain's own step from
+    # one placed frame to the next is the later pose inverted after the
+    # earlier one. Until 2026-11-11 this was the other way round (the later
+    # frame carried into the earlier), which the pose graph reads as every
+    # step taken backwards: handed a true orbit and true revisits it moved
+    # the frames 242 mm. The held-out check threw most such results away,
+    # which is why it was not seen; it compares rotations only, and on a
+    # straight pass it kept them.
     edges: list[PoseEdge] = [
-        PoseEdge(index - 1, index, poses[index - 1].inverse().compose(poses[index]), 1.0)
+        PoseEdge(index - 1, index, poses[index].inverse().compose(poses[index - 1]), 1.0)
         for index in range(1, len(poses))
     ]
     origins = Counter(decision.origin for decision in decisions)
@@ -876,13 +921,30 @@ def reconstruct_sweep(
 
     gap = min_index_gap if min_index_gap is not None else max(8, len(kept) // 8)
     report("looking for revisited viewpoints")
-    if gap < len(kept):
-        revisits = detect_revisits(kept, min_index_gap=gap, max_candidates=max_candidates)
-        closures = list(revisits.pose_edges())
-    else:
+    if gap >= len(kept):
         # No two of the placed frames are ``gap`` apart, so no pair could be a
         # revisit; asking would be refused, and so would the whole sweep.
         closures = []
+    elif dense_frame is None:
+        revisits = detect_revisits(kept, min_index_gap=gap, max_candidates=max_candidates)
+        closures = list(revisits.pose_edges())
+    else:
+        from scanner3d.dense_track import dense_closures
+
+        found = dense_closures(
+            poses,
+            kept,
+            lambda at: dense_frame(placed[at]),
+            min_index_gap=gap,
+            max_candidates=max_candidates,
+            backend=backend,
+        )
+        closures = list(found.pose_edges())
+        tracking["dense_closures"] = found.as_dict()
+        report(
+            f"  the chain offered {found.offered} pairs, {found.tried} were fitted"
+            + "".join(f", {count} refused ({why})" for why, count in found.refused.items())
+        )
     report(f"  {len(closures)} verified revisits")
 
     limitations: list[str] = [
@@ -891,7 +953,12 @@ def reconstruct_sweep(
     ]
     if len(closures) < MIN_CLOSURES_TO_SPLIT:
         final, refinement = _refine_jointly(
-            kept, poses, enabled=joint_refinement, backend=backend, report=report
+            kept,
+            poses,
+            enabled=joint_refinement,
+            backend=backend,
+            report=report,
+            dense=dense_frame is not None,
         )
         limitations.append(
             f"Only {len(closures)} revisits were found, fewer than the {MIN_CLOSURES_TO_SPLIT} "
@@ -986,6 +1053,7 @@ def reconstruct_sweep(
         enabled=joint_refinement,
         backend=backend,
         report=report,
+        dense=dense_frame is not None,
     )
     limitations.append(refinement.statement())
     return SweepReconstruction(

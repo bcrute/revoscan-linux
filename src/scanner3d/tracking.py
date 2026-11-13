@@ -210,7 +210,7 @@ import math
 from collections.abc import Sequence
 from dataclasses import dataclass, replace
 from functools import lru_cache
-from typing import Final
+from typing import TYPE_CHECKING, Final
 
 from scanner3d.errors import DoctorStatus, ScannerError
 from scanner3d.feature_search import misfit as search_misfit
@@ -238,6 +238,12 @@ from scanner3d.relocalize import (
     judge_local_edge,
     local_chain_gates,
 )
+
+if TYPE_CHECKING:
+    # numpy is optional here and these two need it; a tracker built with
+    # ``dense=True`` imports them when it is built.
+    from scanner3d.dense_fit import DenseFrame
+    from scanner3d.dense_track import DenseReferences
 
 SCHEMA_VERSION: Final = 6
 """5 lets a disjoint-reference recovery arbitrate a clearly tighter tied cluster first.
@@ -777,6 +783,16 @@ FEATURE_SEED: Final = "features"
 #: implausible, and no starting pose can change where the last accepted frame is.
 OVERLAP_GATE: Final = "overlap"
 TRAVEL_GATE: Final = "travel"
+#: A third, met only by a dense fit: it left a direction of motion where its
+#: seed put it, because nothing in the frame held that direction
+#: (:attr:`scanner3d.dense_track.DenseLocalFit.held_back`). Such a fit is its
+#: seed there, and a seed is not a placement. Measured 2026-11-11 on a real
+#: ball with a small block beside it (`ball-10`): for about 100 frames of each
+#: turn the block is behind the ball, every fit holds two or three directions
+#: back, and frames placed on the prediction through them put the block up to
+#: 33 mm wrong. The recovery trigger reads this one too: a frame that holds
+#: nothing against any reference holds nothing from a better start either.
+UNHELD_GATE: Final = "unheld"
 #: The adjacent candidate a pairwise feature search placed decisively elsewhere
 #: and whose own placement there the travel gate refused.
 ADJACENT_CHECK_GATE: Final = "adjacent_check"
@@ -1576,10 +1592,10 @@ class TrackCandidate:
     #: ``edge.accepted`` and let a failed fit be counted as agreement.
     accepted: bool
     refusals: Refusals
-    #: Which of the two gates THIS decision adds - :data:`OVERLAP_GATE`,
-    #: :data:`TRAVEL_GATE` - this candidate failed, named rather than left to be
-    #: parsed back out of :attr:`refusals`. The shared alignment gates are
-    #: already named one by one in :attr:`edge`; these two were not named
+    #: Which of the gates THIS decision adds - :data:`OVERLAP_GATE`,
+    #: :data:`TRAVEL_GATE`, :data:`UNHELD_GATE` - this candidate failed, named
+    #: rather than left to be parsed back out of :attr:`refusals`. The shared
+    #: alignment gates are already named one by one in :attr:`edge`; these were not named
     #: anywhere, and the recovery trigger has to be able to tell a placement
     #: that is merely UNRESOLVED from one every reference agrees is a jump.
     failed_gates: tuple[str, ...] = ()
@@ -1594,13 +1610,19 @@ class TrackCandidate:
     #: prediction existed. The travel gate is judged against this where it is
     #: present, so a steady fast step reads large in ``travel`` and small here.
     travel_from_prediction: float | None = None
+    #: How many of its six directions a dense fit left where its seed put them
+    #: (:attr:`scanner3d.dense_track.DenseLocalFit.held_back`); None for the
+    #: fits that cannot say. Above zero the candidate is refused
+    #: (:data:`UNHELD_GATE`): in those directions the placement would be its
+    #: seed, and a frame that cannot be placed is left out, not guessed.
+    held_back: int | None = None
 
     @property
     def rmse(self) -> float:
         return self.edge.rmse
 
     def as_dict(self) -> dict[str, object]:
-        return {
+        record: dict[str, object] = {
             "origin": self.origin,
             "reference_frames": list(self.reference_frames),
             "reference_points": self.reference_points,
@@ -1619,6 +1641,11 @@ class TrackCandidate:
             "failed_gates": list(self.failed_gates),
             "seed": self.seed,
         }
+        # Only where a fit said it, so a record made without the dense fit is
+        # the record it always was.
+        if self.held_back is not None:
+            record["held_back"] = self.held_back
+        return record
 
 
 @dataclass(frozen=True, slots=True)
@@ -2171,9 +2198,22 @@ class IncrementalTracker:
         max_correspondence_distance: float = 12.0,
         voxel_size: float = 1.5,
         keep_fraction: float = 0.8,
+        dense: bool = False,
     ) -> None:
         self._backend = backend
         self._policy = policy
+        #: The dense fit in place of the thinned-cloud one, for every frame
+        #: offered with its depth image (``dense=`` on :meth:`offer` and
+        #: :meth:`seed`) against references whose images are held. Off, or for
+        #: a frame offered without one, nothing here differs from before the
+        #: switch existed. See :mod:`scanner3d.dense_track`.
+        self._dense: DenseReferences | None = None
+        if dense:
+            from scanner3d.dense_track import DenseReferences
+
+            self._dense = DenseReferences()
+        #: The depth image of the frame being decided, or None.
+        self._offered_dense: DenseFrame | None = None
         self._point_to_plane = point_to_plane
         self._max_correspondence_distance = max_correspondence_distance
         self._voxel_size = voxel_size
@@ -2255,7 +2295,7 @@ class IncrementalTracker:
 
     def record(self) -> dict[str, object]:
         """The tracker's own state and policy, for a durable record."""
-        return {
+        record: dict[str, object] = {
             "schema_version": SCHEMA_VERSION,
             "policy": self._policy.as_dict(),
             "backend": self._backend,
@@ -2269,10 +2309,21 @@ class IncrementalTracker:
             ),
             "limitations": list(LIMITATIONS),
         }
+        # Only with the switch on, so a record made without it is unchanged.
+        if self._dense is not None:
+            record["dense"] = {"fits": self._dense.fits, "retained_frames": len(self._dense)}
+        return record
 
     # -- placing a frame ---------------------------------------------------
 
-    def seed(self, cloud: Sequence[Point], pose: Rigid, *, anchor: bool = True) -> TrackDecision:
+    def seed(
+        self,
+        cloud: Sequence[Point],
+        pose: Rigid,
+        *,
+        anchor: bool = True,
+        dense: DenseFrame | None = None,
+    ) -> TrackDecision:
         """Accept one frame at a pose decided elsewhere, without fitting it.
 
         This is how a recorded relocalization bridge enters the chain, and how
@@ -2293,6 +2344,7 @@ class IncrementalTracker:
         Refuses an unusable cloud rather than seeding a frame nothing can be
         placed against afterwards.
         """
+        self._offered_dense = dense if self._dense is not None else None
         index = len(self._accepted)
         points = tuple(cloud)
         if len(points) < self._policy.min_track_points:
@@ -2351,7 +2403,11 @@ class IncrementalTracker:
         )
 
     def offer(
-        self, cloud: Sequence[Point], *, adjacent_fit: LocalFit | None = None
+        self,
+        cloud: Sequence[Point],
+        *,
+        adjacent_fit: LocalFit | None = None,
+        dense: DenseFrame | None = None,
     ) -> TrackDecision:
         """Decide where one ordinary frame goes. NEVER raises for ordinary data.
 
@@ -2364,6 +2420,14 @@ class IncrementalTracker:
         downstream of it is identical either way, which is what keeps the live
         and offline answers the same.
 
+        ``dense`` is the same frame as its depth image holds it
+        (:func:`scanner3d.dense_fit.dense_frame`), and is read only by a
+        tracker built with ``dense=True``: its candidates are then fitted by
+        :mod:`scanner3d.dense_fit` against the images of their references, and
+        ``adjacent_fit`` is not used, because a dense fit is its seed wherever
+        the frames hold nothing and the seed it should have is this tracker's
+        prediction, which a fit made ahead of the chain cannot have had.
+
         A refusal mutates NOTHING: no pose, no keyframe, no retained cloud.
         """
         # BEFORE the cloud is even inspected. A frame refused for carrying no
@@ -2373,6 +2437,7 @@ class IncrementalTracker:
         # to move, and it moves nothing a placement is measured against.
         self._offers_since_accepted += 1
         self._offer_prior = None
+        self._offered_dense = dense if self._dense is not None else None
         index = len(self._accepted)
         points = tuple(cloud)
         if len(points) < self._policy.min_track_points:
@@ -2619,7 +2684,7 @@ class IncrementalTracker:
         # The check's own unformed solve is not one of this frame's candidates,
         # so it must not reach the refusal that names them.
         unformed = len(self._unformed)
-        fit = self._fit(source, reference, best.transform)
+        fit = self._fit(source, reference, best.transform, frames=(previous.index,))
         if fit is None:
             reasons = tuple(self._unformed[unformed:])
             del self._unformed[unformed:]
@@ -2796,6 +2861,18 @@ class IncrementalTracker:
                 seed=seed,
             )
 
+        frames = (previous.index,)
+        if self._fits_densely(frames):
+            # One attempt, from the prediction where there is one. The dense
+            # fit finds a step from either seed where the frames hold it; where
+            # they hold nothing it IS its seed in that direction, and "the
+            # scanner kept moving as it was" is the better thing to be than
+            # "the scanner stopped".
+            start = Rigid.identity() if prior is None else prior
+            fit = self._fit(source, reference, start, frames=frames)
+            if fit is None:
+                return None
+            return judged(fit, IDENTITY_SEED if prior is None else PRIOR_SEED)
         fit = adjacent_fit
         if fit is None:
             fit = self._fit(source, reference, Rigid.identity())
@@ -2865,7 +2942,15 @@ class IncrementalTracker:
             if wide is None:
                 return None
             initial = wide.transform
-        fit = self._fit(source, reference, initial)
+        # A reference in its own coordinates is one frame (a keyframe); one in
+        # the model's is whatever frames it names, each at its accepted pose.
+        fit = self._fit(
+            source,
+            reference,
+            initial,
+            frames=reference_frames,
+            world=origin not in (KEYFRAME_ORIGIN, ADJACENT_ORIGIN),
+        )
         if fit is None:
             return None
         return self._judge(
@@ -2887,8 +2972,18 @@ class IncrementalTracker:
         initial: Rigid,
         *,
         distance: float | None = None,
+        frames: tuple[int, ...] = (),
+        world: bool = False,
     ) -> LocalFit | None:
         """One ICP solve, or ``None`` when it refused to run.
+
+        ``frames`` names the accepted frames ``target`` was built from and
+        ``world`` whether it is in the model's coordinates (each frame at its
+        accepted pose) or in its one frame's own. They are read only by a
+        tracker fitting densely, which fits against those frames' depth images
+        instead of against ``target``; the wide first pass of a coarse recovery
+        (``distance``) is never dense, because reaching far is what it is for
+        and the dense fit reaches three millimetres.
 
         ICP raising is an ordinary outcome for a starting pose that put the
         frame somewhere with nothing under it - too few correspondences survive
@@ -2908,6 +3003,18 @@ class IncrementalTracker:
         # run at the tracker's own distance.
         reach = self._max_correspondence_distance if distance is None else distance
         self._solves += 1
+        if distance is None and self._dense is not None and self._fits_densely(frames):
+            assert self._offered_dense is not None
+            poses = [self._accepted[index].pose for index in frames] if world else None
+            dense = self._dense.fit(
+                self._offered_dense, frames, poses, initial, backend=self._backend
+            )
+            if dense is None:
+                self._unformed.append(
+                    "DenseFit: too little of the frame lies on the reference from this start "
+                    "for the dense fit to be one"
+                )
+            return dense
         try:
             if self._point_to_plane:
                 return icp_point_to_plane(
@@ -2936,6 +3043,14 @@ class IncrementalTracker:
         except (ValueError, ArithmeticError) as exc:
             self._unformed.append(f"{type(exc).__name__}: {exc}")
             return None
+
+    def _fits_densely(self, frames: tuple[int, ...]) -> bool:
+        """Whether a fit against ``frames`` is the dense one: switch, image and references."""
+        return (
+            self._dense is not None
+            and self._offered_dense is not None
+            and self._dense.holds(frames)
+        )
 
     def _judge(
         self,
@@ -2996,6 +3111,14 @@ class IncrementalTracker:
             except ScannerError:
                 deviation = None
         gate = self._policy.max_travel_multiple * NOISE_FLOOR
+        held_back = getattr(fit, "held_back", None)
+        if edge.accepted and held_back:
+            failed_gates.append(UNHELD_GATE)
+            refusals.append(
+                f"the {origin} fit left {held_back} of its six directions of motion where its "
+                "start put them: nothing in the frame holds them against this reference, so "
+                "there the placement would be the prediction and not a measurement."
+            )
         if edge.accepted:
             if origin != ADJACENT_ORIGIN and overlap < self._policy.min_reference_overlap:
                 failed_gates.append(OVERLAP_GATE)
@@ -3042,6 +3165,7 @@ class IncrementalTracker:
             failed_gates=tuple(failed_gates),
             seed=seed,
             travel_from_prediction=deviation,
+            held_back=held_back,
         )
 
     # -- choosing between them ---------------------------------------------
@@ -3371,6 +3495,21 @@ class IncrementalTracker:
                     "other gate. A recovered placement is measured against that same pose by "
                     "that same travel gate, so a coarse search could not reach a different "
                     "answer. Move back over surface you have already scanned.",
+                ),
+            )
+        if formed and all(candidate.failed_gates == (UNHELD_GATE,) for candidate in formed):
+            # Every reference aligned the frame and none of them could hold it
+            # in every direction. That is a statement about what is in the
+            # picture, and the coarse search's placements are judged by the
+            # same fit against references made of the same frames.
+            return replace(
+                refusal,
+                recovery=self._recovery_declined(
+                    refusal,
+                    f"every one of the {len(formed)} references that aligned this frame at all "
+                    "left a direction of motion unheld, and failed no other gate. Nothing in "
+                    "the frame says where it is in that direction, from any start. Bring "
+                    "something with corners back into the picture.",
                 ),
             )
         chosen, recovered, evidence = self._recover(index, source, previous, refusal)
@@ -4282,8 +4421,12 @@ class IncrementalTracker:
                 cloud=_sampled(points, self._policy.retained_cloud_points),
             )
         )
+        if self._dense is not None and self._offered_dense is not None:
+            self._dense.admit(index, self._offered_dense, pose)
         decisions = list(self._update_keyframes(index, pose, overlap=overlap, anchor=anchor))
         self._release_clouds()
+        if self._dense is not None:
+            self._dense.keep(item.index for item in self._accepted if item.cloud is not None)
         return tuple(decisions)
 
     def _update_keyframes(
@@ -4372,6 +4515,10 @@ class IncrementalTracker:
         one whose pose is CLOSEST to another keyframe goes: it is the most
         redundant, so losing it costs the least coverage. Ties go to the lowest
         index, so the answer does not depend on iteration order.
+
+        The two keyframes of the closest pair are always such a tie, each being
+        the other's nearest, so the rule is only a rule if both score the same
+        number to the bit: see :meth:`_keyframe_gap`.
         """
         decisions: list[KeyframeDecision] = []
         while len(self._keyframes) > self._policy.max_keyframes:
@@ -4394,9 +4541,8 @@ class IncrementalTracker:
                 break
             scored = []
             for keyframe in evictable:
-                pose = self._pose_of(keyframe)
                 nearest = min(
-                    self._pose_distance(pose, self._pose_of(other))
+                    self._keyframe_gap(keyframe, other)
                     for other in self._keyframes
                     if other != keyframe
                 )
@@ -4475,6 +4621,21 @@ class IncrementalTracker:
             degrees / KEYFRAME_MIN_DEGREES,
             distance / (KEYFRAME_MIN_DISTANCE_MULTIPLE * NOISE_FLOOR),
         )
+
+    def _keyframe_gap(self, one: int, other: int) -> float:
+        """How far apart two keyframes are: one number, whichever of them asks.
+
+        :meth:`_pose_distance` goes from its first pose to its second, and the
+        way back differs from it in the last bits about half the time. Eviction
+        ranks each keyframe by its nearest other, so the closest pair's two
+        scores are the same distance taken both ways; left as that, the
+        sixteenth digit chose which of the two went, and a capture's keyframes
+        turned on the order of some arithmetic upstream (found 2026-11-12: two
+        runs whose poses agreed to 1e-13 mm evicted different keyframes and
+        ended 0.02 mm apart). Always from the lower index to the higher.
+        """
+        low, high = (one, other) if one < other else (other, one)
+        return self._pose_distance(self._pose_of(low), self._pose_of(high))
 
     def _selected_keyframes(self, previous: _Accepted, predicted: Rigid) -> list[_Accepted]:
         """The keyframes worth refining against, nearest predicted pose first.

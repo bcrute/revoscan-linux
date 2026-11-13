@@ -811,12 +811,15 @@ def test_the_joint_solve_ends_when_its_steps_stop_mattering(standard_scene) -> N
         line.strip().startswith(f"joint: converged after {stopped.steps} of {cap} steps")
         for line in lines
     )
-    # What it came through: a start 0.02 degrees and 0.29 mm out, a residual that halved.
+    # What it came through: a start 0.02 degrees and 0.29 mm out, a residual that fell by
+    # four tenths (0.112 to 0.066). It halved, from 0.147, while pairs were kept whichever
+    # way they faced: the pairs the facing test leaves out of this scene, whose frames hold
+    # faces no camera could see, are the ones the start misplaced most. The end is the same.
     assert stopped.observable is True
     assert stopped.observability is None
     assert stopped.held_frames == ()
     assert stopped.unpaired_frames == ()
-    assert stopped.final_rms < stopped.initial_rms / 2
+    assert stopped.final_rms < 0.65 * stopped.initial_rms
     assert _array_off_axis(centre) > 0.28
     assert _array_off_axis(stopped.centre) < 0.01
     assert _worst_angle_error(stopped.angles, truth) < _worst_angle_error(start, truth)
@@ -898,7 +901,7 @@ def test_rising_residuals_end_the_solve_at_the_best_iterate_not_the_last(
     assert residuals[-1] > residuals[2]
     assert solve.final_rms == pytest.approx(residuals[2], abs=1e-4)
     assert solve.initial_rms == pytest.approx(residuals[0], abs=1e-4)
-    assert solve.final_rms < solve.initial_rms / 2
+    assert solve.final_rms < 0.65 * solve.initial_rms  # 0.112 to 0.066, as above
     assert any(
         line.strip().startswith("joint: diverged after") and "kept step 2" in line for line in lines
     )
@@ -1101,7 +1104,10 @@ def test_eleven_frames_are_all_paired_and_the_last_one_is_reached_by_even_lags()
     assert solve.observable is True
     assert solve.outcome == "converged"
     assert _array_off_axis(solve.centre) < 0.05
-    assert _worst_angle_error(solve.angles, truth) < 0.02  # from 0.04 out
+    # From 0.04 out. 0.025 with the facing test, which keeps about six tenths of a pair's
+    # points here (the frames hold every face, seen or not, and a face that turns through
+    # edge-on between two frames is no pair); under 0.02 without it.
+    assert _worst_angle_error(solve.angles, truth) < 0.03
 
 
 def test_a_frame_whose_only_pair_fails_is_recorded_and_held_not_lost_silently() -> None:
@@ -1317,3 +1323,138 @@ def test_the_registration_records_how_its_joint_solve_ended(monkeypatch) -> None
         for line in lines
     )
     assert any(line.strip().startswith("joint 8/8:") for line in lines)
+
+
+# -- surfaces that face the same way -------------------------------------------------
+
+
+def _sheet_sweep(count: int = 100, *, thickness: float = 1.0, noise: float = 0.03):
+    """Two thin walls and a block on the turntable, each frame holding what faces the camera.
+
+    The walls stand either side of the axis, ``thickness`` mm through. A frame holds a face's
+    points only while the face looks at the camera (the origin), so the near wall shows its
+    outside and the far wall, across the turntable, its inside: the two faces of one sheet
+    are never in one frame, and are a sheet's thickness apart in frames some way round.
+    """
+    import numpy as np
+
+    import scanner3d.turntable as turntable_module
+
+    rng = np.random.default_rng(5)
+    axis, centre = np.asarray(AXIS), np.asarray(CENTRE)
+    e1, e2 = (np.asarray(v) for v in turntable_module._basis(AXIS))
+
+    def face(origin, first, second, normal, points):
+        """``points`` on origin + s first + t second, in (h, u, v), facing ``normal``."""
+        s, t = rng.random(points), rng.random(points)
+        where = np.asarray(origin) + np.outer(s, first) + np.outer(t, second)
+        return where, np.tile(np.asarray(normal, dtype=float), (points, 1))
+
+    half = thickness / 2
+    faces = []
+    for side in (1.0, -1.0):
+        for skin in (1.0, -1.0):  # the outside of the wall, then its inside
+            faces.append(
+                face(
+                    (0.0, side * (35.0 + skin * half), -30.0),
+                    (30.0, 0.0, 0.0),
+                    (0.0, 0.0, 60.0),
+                    (0.0, side * skin, 0.0),
+                    700,
+                )
+            )
+    # A block off the axis, so that every frame has something a turn changes.
+    low, high = (0.0, -12.0, 5.0), (25.0, 6.0, 22.0)
+    for along in range(1, 3):
+        for end, sign in ((low, -1.0), (high, 1.0)):
+            origin = [low[0], low[1], low[2]]
+            origin[along] = end[along]
+            spans = [[0.0, 0.0, 0.0], [0.0, 0.0, 0.0]]
+            others = [i for i in range(3) if i != along]
+            for span, other in zip(spans, others, strict=True):
+                span[other] = high[other] - low[other]
+            normal = [0.0, 0.0, 0.0]
+            normal[along] = sign
+            faces.append(face(origin, spans[0], spans[1], normal, 250))
+    local = np.vstack([points for points, _ in faces])
+    local_normals = np.vstack([normals for _, normals in faces])
+    frame_basis = np.vstack([axis, e1, e2])  # rows: (h, u, v) to x, y, z
+    body = centre + local @ frame_basis
+    body_normals = local_normals @ frame_basis
+    frames = []
+    for k in range(count):
+        rotation = np.asarray(rotation_about(AXIS, RATE * k))
+        placed = (body - centre) @ rotation.T + centre
+        facing = body_normals @ rotation.T
+        toward = -placed / np.linalg.norm(placed, axis=1, keepdims=True)
+        seen = np.einsum("ij,ij->i", facing, toward) > 0.15
+        shown = placed[seen] + rng.normal(0.0, noise, (int(seen.sum()), 3))
+        frames.append([(float(x), float(y), float(z)) for x, y, z in shown])
+    return frames
+
+
+def _toward_the_camera(distance: float):
+    """CENTRE moved ``distance`` mm toward the camera, across the axis."""
+    import numpy as np
+
+    axis, centre = np.asarray(AXIS), np.asarray(CENTRE)
+    across = -centre + float(centre @ axis) * axis
+    return centre + distance * across / np.linalg.norm(across)
+
+
+def test_a_frames_normals_face_the_camera() -> None:
+    import numpy as np
+
+    import scanner3d.turntable as turntable_module
+
+    surface = turntable_module._surface(_sweep([0.0])[0])
+    flat = surface.flat
+    assert int(flat.sum()) > 100
+    assert np.all(np.einsum("ij,ij->i", surface.normals[flat], surface.points[flat]) <= 0.0)
+
+
+def test_the_two_faces_of_a_sheet_are_not_a_pair(monkeypatch) -> None:
+    import numpy as np
+
+    import scanner3d.turntable as turntable_module
+
+    rng = np.random.default_rng(2)
+    # One flat patch square to the camera, 200 mm off. Turned half round an axis a fifth of
+    # a millimetre behind it, it lies 0.4 mm behind itself and faces away: the back of a
+    # 0.4 mm sheet whose front is the patch, inside every gate of the fit.
+    patch = np.column_stack(
+        [rng.uniform(-20, 20, 600), rng.uniform(-20, 20, 600), np.full(600, 200.0)]
+    )
+    surface = turntable_module._surface([(float(x), float(y), float(z)) for x, y, z in patch])
+    axis = np.array([0.0, 1.0, 0.0])
+    centre = np.array([0.0, 0.0, 200.2])
+    assert turntable_module._turn_between(surface, surface, axis, centre, math.pi) is None
+    monkeypatch.setattr(turntable_module, "SAME_FACING", -2.0)
+    paired = turntable_module._turn_between(surface, surface, axis, centre, math.pi)
+    assert paired is not None  # without the test the two faces are one surface
+
+
+def test_a_sheet_seen_from_both_sides_does_not_hold_the_centre(monkeypatch) -> None:
+    import numpy as np
+
+    import scanner3d.turntable as turntable_module
+
+    frames = _sheet_sweep()
+    surfaces = [turntable_module._surface(frame) for frame in frames]
+    truth = np.radians([RATE * k for k in range(len(frames))])
+    per_turn = 360.0 / RATE
+    # Half the sheet's thickness toward the camera: where the two faces of each wall,
+    # seen from either side of the turntable, land on each other.
+    start = _toward_the_camera(0.5)
+    solved = turntable_module._joint(surfaces, AXIS, start, truth, per_turn, lambda _line: None)
+    assert _array_off_axis(start) > 0.49
+    assert solved.outcome == "converged"
+    assert _array_off_axis(solved.centre) < 0.01
+    # With every pair kept, the faces pull at each other: the solve neither comes to rest
+    # nor ends on the axis (0.055 mm off and still stepping 0.09 mm when this was written).
+    monkeypatch.setattr(turntable_module, "SAME_FACING", -2.0)
+    glued = turntable_module._joint(surfaces, AXIS, start, truth, per_turn, lambda _line: None)
+    assert glued.outcome == "cap"
+    assert _array_off_axis(glued.centre) > 0.02
+    assert _array_off_axis(glued.centre) > 2 * _array_off_axis(solved.centre)
+    assert glued.final_rms > 1.5 * solved.final_rms

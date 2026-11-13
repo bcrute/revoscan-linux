@@ -29,7 +29,11 @@ The method
    more of the segment's points (:data:`OFFLINE_SEGMENT_POINTS`), a denser
    reference (:data:`OFFLINE_REFERENCE_POINTS`) and more RANSAC samples
    (:data:`OFFLINE_RANSAC_SAMPLES`). The accepted window with the most overlap
-   says where the piece goes; the WHOLE-PIECE placement is that placement
+   says where the piece goes - unless the windows were accepted at several
+   distinct placements, as they are on a part whose ends look alike: then the
+   best few are each refined over the frames together and the one that fits
+   best is taken (:func:`_choose`, since 2026-11-12; a half is chosen the
+   same way). The WHOLE-PIECE placement is that placement
    refined by the same point-to-plane fit over every point of every frame of
    the piece that lands on the assembly, against every point of the assembly,
    and held to the search's convergence, residual, matched, used and overlap
@@ -157,6 +161,31 @@ MIN_HALF_FRAMES: Final = MIN_TENTATIVE_FRAMES
 #: across the pieces makes it precise. Every wrong placement measured so far
 #: was far off - 8.7 degrees and 36 mm, 15 degrees and 64 mm, half turns.
 HALF_SURFACE_RMS_MM: Final = 2.0
+#: How many distinct placements of one set of frames are weighed against each
+#: other (:func:`_choose`): the best few by the search's own order.
+MAX_CANDIDATES: Final = 3
+
+#: Two points are a pair only where their normals, each turned toward the camera
+#: that saw it, lie within 60 degrees of each other: :data:`scanner3d.turntable.SAME_FACING`,
+#: for the same reason. A sheet has two faces a millimetre apart.
+FACING_COSINE: Final = 0.5
+#: The correspondence gates of the facing fit, in mm; the last is kept to the end.
+FACING_GATES_MM: Final = (2.0, 1.5, 1.0)
+FACING_ROUNDS: Final = 30
+#: A step that moves no point of the piece's surface further than this ended the fit.
+FACING_SETTLED_MM: Final = 1e-3
+#: How many of a point's nearest assembly points are looked through for one facing its way.
+FACING_NEIGHBOURS: Final = 8
+#: A normal's neighbours: in the point's own frame first, then among every frame of the
+#: scan, of which only those facing its way are counted, and at least so many of them.
+FACING_NORMAL_NEIGHBOURS: Final = 12
+FACING_SURFACE_NEIGHBOURS: Final = 24
+FACING_MIN_NEIGHBOURS: Final = 8
+#: Under this many pairs six motions are not fitted: the confirmed placement stands.
+FACING_MIN_PAIRS: Final = 2000
+FACING_HUBER: Final = 1.5
+#: Directions of the normal matrix under this share of its largest eigenvalue take no step.
+FACING_UNDETERMINED: Final = 1e-8
 #: Why a frame of a left-out piece has no pose, in the dropped-frame record.
 PIECE_LEFT_OUT_TYPE: Final = "piece_not_joined"
 
@@ -376,6 +405,7 @@ class _Assembly:
     _every: tuple[Point, ...] | None = None
     _model: object = None
     _grid: object = None
+    _seen: object = None
 
     def add(self, number: int, positions: Sequence[int], poses: Sequence[Rigid]) -> None:
         # Checked whole before any is kept: a mismatch leaves the assembly as it was.
@@ -383,7 +413,7 @@ class _Assembly:
         self.poses.update(added)
         self.members.append(number)
         self.version += 1
-        self._reference = self._every = self._model = self._grid = None
+        self._reference = self._every = self._model = self._grid = self._seen = None
 
     def every_point(self, clouds: Sequence[Sequence[Point]]) -> tuple[Point, ...]:
         """Every point of every placed frame, in assembly coordinates: what a refinement fits."""
@@ -418,6 +448,15 @@ class _Assembly:
             )
         return None if self._model is False else self._model  # type: ignore[return-value]
 
+    def seen_surface(
+        self, clouds: Sequence[Sequence[Point]]
+    ) -> tuple[NDArray[np.float64], NDArray[np.float64]]:
+        """Every placed point, and its normal toward the camera that saw it."""
+        if self._seen is None:
+            order = sorted(self.poses)
+            self._seen = _seen_surface(clouds, order, [self.poses[p] for p in order])
+        return self._seen  # type: ignore[return-value]
+
     def overlap(
         self, clouds: Sequence[Sequence[Point]], cloud: Sequence[Point], pose: Rigid
     ) -> float:
@@ -443,6 +482,12 @@ class _Placement:
     transform: Rigid
     result: Relocalization | None
     positions: tuple[int, ...]
+    #: Where several distinct placements were weighed (:func:`_choose`): this
+    #: one's refinement and the frames it ran over, so that it is not run twice.
+    refined: _Refined | None = None
+    refined_over: tuple[int, ...] = ()
+    #: Every distinct placement that was weighed, this one among them.
+    candidates: tuple[Mapping[str, object], ...] = ()
 
 
 def _windows(frames: Sequence[int]) -> list[list[int]]:
@@ -470,11 +515,13 @@ def _search(
     """The best accepted placement of these frames of a piece, and the best refusal otherwise.
 
     Each window is searched from nothing: its frames' own poses, re-anchored on
-    its first, against the assembly. Best is most overlap, then least residual.
+    its first, against the assembly. Best is most overlap, then least residual
+    - of one window, where every accepted window found the same placement, and
+    of the frames together where they found several (:func:`_choose`).
     """
     reference = assembly.reference(clouds)
     model = assembly.model(clouds, backend)
-    best: tuple[float, float, _Placement] | None = None
+    accepted: list[tuple[float, float, _Placement]] = []
     closest: Relocalization | None = None
     for window in _windows(frames):
         poses = [registered.pose_at(position) for position in window]
@@ -499,12 +546,130 @@ def _search(
                 closest = result
             continue
         placement = _Placement(result.bridge.compose(base), result, tuple(window))
-        key = (result.best.overlap, -result.best.rmse)
-        if best is None or key > best[:2]:
-            best = (key[0], key[1], placement)
-    if best is None:
+        accepted.append((result.best.overlap, -result.best.rmse, placement))
+    if not accepted:
         return None, closest
-    return best[2], None
+    distinct = _distinct(registered, frames, accepted)
+    if len(distinct) == 1:
+        return distinct[0], None
+    return _choose(registered, frames, distinct, assembly, clouds, backend=backend), None
+
+
+def _distinct(
+    registered: _Registered,
+    frames: Sequence[int],
+    accepted: Sequence[tuple[float, float, _Placement]],
+) -> list[_Placement]:
+    """The distinct placements among the accepted windows', best first, each by its best window.
+
+    Two windows found one placement when every one of ``frames`` lands in the
+    same place under both (:func:`~scanner3d.relocalize.placement_agreement`).
+    The order is the search's: most overlap, then least residual, and of two
+    windows that tie the earlier. The first is therefore the window a search
+    that took the single best would have taken.
+    """
+    ranked = sorted(accepted, key=lambda entry: entry[:2], reverse=True)
+    poses = {position: registered.pose_at(position) for position in frames}
+
+    def placed(placement: _Placement) -> dict[int, Rigid]:
+        return {
+            position: placement.transform.compose(pose)
+            for position, pose in poses.items()
+            if pose is not None
+        }
+
+    groups: list[tuple[_Placement, dict[int, Rigid]]] = []
+    for _overlap, _residual, placement in ranked:
+        here = placed(placement)
+        if not any(placement_agreement(there, here).agree for _, there in groups):
+            groups.append((placement, here))
+    return [placement for placement, _ in groups]
+
+
+def _choose(
+    registered: _Registered,
+    frames: Sequence[int],
+    distinct: Sequence[_Placement],
+    assembly: _Assembly,
+    clouds: Sequence[Sequence[Point]],
+    *,
+    backend: str,
+) -> _Placement:
+    """Of several distinct placements the windows were accepted at, the one the frames fit best.
+
+    A window is eight frames, and eight frames of a part whose ends look alike
+    are accepted at either end: the flipped truck bed's best single window put
+    it end for end on the upright one (0.59 of that window overlapping), where
+    the whole scan fitted at 1.84 mm and 0.45 overlap against 0.69 mm and 0.53
+    the right way round (2026-11-12). So the choice between placements the
+    search itself accepted is given to all the frames: each of the best
+    :data:`MAX_CANDIDATES` is refined (:func:`_refine`) over the frames it is
+    being chosen for - the whole piece's frames that land on the assembly under
+    it, or the half's own frames - and the one whose refinement clears its
+    gates with the most overlap, then the least residual, is taken. Where none
+    clears, the search's first stands, as it did before there was a choice. No
+    gate is moved by any of this, and every candidate is kept in the record.
+    """
+    whole = len(frames) == len(registered.positions)
+    weighed: list[tuple[_Placement, _Refined, tuple[int, ...]]] = []
+    for candidate in distinct[:MAX_CANDIDATES]:
+        over = (
+            tuple(_landing(registered, candidate.transform, assembly, clouds)[0])
+            if whole
+            else tuple(frames)
+        )
+        if over:
+            refined = _refine(
+                registered, over, candidate.transform, assembly, clouds, backend=backend
+            )
+        else:
+            refined = _Refined(None, {"frames": 0}, "none of its frames land on the assembly")
+        weighed.append((candidate, refined, over))
+    cleared = [
+        (
+            float(cast(float, refined.record["overlap"])),
+            -float(cast(float, refined.record["rmse"])),
+            -order,
+        )
+        for order, (_, refined, _) in enumerate(weighed)
+        if refined.transform is not None
+    ]
+    taken = -max(cleared)[2] if cleared else 0
+    candidates = tuple(
+        {
+            "window_positions": list(candidate.positions),
+            "window_transform": candidate.transform.as_dict(),
+            "window_overlap": None
+            if candidate.result is None or candidate.result.best is None
+            else candidate.result.best.overlap,
+            "window_rmse": None
+            if candidate.result is None or candidate.result.best is None
+            else candidate.result.best.rmse,
+            "refined_over": len(over),
+            "refinement": dict(refined.record),
+            "cleared": refined.transform is not None,
+            "refusal": refined.refusal or None,
+            "taken": order == taken,
+        }
+        for order, (candidate, refined, over) in enumerate(weighed)
+    )
+    candidate, refined, over = weighed[taken]
+    return _Placement(
+        candidate.transform,
+        candidate.result,
+        candidate.positions,
+        refined,
+        over,
+        candidates
+        + tuple(
+            {
+                "window_positions": list(extra.positions),
+                "window_transform": extra.transform.as_dict(),
+                "weighed": False,
+            }
+            for extra in distinct[MAX_CANDIDATES:]
+        ),
+    )
 
 
 @dataclass(frozen=True, slots=True)
@@ -624,6 +789,8 @@ class _Confirmation:
     refinement: Mapping[str, object] | None
     #: The whole-piece placement whether or not it was confirmed, if there was one.
     whole: Rigid | None = None
+    #: What the same-facing fit made of a confirmed placement (:func:`_facing_fit`).
+    facing: Mapping[str, object] | None = None
 
 
 def _landing(
@@ -677,6 +844,269 @@ def _surface_motion(
     return float(np.sqrt(np.mean(distances * distances))), float(distances.max())
 
 
+def _seen_surface(
+    clouds: Sequence[Sequence[Point]], positions: Sequence[int], poses: Sequence[Rigid]
+) -> tuple[NDArray[np.float64], NDArray[np.float64]]:
+    """Every point of these placed frames and its normal, turned toward the camera that saw it.
+
+    A normal is taken twice. First from a point's
+    :data:`FACING_NORMAL_NEIGHBOURS` nearest in its own frame, and turned
+    toward that frame's camera: one frame sees one face of a sheet. Then from
+    those of its :data:`FACING_SURFACE_NEIGHBOURS` nearest among all the
+    frames whose first normal lies within :data:`FACING_COSINE` of its own,
+    where there are :data:`FACING_MIN_NEIGHBOURS` of them; otherwise the first
+    stands. A neighbourhood taken among all the frames without that test holds
+    both faces of a wall the scan went round: on the upright truck bed one
+    normal in seven came out more than 30 degrees wrong, on the very walls the
+    two scans shared, and the fit ended 0.95 mm from where it ends with these
+    (2026-11-12). A neighbourhood has to be of one face, as a pair has.
+    """
+    import numpy as np
+    from scipy.spatial import cKDTree
+
+    parts: list[NDArray[np.float64]] = []
+    firsts: list[NDArray[np.float64]] = []
+    for position, pose in zip(positions, poses, strict=True):
+        cloud = np.asarray(clouds[position], dtype=np.float64).reshape(-1, 3)
+        if not len(cloud):
+            continue
+        rotation = np.asarray(pose.rotation, dtype=np.float64)
+        parts.append(cloud @ rotation.T + np.asarray(pose.translation, dtype=np.float64))
+        neighbours = min(FACING_NORMAL_NEIGHBOURS, len(cloud))
+        if neighbours < 3:
+            firsts.append(np.zeros_like(cloud))
+            continue
+        _, index = cKDTree(cloud).query(cloud, k=neighbours)
+        normal = _least_spread(cloud[index])
+        # The camera is the origin of a frame's own cloud.
+        normal[np.einsum("ij,ij->i", normal, cloud) > 0.0] *= -1.0
+        firsts.append(normal @ rotation.T)
+    if not parts:
+        return np.zeros((0, 3)), np.zeros((0, 3))
+    points = np.concatenate(parts)
+    first = np.concatenate(firsts)
+    neighbours = min(FACING_SURFACE_NEIGHBOURS, len(points))
+    if neighbours < FACING_MIN_NEIGHBOURS:
+        return points, first
+    tree = cKDTree(points)
+    normals = first.copy()
+    for start in range(0, len(points), 50_000):
+        block = slice(start, start + 50_000)
+        _, index = tree.query(points[block], k=neighbours, workers=-1)
+        same = np.einsum("nkj,nj->nk", first[index], first[block]) > FACING_COSINE
+        enough = same.sum(axis=1) >= FACING_MIN_NEIGHBOURS
+        if not enough.any():
+            continue
+        again = _least_spread(points[index[enough]], same[enough])
+        again[np.einsum("ij,ij->i", again, first[block][enough]) < 0.0] *= -1.0
+        normals[np.arange(len(points))[block][enough]] = again
+    return points, normals
+
+
+def _least_spread(
+    neighbourhoods: NDArray[np.float64], counted: NDArray[np.bool_] | None = None
+) -> NDArray[np.float64]:
+    """The direction each neighbourhood (n, k, 3) spreads least in, over the points counted."""
+    import numpy as np
+
+    if counted is None:
+        local = neighbourhoods - neighbourhoods.mean(axis=1, keepdims=True)
+    else:
+        weight = counted.astype(np.float64)[:, :, None]
+        mean = (neighbourhoods * weight).sum(axis=1, keepdims=True) / weight.sum(
+            axis=1, keepdims=True
+        )
+        local = (neighbourhoods - mean) * weight
+    _, vectors = np.linalg.eigh(np.einsum("nki,nkj->nij", local, local))
+    return np.ascontiguousarray(vectors[:, :, 0])
+
+
+def _facing_fit(
+    registered: _Registered,
+    frames: Sequence[int],
+    confirmed: Rigid,
+    assembly: _Assembly,
+    clouds: Sequence[Sequence[Point]],
+) -> tuple[Rigid, dict[str, object]]:
+    """``confirmed`` fitted once more on the surfaces both sides saw from the same side.
+
+    The refinement a piece is confirmed by pairs each point with the nearest
+    point of the assembly whichever way that one faces. Where the piece shows
+    the other face of a sheet the assembly holds - a floor seen from above and
+    then, turned over, from below - those pairs pull the two faces together
+    through the sheet: on the truck bed scanned upright and again turned over
+    (2026-11-12) the confirmed placement lay 1.66 mm RMS and 0.52 degrees
+    from the one that leaves the surfaces both scans saw from the same side
+    0.057 mm apart, and the floor a millimetre thinner than it is.
+
+    So the placement the piece is joined at is fitted from the confirmed one
+    on pairs that face the same way (:data:`FACING_COSINE`) and on no others:
+    point-to-plane to the assembly's normals, the gates narrowing over
+    :data:`FACING_GATES_MM`. It decides nothing about whether the piece joins
+    - that is confirmed before this runs, by gates this does not touch - and
+    it is used only where it ended on its own, on at least
+    :data:`FACING_MIN_PAIRS` pairs, and left the piece's own surface within
+    :data:`HALF_SURFACE_RMS_MM` of where it was confirmed, the tolerance its
+    halves were held to. Otherwise the confirmed placement stands, and the
+    record says which and why.
+    """
+    import numpy as np
+    from scipy.spatial import cKDTree
+
+    record: dict[str, object] = {"used": False, "frames": len(frames)}
+    try:
+        target_points, target_normals = assembly.seen_surface(clouds)
+        points, normals = _seen_surface(
+            clouds,
+            frames,
+            [registered.pose_at(position) for position in frames],  # type: ignore[misc]
+        )
+    except ImportError:  # pragma: no cover - scipy is what the offline join runs on
+        record["reason"] = "scipy is not installed"
+        return confirmed, record
+    record.update(points=len(points), assembly_points=len(target_points))
+    if len(points) < FACING_MIN_PAIRS or len(target_points) < FACING_MIN_PAIRS:
+        record["reason"] = f"fewer than {FACING_MIN_PAIRS} points to pair"
+        return confirmed, record
+    tree = cKDTree(target_points)
+    neighbours = min(FACING_NEIGHBOURS, len(target_points))
+    rotation = np.asarray(confirmed.rotation, dtype=np.float64)
+    shift = np.asarray(confirmed.translation, dtype=np.float64)
+    middle = points.mean(axis=0)
+    reach = float(np.sqrt(((points - middle) ** 2).sum(axis=1).max()))
+    ended = "cap"
+    pairs = 0
+    rms = math.nan
+    step_mm = math.nan
+    held = 0
+    rounds = 0
+    for rounds in range(1, FACING_ROUNDS + 1):
+        gate = FACING_GATES_MM[min(rounds - 1, len(FACING_GATES_MM) - 1)]
+        moved = points @ rotation.T + shift
+        turned = normals @ rotation.T
+        distance, index = tree.query(moved, k=neighbours, distance_upper_bound=gate, workers=-1)
+        distance = distance.reshape(len(moved), -1)
+        index = index.reshape(len(moved), -1)
+        found = np.isfinite(distance)
+        safe = np.where(found, index, 0)
+        facing = found & (np.einsum("ij,ikj->ik", turned, target_normals[safe]) > FACING_COSINE)
+        has = facing.any(axis=1)
+        first = facing.argmax(axis=1)
+        partner = safe[has, first[has]]
+        pairs = int(has.sum())
+        if pairs < FACING_MIN_PAIRS:
+            ended = "too few pairs"
+            break
+        here = moved[has]
+        normal = target_normals[partner]
+        residual = np.einsum("ij,ij->i", here - target_points[partner], normal)
+        scale = max(1.4826 * float(np.median(np.abs(residual))), 1e-6)
+        weight = 1.0 / np.maximum(1.0, np.abs(residual) / (FACING_HUBER * scale))
+        rms = float(np.sqrt((weight * residual * residual).sum() / weight.sum()))
+        # A small motion about the piece's middle: x -> x + w x (x - m') + v, lengths in mm
+        # for both (the turn is scaled by the piece's reach) so that the eigenvalues compare.
+        centre = middle @ rotation.T + shift
+        jacobian = np.concatenate([np.cross(here - centre, normal) / reach, normal], axis=1)
+        weighted = jacobian * weight[:, None]
+        matrix = weighted.T @ jacobian
+        values, vectors = np.linalg.eigh(matrix)
+        keep = values > FACING_UNDETERMINED * values.max()
+        held = int((~keep).sum())
+        projected = vectors[:, keep].T @ (-(weighted.T @ residual))
+        update = vectors[:, keep] @ (projected / values[keep])
+        if not np.all(np.isfinite(update)):
+            ended = "not finite"
+            break
+        change, carried = _small_motion(update[:3] / reach, update[3:], centre)
+        shift = change @ shift + carried
+        rotation = change @ rotation
+        step_mm = float(np.linalg.norm(update[:3]) + np.linalg.norm(update[3:]))
+        if gate == FACING_GATES_MM[-1] and step_mm < FACING_SETTLED_MM:
+            ended = "settled"
+            break
+    fitted = Rigid.of(
+        tuple(tuple(float(v) for v in row) for row in rotation),  # type: ignore[arg-type]
+        tuple(float(v) for v in shift),  # type: ignore[arg-type]
+        repair_roundoff=True,
+    )
+    surface_rms, surface_largest = _surface_motion(points, confirmed, fitted)
+    between = confirmed.inverse().compose(fitted)
+    record.update(
+        ended=ended,
+        rounds=rounds,
+        pairs=pairs,
+        paired_share=pairs / len(points),
+        weighted_rms=rms,
+        last_step_mm=step_mm,
+        undetermined_directions=held,
+        moved_surface_rms=surface_rms,
+        moved_surface_largest=surface_largest,
+        moved_rotation_degrees=math.degrees(between.rotation_angle),
+        transform=fitted.as_dict(),
+    )
+    if ended != "settled":
+        record["reason"] = {
+            "cap": f"it was still moving after {FACING_ROUNDS} rounds",
+            "too few pairs": f"only {pairs} pairs face the same way, under {FACING_MIN_PAIRS}",
+            "not finite": "a step was not finite",
+        }[ended]
+        return confirmed, record
+    if surface_rms > HALF_SURFACE_RMS_MM:
+        record["reason"] = (
+            f"it would move the piece's surface {surface_rms:.2f} mm RMS from where it was "
+            f"confirmed, over the {HALF_SURFACE_RMS_MM:g} mm its halves were held to"
+        )
+        return confirmed, record
+    record["used"] = True
+    return fitted, record
+
+
+def _small_motion(
+    turn: NDArray[np.float64], shift: NDArray[np.float64], about: NDArray[np.float64]
+) -> tuple[NDArray[np.float64], NDArray[np.float64]]:
+    """The rigid motion that turns by the vector ``turn`` (radians) about ``about`` and shifts."""
+    import numpy as np
+
+    angle = float(np.linalg.norm(turn))
+    if angle < 1e-15:
+        rotation = np.eye(3)
+    else:
+        axis = turn / angle
+        cross = np.array(
+            [[0.0, -axis[2], axis[1]], [axis[2], 0.0, -axis[0]], [-axis[1], axis[0], 0.0]]
+        )
+        rotation = np.eye(3) + math.sin(angle) * cross + (1.0 - math.cos(angle)) * cross @ cross
+    return rotation, about - rotation @ about + shift
+
+
+def _try_facing_fit(
+    registered: _Registered,
+    frames: Sequence[int],
+    confirmed: Rigid,
+    assembly: _Assembly,
+    clouds: Sequence[Sequence[Point]],
+) -> tuple[Rigid, Mapping[str, object]]:
+    """:func:`_facing_fit`, where a fit that raises leaves the confirmed placement."""
+    try:
+        return _facing_fit(registered, frames, confirmed, assembly, clouds)
+    except Exception as exc:
+        return confirmed, {"used": False, "reason": _failure("facing fit", exc)}
+
+
+def _facing_words(facing: Mapping[str, object]) -> str:
+    """What the same-facing fit did to a confirmed placement, in a line."""
+    if not facing.get("used"):
+        return f"placed as confirmed; the same-facing fit was not used ({facing.get('reason')})"
+    return (
+        f"placed by the surfaces both saw from the same side: "
+        f"{int(cast(int, facing['pairs']))} pairs, "
+        f"{float(cast(float, facing['weighted_rms'])):.3f} mm weighted RMS; its surface moved "
+        f"{float(cast(float, facing['moved_surface_rms'])):.2f} mm RMS and "
+        f"{float(cast(float, facing['moved_rotation_degrees'])):.2f} deg from where it was "
+        "confirmed"
+    )
+
+
 def _confirm(
     registered: _Registered,
     initial: Rigid,
@@ -685,6 +1115,7 @@ def _confirm(
     *,
     backend: str,
     searched: bool = True,
+    chosen: _Placement | None = None,
 ) -> _Confirmation:
     """Place the whole piece from ``initial``, then two disjoint halves of it from nothing.
 
@@ -698,7 +1129,13 @@ def _confirm(
     it does not, a placement the search accepted stands as the search left it
     - it cleared every gate over its own window - and the record says so;
     ``searched=False`` marks ``initial`` as a recorded live join, which the
-    search never accepted here, and then nothing stands in for it.
+    search never accepted here, and then nothing stands in for it. ``chosen``
+    is the search's placement where it weighed several (:func:`_choose`): its
+    refinement over the same frames is the one that would be run here.
+
+    A piece that is confirmed is then placed by the surfaces it and the
+    assembly saw from the same side (:func:`_facing_fit`), or left where it was
+    confirmed; either way the record says which.
     """
     first, _ = _landing(registered, initial, assembly, clouds)
     needed = 2 * MIN_HALF_FRAMES
@@ -713,7 +1150,9 @@ def _confirm(
             None,
             None,
         )
-    whole = _refine(registered, first, initial, assembly, clouds, backend=backend)
+    whole = _refined_already(chosen, first) or _refine(
+        registered, first, initial, assembly, clouds, backend=backend
+    )
     record = {**whole.record, "used": whole.transform is not None, "refusal": whole.refusal or None}
     if whole.transform is not None:
         placement = whole.transform
@@ -769,8 +1208,12 @@ def _confirm(
                     )
                 )
                 continue
-            alone = _refine(registered, half, found.transform, assembly, clouds, backend=backend)
+            alone = _refined_already(found, half) or _refine(
+                registered, half, found.transform, assembly, clouds, backend=backend
+            )
             words = evidence_summary(found.result) if found.result is not None else ""
+            if found.candidates:
+                words += f"; {_chosen_words(found)}"
             if alone.transform is None:
                 words += (
                     f"; its refinement was not used ({alone.refusal}), the search's placement was"
@@ -805,15 +1248,49 @@ def _confirm(
             "its two halves, placed independently, did not both put the piece's own surface "
             f"where the whole piece did (within {HALF_SURFACE_RMS_MM:g} mm RMS over its points)"
         )
+    used: Rigid | None = None
+    facing: Mapping[str, object] | None = None
+    if confirmed:
+        used, facing = _try_facing_fit(registered, landing, placement, assembly, clouds)
     return _Confirmation(
         confirmed,
         reason,
         tuple(halves),
         len(landing),
         mean,
-        placement if confirmed else None,
+        used,
         record,
         placement,
+        facing,
+    )
+
+
+def _refined_already(placement: _Placement | None, frames: Sequence[int]) -> _Refined | None:
+    """The refinement :func:`_choose` ran for ``placement``, if it ran over exactly ``frames``."""
+    if placement is None or placement.refined is None:
+        return None
+    return placement.refined if placement.refined_over == tuple(frames) else None
+
+
+def _chosen_words(placement: _Placement) -> str:
+    """How a placement was chosen among the distinct ones its windows were accepted at."""
+    weighed = [entry for entry in placement.candidates if entry.get("weighed", True)]
+    figures = []
+    for entry in weighed:
+        fit = cast(Mapping[str, object], entry["refinement"])
+        if "rmse" in fit:
+            figures.append(
+                f"{'taken: ' if entry['taken'] else ''}residual "
+                f"{float(cast(float, fit['rmse'])):.3f}, overlap "
+                f"{float(cast(float, fit['overlap'])):.2f}"
+                f"{'' if entry['cleared'] else ', refused'}"
+            )
+        else:
+            figures.append(f"{'taken: ' if entry['taken'] else ''}not fitted")
+    return (
+        f"its windows were accepted at {len(placement.candidates)} distinct placements, "
+        f"{len(weighed)} weighed over {'/'.join(str(entry['refined_over']) for entry in weighed)} "
+        f"frames ({'; '.join(figures)})"
     )
 
 
@@ -825,10 +1302,16 @@ def _try_confirm(
     *,
     backend: str,
     searched: bool = True,
+    chosen: _Placement | None = None,
 ) -> _Confirmation:
     """:func:`_confirm`, where a stage that raises is a confirmation that did not hold."""
+    # ``chosen`` is passed on only where there is one, so that a search with one
+    # distinct placement asks for exactly what it asked for before there was a choice.
+    more = {} if chosen is None or chosen.refined is None else {"chosen": chosen}
     try:
-        return _confirm(registered, initial, assembly, clouds, backend=backend, searched=searched)
+        return _confirm(
+            registered, initial, assembly, clouds, backend=backend, searched=searched, **more
+        )
     except Exception as exc:
         return _Confirmation(False, _failure("confirmation", exc), (), None, None, None, None)
 
@@ -909,6 +1392,10 @@ def _join(
                         "transform": checked.placement.as_dict(),
                         "source": piece.join.source,
                         "recorded": live.as_dict(),
+                        "confirmed_transform": None
+                        if checked.whole is None
+                        else checked.whole.as_dict(),
+                        "facing_fit": checked.facing,
                     },
                     refinement=checked.refinement,
                 ),
@@ -953,7 +1440,11 @@ def _join(
             ),
             None,
         )
-    checked = _try_confirm(registered, found.transform, assembly, clouds, backend=backend)
+    if found.candidates:
+        report(f"  piece {piece.number}: {_chosen_words(found)}")
+    checked = _try_confirm(
+        registered, found.transform, assembly, clouds, backend=backend, chosen=found
+    )
     final = checked.whole if checked.whole is not None else found.transform
     comparison = _compare(registered, final, live) if live is not None else None
     if comparison is not None and not use_live_joins and piece.join is not None:
@@ -963,12 +1454,21 @@ def _join(
             f"{comparison['worst_rotation_degrees']:.2f} deg, "
             f"{comparison['worst_translation']:.2f} mm at worst over its frames ({same})"
         )
-    record = {
+    record: dict[str, object] = {
         "transform": final.as_dict(),
         "window_positions": list(found.positions),
         "window_transform": found.transform.as_dict(),
         "relocalization": found.result.as_dict() if found.result is not None else None,
     }
+    if found.candidates:
+        record["candidates"] = [dict(entry) for entry in found.candidates]
+    if checked.confirmed and checked.placement is not None:
+        # The placement the piece is joined at; where it was confirmed is kept beside it.
+        record["transform"] = checked.placement.as_dict()
+        record["confirmed_transform"] = final.as_dict()
+        record["facing_fit"] = checked.facing
+        if checked.facing is not None:
+            report(f"  piece {piece.number}: {_facing_words(checked.facing)}")
     if not checked.confirmed or checked.placement is None:
         return (
             PieceOutcome(

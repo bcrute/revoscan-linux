@@ -99,6 +99,62 @@ def test_no_joint_refinement_reaches_the_registration_and_the_default_asks_for_i
     assert "--no-joint-refinement" not in capsys.readouterr().err
 
 
+def test_dense_fit_hands_the_registration_each_frames_image_and_the_default_hands_none(
+    tmp_path: Path, monkeypatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    pytest.importorskip("scipy")
+    from scanner3d.dense_fit import DenseFrame
+
+    frames_dir = capture_of(tmp_path, frames=4)
+    calls: list[dict[str, object]] = []
+    monkeypatch.setattr(pipeline, "reconstruct_sweep", _registration(calls))
+
+    assert main(["reconstruct", str(frames_dir), "--no-turntable", "--json"]) == 0
+    assert "dense_fit" not in json.loads(capsys.readouterr().out)["registration"]
+    assert main(["reconstruct", str(frames_dir), "--no-turntable", "--dense-fit", "--json"]) == 0
+    assert json.loads(capsys.readouterr().out)["registration"]["dense_fit"] is True
+
+    assert calls[0]["dense_frame"] is None
+    image = calls[1]["dense_frame"]
+    assert callable(image)
+    assert isinstance(image(3), DenseFrame)
+
+
+def test_dense_fit_on_gpu_is_asked_for_recorded_and_given_back(
+    tmp_path: Path, monkeypatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    pytest.importorskip("scipy")
+    from scanner3d import dense_fit, dense_gpu
+
+    frames_dir = capture_of(tmp_path, frames=4)
+    during: list[str] = []
+
+    def registration(*_args: object, **_kwargs: object) -> object:
+        during.append(dense_fit.fit_on())
+        return _registration([])(*_args, **_kwargs)
+
+    monkeypatch.setattr(pipeline, "reconstruct_sweep", registration)
+    asked = ["reconstruct", str(frames_dir), "--no-turntable", "--dense-fit", "--json"]
+
+    assert main(asked) == 0
+    assert json.loads(capsys.readouterr().out)["registration"]["dense_fit_on"] == "cpu"
+
+    monkeypatch.setattr(dense_gpu, "GpuFit", object)  # a GPU that is there
+    assert main([*asked, "--dense-fit-on", "gpu"]) == 0
+    assert json.loads(capsys.readouterr().out)["registration"]["dense_fit_on"] == "gpu"
+    assert dense_fit.fit_on() == "cpu"
+
+    def no_gpu() -> None:
+        raise RuntimeError("refusing a software renderer: llvmpipe")
+
+    monkeypatch.setattr(dense_gpu, "GpuFit", no_gpu)
+    assert main([*asked[:-1], "--dense-fit-on", "gpu"]) == 0
+    assert "the fits stay on the CPU: no GPU to fit on: refusing a software" in (
+        capsys.readouterr().err
+    )
+    assert during == ["cpu", "gpu", "cpu"]
+
+
 def test_the_refinement_record_reaches_the_report_and_the_registration_block(
     tmp_path: Path, monkeypatch, capsys: pytest.CaptureFixture[str]
 ) -> None:

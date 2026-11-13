@@ -71,6 +71,16 @@ so nothing shows the software how the scanner has turned (refused on the
 turntable on 2026-11-10). Keep the blocky object a few centimetres from the
 ball and leave both where they are for all four captures.
 
+On captures 2-4, keep the blocky object in the picture all the way round: on
+the low ring, where it would pass behind the ball, lift the scanner until you
+can see it over the ball, then come back down. With the object hidden the
+picture is a ball on a flat table, and nothing in it says how far round the
+scanner has gone (measured 2026-11-11 on `ball-10`: about 75 degrees of each
+turn, and the frames placed through it came out up to 33 mm wrong). On capture
+5, do the low ring flat and let the object go behind the ball: that one is
+there to show what the software does with the stretch, and is expected to be
+flagged.
+
 ## If something goes wrong
 
 | What happens | Do this |

@@ -3417,6 +3417,12 @@ def _cmd_reconstruct(args: argparse.Namespace) -> int:
         "depth_scale": depth_scale,
         "metric_correction": None if correction is None else correction.as_dict(),
     }
+    if args.dense_fit and (turntable is not None or in_pieces):
+        progress(
+            "--dense-fit is not used: it places frames one by one, and this capture is "
+            + ("registered as a turn of the turntable" if turntable is not None else "in pieces")
+            + (" (--no-turntable registers it frame by frame)" if turntable is not None else "")
+        )
     try:
         if turntable is not None:
             result = turntable.as_reconstruction()
@@ -3437,16 +3443,43 @@ def _cmd_reconstruct(args: argparse.Namespace) -> int:
                 on_progress=progress,
             )
         else:
-            result = reconstruct_sweep(
-                clouds,
-                backend=args.backend,
-                workers=args.workers,
-                point_to_plane=not args.point_to_point,
-                robust=not args.no_robust,
-                bridges=boundaries,
-                joint_refinement=not args.no_joint_refinement,
-                on_progress=progress,
-            )
+            image = None
+            if args.dense_fit:
+                # numpy and scipy are an extra, and only this switch needs them here.
+                from scanner3d import dense_fit
+
+                def image_of(index: int) -> dense_fit.DenseFrame:
+                    return dense_fit.dense_frame(
+                        dense_fit.depth_image(raws[index], depth_scale), intrinsics, band
+                    )
+
+                image = image_of
+                registration_record["dense_fit"] = True
+                if args.dense_fit_on == "gpu":
+                    try:
+                        dense_fit.fit_on("gpu")
+                    except RuntimeError as exc:
+                        progress(f"--dense-fit-on gpu is not used, the fits stay on the CPU: {exc}")
+                registration_record["dense_fit_on"] = dense_fit.fit_on()
+            try:
+                result = reconstruct_sweep(
+                    clouds,
+                    backend=args.backend,
+                    workers=args.workers,
+                    point_to_plane=not args.point_to_point,
+                    robust=not args.no_robust,
+                    bridges=boundaries,
+                    joint_refinement=not args.no_joint_refinement,
+                    on_progress=progress,
+                    dense_frame=image,
+                )
+            finally:
+                if image is not None:
+                    dense_fit.fit_on("cpu")
+            if args.dense_fit and result.tracking is not None:
+                for key in ("dense", "dense_closures"):
+                    if key in result.tracking:
+                        registration_record[key] = result.tracking[key]
             if result.joint_refinement is not None:
                 registration_record["joint_refinement"] = result.joint_refinement.as_dict()
             if result.dropped:
@@ -4662,6 +4695,25 @@ def build_parser() -> argparse.ArgumentParser:
         help="register frame by frame even when the frames repeat as a full turn of a "
         "turntable. By default a capture that proves a turn is registered as one axis and "
         "one rate (scanner3d.turntable), which holds where the frame-by-frame chain wanders",
+    )
+    recon.add_argument(
+        "--dense-fit",
+        action="store_true",
+        help="place each frame by the dense fit on the depth images (scanner3d.dense_fit) "
+        "instead of the fit on thinned clouds, with revisits offered by the chain and "
+        "verified by the same fit. Off by default: it is under test, takes seconds a frame, "
+        "and applies only where frames are registered one by one (not to a turntable turn "
+        "or a capture in pieces)",
+    )
+    recon.add_argument(
+        "--dense-fit-on",
+        choices=("cpu", "gpu"),
+        default="cpu",
+        help="where --dense-fit does its arithmetic. cpu is the reference. gpu does the same "
+        "rounds in OpenGL 4.3 compute shaders in double precision (scanner3d.dense_gpu; needs "
+        "the gpu extra and a hardware renderer), several times faster, with poses that are "
+        "the reference's to rounding and not to the last bit; where there is no GPU to use "
+        "it says so and the fits stay on the CPU",
     )
     recon.add_argument(
         "--no-joint-refinement",

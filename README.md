@@ -121,6 +121,12 @@ registers every frame, fuses and exports, and prints the report. `--workers 8` m
 pairwise-alignment stage take minutes instead of tens of minutes on a 146-frame capture.
 `--no-turntable`, `--no-joint-refinement`, `--no-metric-correction` and `--ignore-live-joins`
 each switch off one default so a result can be compared with and without it.
+`--dense-fit` switches on a fit that is under test (`scanner3d.dense_fit`: each frame placed
+from its whole depth image, for long parts the default fit slides along); it is off by
+default, takes one to two seconds a frame, and applies only where frames are registered one
+by one. `--dense-fit-on gpu` does that fit's search of restarts, most of its time, on the graphics
+card (OpenGL 4.3 compute, double precision; the CPU's answer to rounding, and the CPU itself
+if no card answers).
 
 Practical advice on distance, exposure, speed, lighting and surface preparation is in
 [docs/capture-guide.md](docs/capture-guide.md).
@@ -190,7 +196,7 @@ of them; `--serial` is required wherever hardware is touched.
 | `scanner3d config` | Show or set the persistent settings above. |
 | `scanner3d doctor` | Human-readable diagnostic; `--json`, `--json-out`. `--reference-probe` runs the external vendor-SDK probe (touches hardware). |
 | `scanner3d sweep [OUTPUT]` | Stream depth frames to a directory (starts a stream). `--frames`, `--decimate`, `--duration`, `--rgb`, `--exposure-ms`, `--frame-time-ms`, `--serial`. |
-| `scanner3d reconstruct FRAMES` | Register, fuse and export a capture offline. `--backend`, `--workers`, `--stride`, `--depth-band`, `--point-to-point`, `--no-robust`, `--no-turntable`, `--no-joint-refinement`, `--no-metric-correction`, `--ignore-live-joins`, `--poses-out`. |
+| `scanner3d reconstruct FRAMES` | Register, fuse and export a capture offline. `--backend`, `--workers`, `--stride`, `--depth-band`, `--point-to-point`, `--no-robust`, `--no-turntable`, `--no-joint-refinement`, `--no-metric-correction`, `--ignore-live-joins`, `--dense-fit`, `--dense-fit-on`, `--poses-out`. |
 | `scanner3d session PATH` | Inspect a scan session manifest offline; `--verify` re-hashes every artifact, `--redact` for a shareable report. |
 | `scanner3d depth-frame-to-ply FRAME OUT` | Deproject one raw frame to PLY with calibration given on the command line (`--fx --fy --cx --cy --depth-scale --calibration-source` all required). |
 | `scanner3d trace FILE` | Decode a recorded usbfs trace offline. |

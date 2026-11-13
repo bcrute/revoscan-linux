@@ -144,9 +144,9 @@ def test_frames_the_tracker_refuses_are_left_out_and_the_rest_placed_exactly_as_
     offers: list[tuple[int, bool]] = []
     real_offer = tracking_module.IncrementalTracker.offer
 
-    def recording_offer(self, cloud, *, adjacent_fit=None):
+    def recording_offer(self, cloud, *, adjacent_fit=None, dense=None):
         offers.append((len(cloud), adjacent_fit is not None))
-        return real_offer(self, cloud, adjacent_fit=adjacent_fit)
+        return real_offer(self, cloud, adjacent_fit=adjacent_fit, dense=dense)
 
     refined_with: list[tuple[list[Sequence[Point]], int]] = []
     import scanner3d.joint_refinement as joint
@@ -291,14 +291,14 @@ class _MarkedTracker:
     def record(self) -> dict[str, object]:
         return {"frames": len(self._poses)}
 
-    def offer(self, cloud, *, adjacent_fit=None) -> TrackDecision:
+    def offer(self, cloud, *, adjacent_fit=None, dense=None) -> TrackDecision:
         self.calls.append(("offer", len(self._poses)))
         if cloud and cloud[0] == self.refused_marker:
             return _decision(False)
         self._poses.append(Rigid.identity())
         return _decision(True)
 
-    def seed(self, cloud, pose) -> TrackDecision:
+    def seed(self, cloud, pose, *, dense=None) -> TrackDecision:
         self.calls.append(("seed", len(self._poses)))
         self._poses.append(pose)
         return _decision(True)
