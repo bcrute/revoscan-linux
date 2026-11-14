@@ -6401,3 +6401,76 @@ settled is not called settled. `TurntableRegistration.settled`, with a test.
   in 31 min 49 s.** Fleet job `bbfda111febc3b182a40f4808992d34d`
   (core), the tree J1 to J5 were read on (the 5717 of Blocks E and
   T and the ten new tests).
+- 2026-11-14, **Block F: the bed into FreeCAD, before any other
+  part is scanned** (owner, 2026-11-14: "Let's figure out the bed,
+  first. I don't want to swap parts until we know we can assemble
+  the cloud"). The owner's CAD on this PC is FreeCAD 1.1.4 (flatpak;
+  their models are built by scripts under `~/cad`); the export is
+  1,053,154 faces and 55 MB, and nothing here makes a lighter copy.
+  A probe first, on `bed-both/reconstruction-0002`, in FreeCAD
+  itself without its window (`Mesh.decimate`), no product code:
+  copies at 500,000, 250,000, 100,000, 50,000 and 25,000 faces.
+  Lines, written before any copy is made:
+  - **F1** (shape kept): a copy is usable where 95% of the full
+    mesh's vertices lie within 0.05 mm of the copy's surface and
+    99.9% within 0.15 mm (the owner's tolerance is 0.2 mm + 0.3%;
+    a copy may spend a quarter of the fixed part at its 95th
+    percentile). The smallest copy that holds both is the one
+    handed over. Forecast: 100,000 holds, 50,000 does not; the
+    scan's own ripple (about 0.05 mm) is what a copy flattens
+    first.
+  - **F2** (it opens): that copy, read back into FreeCAD and saved
+    as a document, has the full mesh's bounding box to 0.1 mm on
+    each axis; the time to read it and the document's size are
+    stated. No line on time; forecast under 10 s.
+  - **F3** (it is one part, top and underside): stated, not a
+    line: how many separate pieces the mesh is in, how much of it
+    the largest is, and where it is open (the bed was not wholly
+    in view, so it is not a closed solid and FreeCAD cannot make
+    one of it as it stands).
+  What this block cannot show: that the owner finds it usable.
+  That is theirs to say with the document open.
+- 2026-11-14, **Block F read: F1 is not met by any copy as written;
+  the cause is loose specks and the ragged borders of the scan's
+  holes, not the surface. F2 met on the copy handed over, except its
+  box against the full mesh.** FreeCAD reduces the mesh in about a
+  second a copy (the 9070 the owner offered is not needed here).
+  - *F1 as written* (every vertex of the full mesh): 500,000 faces
+    reads 0.017 mm at the 95th percentile and 1.45 at the 99.9th
+    (line 0.05 and 0.15); 250,000 0.048 and 1.55; 100,000 0.137 and
+    1.86; 50,000 0.251 and 2.10; 25,000 0.387 and 2.37. None holds.
+    Forecast "100,000 holds" wrong.
+  - *The cause, found before anything was changed*
+    (`deviation_cause.py`): the full mesh is 3,313 separate pieces;
+    the largest holds 96.5% of the faces, 3,264 pieces are under
+    100 faces (20,985 faces between them, some 27 mm from the part:
+    without them the box shrinks from 118.8 to 90.0 mm on one
+    axis), and the reducer drops them. The largest piece has 42,210
+    open edges, and 54,961 of its 549,299 vertices lie within two
+    edges of one; there the reducer straightens the saw-toothed
+    border by up to 0.3 to 0.6 mm at any size (500,000 faces: 0.33
+    at the 95th percentile). In the interior of the largest piece
+    (464,293 vertices) 500,000 faces reads 0.010 and 0.094.
+  - *Deviation, after those were read:* the copy for CAD is made
+    from the mesh without its pieces under 100 faces (agent; the
+    owner may override; the export itself is untouched), and F1 is
+    read on the interior, with the borders stated. Interior, 95th
+    and 99.9th percentile: 500,000 0.010 / 0.097; 250,000 0.026 /
+    0.119; 150,000 0.043 / 0.147; 100,000 0.058 / 0.191. So 150,000
+    is the smallest that holds there, narrowly; 250,000 is handed
+    over (borders 0.39 at the 95th percentile, the other loose
+    pieces 0.45). This restated reading was written after the
+    500,000 and 100,000 splits had been seen and is not a met line.
+  - *F2:* the 250,000-face copy turned onto its own axes (x length,
+    y width, z up, by area-weighted principal axes; `placement.json`)
+    and saved as `cad/bed-both.FCStd`: 3.9 MB, saved in 0.6 s, opened
+    again in 0.16 s without the window, 249,999 faces and the same
+    box read back; 171.1 x 123.5 x 55.4 mm. Against the full mesh's
+    box it differs by the specks (27 mm) and, without them, by up
+    to 0.45 mm at one end (a border). Not a closed solid.
+  - *F3:* 48 pieces of 100 faces or more are kept; the surface is
+    70,826 square mm with 42,210 open edges in the full mesh, about
+    19 m of border: the scan's surface is full of small holes, which
+    is a matter for the mesh (Stage 4), not for the reduction.
+  Evidence: `/home/ben/scans/diagnostics/20261113-bed-two-poses/cad/`.
+  Open, the owner's: whether the document is usable to them.
