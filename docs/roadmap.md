@@ -6474,3 +6474,27 @@ settled is not called settled. `TurntableRegistration.settled`, with a test.
     is a matter for the mesh (Stage 4), not for the reduction.
   Evidence: `/home/ben/scans/diagnostics/20261113-bed-two-poses/cad/`.
   Open, the owner's: whether the document is usable to them.
+- 2026-11-14, **correction to Block F's F3 and a probe of the holes
+  (no line): the main surface has about 900 holes, most of them
+  pinholes; "about 19 m of border" and "full of small holes" were
+  wrong.** The border is 14.2 m, measured (I had multiplied edges by
+  the voxel), and 5.6 m of it is the outlines of the loose pieces,
+  which are not holes. On the largest piece (`hole_split.py`): 913
+  border loops, 8.6 m; 660 under 3 mm round (349 a single missing
+  triangle), 181 of 3 to 10 mm, 45 of 10 to 30, 18 of 30 to 100,
+  and 9 over 100 mm that hold 5.2 m between them (the edge of what
+  was scanned; the longest 1.72 and 1.25 m). The upright scan's own
+  mesh has the same border for its area (21.6 mm a square cm
+  against 19.7), so the second pose and the join are not the cause.
+  Of the 2,045,851 registered cloud points 1.1% lie further than
+  0.6 mm from the mesh and 1.6% of those within 1 mm of a border:
+  no large seen-but-unmeshed region; the test cannot see a pinhole.
+  FreeCAD's own `fillupHoles` on the mesh without specks, 0.4 s:
+  holes of up to 8 edges closed adds 1,698 faces and 75 square mm,
+  up to 20 edges 3,284 and 205, up to 60 edges 4,671 and 365 (of
+  71,395); 27,637 open edges fall to 24,423, 22,557 and 21,142.
+  Not known: why the pinholes are there (a cell of the field with
+  too little weight is the first thing to look at), and which of
+  the mid-sized loops are the bed's own cutouts. Evidence:
+  `cad/hole-probe-*.json`, `cad/hole-split-both.json`,
+  `cad/fill-trial.json`.
