@@ -319,6 +319,16 @@ TSDF_MAX_WEIGHT: Final = DEFAULT_MAX_WEIGHT
 #: operator's capture should have had.
 TSDF_MIN_WEIGHT: Final = 1.0
 
+#: Whether a cube with a corner under that gate is drawn where no edge of it
+#: joins such a corner to a corner in front of the surface
+#: (:func:`scanner3d.tsdf_surface.extract_surface`, ``presume_behind``). A
+#: voxel further behind a seen surface than the truncation band is never
+#: fused, and on a surface seen only at a slant that is the corner one voxel
+#: behind it: the gate then cost the cube, and the mesh a pinhole on surface
+#: that was measured. On the truck bed (2026-11-14) every one of 669 such holes
+#: had a corner of that kind. Every vertex still lies between two fused voxels.
+TSDF_PRESUME_BEHIND: Final = True
+
 #: Past this voxel the export does not use one dense field. R5 (docs/roadmap.md,
 #: 2026-11-09) measured the mesh holding the points within 0.07 mm up to 0.84 mm
 #: voxels and aliasing short faces by up to 0.33 mm at 1.05 mm, depending only
@@ -1195,6 +1205,7 @@ def export_reconstruction(
     tiled_above_voxel: float | None = None,
     tiled_reference_budget: int | None = None,
     tiled_workers: int | None = None,
+    presume_behind: bool = TSDF_PRESUME_BEHIND,
 ) -> ReconstructionExport:
     """Write one registered sweep into a fresh folder inside ``frames_dir``.
 
@@ -1386,6 +1397,7 @@ def export_reconstruction(
             above=tiled_above_voxel,
             backend=tsdf_backend,
             workers=TILED_WORKERS if tiled_workers is None else tiled_workers,
+            presume_behind=presume_behind,
             report=report,
         )
     else:
@@ -1441,7 +1453,9 @@ def export_reconstruction(
             f"field, {integration.weights.observed_voxels} voxels observed"
         )
         try:
-            extracted = extract_surface(volume, min_weight=TSDF_MIN_WEIGHT)
+            extracted = extract_surface(
+                volume, min_weight=TSDF_MIN_WEIGHT, presume_behind=presume_behind
+            )
         except (TsdfNotAllowed, TsdfSurfaceNotAllowed) as exc:
             raise TsdfSurfaceUnavailable(
                 f"the fused field holds no surface to export: {exc}. Reported as a refusal rather "
@@ -1681,6 +1695,7 @@ def _fuse_tiled(
     backend: str,
     workers: int,
     report: Callable[[str], None],
+    presume_behind: bool = TSDF_PRESUME_BEHIND,
 ) -> tuple[TiledResolution, TiledIntegration, TiledExtraction, Mesh]:
     """The tiled field for a part too large for one fine dense field.
 
@@ -1713,6 +1728,7 @@ def _fuse_tiled(
             backend="numpy" if backend == AUTO_BACKEND else backend,
             workers=workers,
             on_frame=on_frame,
+            presume_behind=presume_behind,
         )
     except (TiledTsdfNotAllowed, TsdfNotAllowed, TsdfSurfaceNotAllowed) as exc:
         raise TsdfSurfaceUnavailable(

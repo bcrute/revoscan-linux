@@ -59,6 +59,7 @@ from scanner3d.reconstruction_export import (
     TSDF_MAX_DEPTH,
     TSDF_MIN_DEPTH,
     TSDF_MIN_WEIGHT,
+    TSDF_PRESUME_BEHIND,
     UPRIGHT_FROM_OPTICAL,
     ArtifactVerificationFailed,
     CaptureInputUnusable,
@@ -671,6 +672,42 @@ def test_the_record_states_the_resolution_the_field_and_what_was_fused(
     assert "no dimensional accuracy is claimed" in caveats
     assert "poses are consumed exactly as given" in caveats
     assert "unestablished" in caveats
+
+
+def test_the_export_draws_cubes_with_a_corner_behind_the_surface_and_the_record_says_so(
+    tmp_path: Path, capture: Capture
+) -> None:
+    """The rule is on unless it is turned off, and it only ever adds to the mesh.
+
+    The control (``presume_behind=False``) is the mesh of every export before
+    2026-11-14. A reader comparing the two has to be able to tell which one a
+    folder holds from its record alone.
+    """
+    assert TSDF_PRESUME_BEHIND is True
+    with_dir = tmp_path / "with"
+    without_dir = tmp_path / "without"
+    with_dir.mkdir()
+    without_dir.mkdir()
+
+    with_rule = run(with_dir, capture)
+    without = run(without_dir, capture, presume_behind=False)
+
+    def cubes(export: ReconstructionExport) -> dict[str, Any]:
+        return section(export.record, "mesh")["tsdf"]["extraction"]["cubes"]
+
+    assert cubes(with_rule)["presume_behind"] is True
+    assert cubes(without)["presume_behind"] is False
+    assert cubes(without)["active_with_a_corner_presumed_behind"] == 0
+    assert with_rule.extraction.presume_behind is True
+    assert without.extraction.presume_behind is False
+    presumed = cubes(with_rule)["active_with_a_corner_presumed_behind"]
+    assert cubes(with_rule)["active"] == cubes(without)["active"] + presumed
+
+    def triangles(export: ReconstructionExport) -> set[tuple[tuple[float, ...], ...]]:
+        vertices = export.surface.vertices
+        return {tuple(tuple(vertices[index]) for index in face) for face in export.surface.faces}
+
+    assert triangles(without) <= triangles(with_rule)
 
 
 def test_the_record_does_not_ship_the_sample_bag_caveat_of_a_mesh_it_did_not_write(

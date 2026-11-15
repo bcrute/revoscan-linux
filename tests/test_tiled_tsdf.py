@@ -107,3 +107,26 @@ def test_a_field_past_its_block_ceiling_is_refused_before_fusing() -> None:
     frames, poses = _sweep()
     with pytest.raises(TiledTsdfNotAllowed, match="blocks"):
         _tiled(frames, poses, max_blocks=1)
+
+
+def test_the_blocks_are_marched_with_the_rule_they_were_asked_for() -> None:
+    """``presume_behind`` reaches every block; it only adds, and the record says so."""
+    frames, poses = _sweep()
+    without = _tiled(frames, poses)
+    with_rule = _tiled(frames, poses, presume_behind=True, workers=2)
+
+    assert without.extraction.presume_behind is False
+    assert without.extraction.cubes_presumed == 0
+    assert with_rule.extraction.presume_behind is True
+    assert with_rule.extraction.as_dict()["presume_behind"] is True
+    assert with_rule.extraction.cubes_eligible == without.extraction.cubes_eligible
+    presumed = with_rule.extraction.cubes_presumed
+    assert with_rule.extraction.cubes_active == without.extraction.cubes_active + presumed
+    assert with_rule.extraction.as_dict()["cubes_active_with_a_corner_presumed_behind"] == presumed
+
+    def faces(mesh) -> set[frozenset[tuple[float, ...]]]:
+        vertices = np.round(np.asarray(mesh.vertices), 6)
+        return {frozenset(tuple(vertices[index]) for index in face) for face in mesh.faces}
+
+    assert faces(without.mesh) <= faces(with_rule.mesh)
+    assert with_rule.mesh.face_count >= without.mesh.face_count

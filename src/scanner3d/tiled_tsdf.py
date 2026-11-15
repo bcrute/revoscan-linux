@@ -186,6 +186,10 @@ class TiledExtraction:
     vertices_before_merge: int
     vertex_count: int
     face_count: int
+    #: :func:`scanner3d.tsdf_surface.extract_surface`'s ``presume_behind``, and
+    #: the active cubes it added over the blocks.
+    presume_behind: bool = False
+    cubes_presumed: int = 0
 
     def as_dict(self) -> dict[str, object]:
         return {
@@ -197,6 +201,8 @@ class TiledExtraction:
             "cubes_examined": self.cubes_examined,
             "cubes_eligible": self.cubes_eligible,
             "cubes_active": self.cubes_active,
+            "presume_behind": self.presume_behind,
+            "cubes_active_with_a_corner_presumed_behind": self.cubes_presumed,
             "vertices_before_merge": self.vertices_before_merge,
             "vertex_count": self.vertex_count,
             "face_count": self.face_count,
@@ -334,6 +340,7 @@ class _FieldSpec:
     max_weight: float
     min_weight: float
     backend: str
+    presume_behind: bool = False
 
 
 @dataclass
@@ -408,6 +415,7 @@ class _Share:
             "cubes_examined": 0,
             "cubes_eligible": 0,
             "cubes_active": 0,
+            "cubes_presumed": 0,
         }
         for block, volume in self.volumes.items():
             evidence = volume.evidence()
@@ -422,13 +430,18 @@ class _Share:
             totals["minimum"] = _extreme(min, totals["minimum"], weights.minimum)
             totals["maximum"] = _extreme(max, totals["maximum"], weights.maximum)
             try:
-                surface = extract_surface(volume, min_weight=self.spec.min_weight)
+                surface = extract_surface(
+                    volume,
+                    min_weight=self.spec.min_weight,
+                    presume_behind=self.spec.presume_behind,
+                )
             except NoSurfaceFound:
                 marched[block] = None
                 continue
             totals["cubes_examined"] += surface.evidence.cubes_examined
             totals["cubes_eligible"] += surface.evidence.cubes_eligible
             totals["cubes_active"] += surface.evidence.cubes_active
+            totals["cubes_presumed"] += surface.evidence.cubes_presumed
             marched[block] = (
                 np.asarray(surface.mesh.vertices, dtype=np.float64),
                 np.asarray(surface.mesh.faces, dtype=np.int64),
@@ -625,6 +638,7 @@ def tiled_surface(
     backend: str = "numpy",
     workers: int = 1,
     on_frame: Callable[[int, int], None] | None = None,
+    presume_behind: bool = False,
 ) -> TiledSurface:
     """Fuse ``frames`` at ``poses`` (camera to model) into blocks and march them.
 
@@ -676,6 +690,7 @@ def tiled_surface(
         max_weight=max_weight,
         min_weight=min_weight,
         backend=backend,
+        presume_behind=presume_behind,
     )
     workers = min(workers, len(blocks))
     pool = _Pool(spec, blocks, workers)
@@ -774,6 +789,8 @@ def tiled_surface(
         cubes_examined=sum(s["cubes_examined"] for s in totals),
         cubes_eligible=sum(s["cubes_eligible"] for s in totals),
         cubes_active=sum(s["cubes_active"] for s in totals),
+        presume_behind=presume_behind,
+        cubes_presumed=sum(s["cubes_presumed"] for s in totals),
         vertices_before_merge=before_merge,
         vertex_count=mesh.vertex_count,
         face_count=mesh.face_count,

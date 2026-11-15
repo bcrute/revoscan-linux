@@ -85,6 +85,11 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("capture", type=Path)
     parser.add_argument("summary", type=Path)
     parser.add_argument("--depth-band", type=float, nargs=2, default=(60.0, 250.0))
+    parser.add_argument(
+        "--no-presume-behind",
+        action="store_true",
+        help="the control: skip every cube with a corner no frame fused, as before 2026-11-14",
+    )
     parser.add_argument("--poses-out", type=Path, default=None)
     parser.add_argument("--workers", type=int, default=8)
     args = parser.parse_args(argv)
@@ -282,6 +287,7 @@ def main(argv: list[str] | None = None) -> int:
             depth_band=band,
             tiled_above_voxel=TILED_ABOVE_VOXEL,
             tiled_reference_budget=WINDOW_BUDGET,
+            presume_behind=not args.no_presume_behind,
         )
     except ReconstructionRefused as refusal:
         summary["refused_by"] = "readiness"
@@ -303,6 +309,8 @@ def main(argv: list[str] | None = None) -> int:
         "points": export.point_count,
         "vertices": export.vertex_count,
         "faces": export.face_count,
+        "presume_behind": export.extraction.presume_behind,
+        "cubes_with_a_corner_presumed_behind": export.extraction.cubes_presumed,
         "files": sorted(path.name for path in export.directory.iterdir()),
     }
     say(f"exported {export.vertex_count} vertices, {export.face_count} faces to {export.directory}")

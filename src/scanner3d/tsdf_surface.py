@@ -259,6 +259,32 @@ EDGE_HIGH_CORNER: Final[tuple[int, ...]] = tuple(
 )
 
 
+#: What a corner below the weight threshold carries when its cube is drawn
+#: all the same (see ``presume_behind`` on :func:`extract_surface`): any
+#: strictly negative number, since only its sign is ever read. No vertex is
+#: interpolated from it, because no cut edge has such a corner at either end.
+PRESUMED_BEHIND: Final = -1.0
+
+
+def _unfused_touches_front(unfused: int, corners: Sequence[float]) -> bool:
+    """Whether an edge of the cube joins an unfused corner to a corner in front.
+
+    ``unfused`` has bit ``c`` set for a corner below the weight threshold.
+    In front means what :func:`cube_case` means by it: fused and not strictly
+    negative. A cube for which this is true cannot be drawn without placing a
+    crossing on an edge one of whose ends is not a measurement.
+    """
+    for low, high in zip(EDGE_LOW_CORNER, EDGE_HIGH_CORNER, strict=True):
+        low_unfused = unfused >> low & 1
+        high_unfused = unfused >> high & 1
+        if low_unfused == high_unfused:
+            continue
+        fused = high if low_unfused else low
+        if not corners[fused] < 0.0:
+            return True
+    return False
+
+
 def cube_case(values: Sequence[float]) -> int:
     """The marching cubes case for one cube's eight stored TSDF values.
 
@@ -332,6 +358,10 @@ class SurfaceEvidence:
     max_vertices: int
     max_faces: int
     limitations: tuple[str, ...]
+    #: Whether a cube with corners below the threshold was drawn where none of
+    #: them touched a corner in front, and how many active cubes that added.
+    presume_behind: bool = False
+    cubes_presumed: int = 0
 
     @property
     def cubes_excluded_insufficient_weight(self) -> int:
@@ -346,7 +376,7 @@ class SurfaceEvidence:
     @property
     def cubes_eligible_without_crossing(self) -> int:
         """Fully observed cubes that the level set simply does not pass through."""
-        return self.cubes_eligible - self.cubes_active
+        return self.cubes_eligible - (self.cubes_active - self.cubes_presumed)
 
     def as_dict(self) -> dict[str, object]:
         extent = self.bounds
@@ -364,6 +394,8 @@ class SurfaceEvidence:
                 "excluded_insufficient_weight": self.cubes_excluded_insufficient_weight,
                 "eligible_without_crossing": self.cubes_eligible_without_crossing,
                 "active": self.cubes_active,
+                "presume_behind": self.presume_behind,
+                "active_with_a_corner_presumed_behind": self.cubes_presumed,
             },
             "mesh": {
                 "vertex_count": self.vertex_count,
@@ -442,7 +474,11 @@ class _CubeWalk:
     """Yields every ACTIVE cube of one field, in one fixed order, twice if asked.
 
     Active means: all eight corners reach the weight threshold, and the case
-    their signs imply cuts at least one edge. The order is ``i`` ascending,
+    their signs imply cuts at least one edge. With :attr:`presume_behind` a
+    cube with corners below the threshold is active too, where no edge of it
+    joins such a corner to a corner in front of the surface; those corners then
+    count as behind it and carry :data:`PRESUMED_BEHIND`. :attr:`presumed`
+    counts the active cubes that needed that. The order is ``i`` ascending,
     then ``j``, then ``k`` - the volume's own flat order - and both backends
     produce it identically, which is what lets the counting pass and the
     building pass agree on the same cubes without one of them being trusted.
@@ -464,14 +500,17 @@ class _CubeWalk:
     shape: tuple[int, int, int]
     min_weight: float
     backend: str
+    presume_behind: bool = False
     examined: int = 0
     eligible: int = 0
+    presumed: int = 0
     peak_tile_cubes: int = 0
 
     def cubes(self) -> Iterator[tuple[int, int, list[float]]]:
         """``(low voxel flat index, case, eight corner values)`` per active cube."""
         self.examined = 0
         self.eligible = 0
+        self.presumed = 0
         self.peak_tile_cubes = 0
         nx, ny, nz = self.shape
         if nx < 2 or ny < 2 or nz < 2:
@@ -496,6 +535,7 @@ class _CubeWalk:
         weights = self.weights
         offsets = _corner_flat_offsets(ny, nz)
         threshold = self.min_weight
+        presume = self.presume_behind
         for i in range(nx - 1):
             for j in range(ny - 1):
                 row = (i * ny + j) * nz
@@ -503,15 +543,26 @@ class _CubeWalk:
                     base = row + k
                     self.examined += 1
                     corners: list[float] = []
-                    for offset in offsets:
+                    unfused = 0
+                    for corner, offset in enumerate(offsets):
                         flat = base + offset
                         if weights[flat] < threshold:
-                            break
-                        corners.append(values[flat])
+                            if not presume:
+                                break
+                            unfused |= 1 << corner
+                            corners.append(PRESUMED_BEHIND)
+                        else:
+                            corners.append(values[flat])
                     else:
-                        self.eligible += 1
+                        if unfused:
+                            if _unfused_touches_front(unfused, corners):
+                                continue
+                        else:
+                            self.eligible += 1
                         case = cube_case(corners)
                         if EDGE_TABLE[case]:
+                            if unfused:
+                                self.presumed += 1
                             yield base, case, corners
 
     def _cubes_numpy(self) -> Iterator[tuple[int, int, list[float]]]:
@@ -559,6 +610,26 @@ class _CubeWalk:
                     for corner_heavy in heavy[1:]:
                         eligible = eligible & corner_heavy
                     self.eligible += int(np.count_nonzero(eligible))
+                    drawable = eligible
+                    if self.presume_behind:
+                        # The rule :func:`_unfused_touches_front` states, over
+                        # a tile: an edge with exactly one unfused end whose
+                        # other end is fused and not strictly negative. The
+                        # unfused corners are then given the value the
+                        # reference walk gives them, so the case and the
+                        # tuples that leave here are the same on both walks.
+                        front = [
+                            corner_heavy & ~(corner_value < 0.0)
+                            for corner_heavy, corner_value in zip(heavy, corner_values, strict=True)
+                        ]
+                        touches = np.zeros((block, width), dtype=bool)
+                        for low, high in zip(EDGE_LOW_CORNER, EDGE_HIGH_CORNER, strict=True):
+                            touches |= (~heavy[low] & front[high]) | (~heavy[high] & front[low])
+                        drawable = eligible | ~touches
+                        corner_values = [
+                            np.where(corner_heavy, corner_value, np.float32(PRESUMED_BEHIND))
+                            for corner_heavy, corner_value in zip(heavy, corner_values, strict=True)
+                        ]
                     case = np.zeros((block, width), dtype=np.int64)
                     for corner, corner_value in enumerate(corner_values):
                         # The same rule :func:`cube_case` states, written a
@@ -570,9 +641,10 @@ class _CubeWalk:
                         # enumerates all 256 patterns rather than leaving that
                         # to this comment.
                         case += np.where(corner_value < 0.0, 1 << corner, 0)
-                    active = eligible & (edge_table[case] != 0)
+                    active = drawable & (edge_table[case] != 0)
                     if not bool(active.any()):
                         continue
+                    self.presumed += int(np.count_nonzero(active & ~eligible))
                     rows, columns = np.nonzero(active)
                     bases = ((i * ny + (start + rows)) * nz + (first + columns)).astype(np.int64)
                     stacked = np.stack([value[active] for value in corner_values], axis=1)
@@ -743,6 +815,8 @@ def _limitations(
     min_weight: float,
     evidence_counts: tuple[int, int, int],
     census: EdgeCensus,
+    presume_behind: bool = False,
+    presumed: int = 0,
 ) -> tuple[str, ...]:
     """The caveats that travel with the geometry, measured from this run.
 
@@ -754,14 +828,26 @@ def _limitations(
     """
     examined, eligible, active = evidence_counts
     excluded = examined - eligible
+    if presume_behind:
+        skipped = (
+            f"{excluded} did not. Of those, {presumed} were drawn all the same: no edge of "
+            "theirs joins a corner below the threshold to a corner in front of the surface, so "
+            "the corners below it were counted as behind the surface and every vertex still "
+            "lies on an edge both of whose ends were observed. The rest were skipped entirely, "
+            f"leaving {active} that the level set actually passes through"
+        )
+    else:
+        skipped = (
+            f"{excluded} did not and were skipped entirely, leaving {active} that the level "
+            "set actually passes through"
+        )
     return (
         INSIDE_CONVENTION,
         EXACT_LEVEL_POLICY,
         (
             f"extracted at weight threshold {min_weight!r}: of {examined} cubes formed by "
             f"neighbouring voxel centres, {eligible} had all eight corners at or above it and "
-            f"{excluded} did not and were skipped entirely, leaving {active} that the level "
-            "set actually passes through. Nothing was interpolated across a voxel no frame "
+            f"{skipped}. Nothing was interpolated across a voxel no frame "
             "observed, so this surface STOPS where the evidence stops rather than guessing "
             "across the gap"
         ),
@@ -793,6 +879,7 @@ def extract_surface(
     max_vertices: int = MAX_SURFACE_VERTICES,
     max_faces: int = MAX_SURFACE_FACES,
     backend: str | None = None,
+    presume_behind: bool = False,
 ) -> TsdfSurface:
     """Extract the connected zero-level surface of an integrated TSDF field.
 
@@ -802,6 +889,20 @@ def extract_surface(
     the level set does inside a cell where part of the field is not a
     measurement. It must be finite and positive; see
     :class:`WeightThresholdUnusable` for why zero is not allowed.
+
+    ``presume_behind`` relaxes that for one kind of cube and no other. A voxel
+    further behind a seen surface than the truncation band is never fused, by
+    the field's own rule, and where a surface was only seen at a slant that
+    leaves the corner one voxel behind it unfused: the cube is skipped and the
+    mesh has a hole of a triangle or a few, on a surface that was measured.
+    With ``presume_behind`` a cube is drawn where no edge of it joins a corner
+    below the threshold to a corner in front of the surface (at the threshold,
+    not strictly negative); its corners below the threshold count as behind.
+    A cut edge joins a corner in front to one behind, and the only corners
+    behind that were not fused have no edge to a corner in front, so every
+    vertex still lies between two fused voxels and nothing is placed across
+    unobserved volume. A cube whose unfused corner does touch a corner in front
+    is still skipped: the crossing on that edge would be an invention.
 
     ``max_vertices`` and ``max_faces`` may be *lowered* by a caller and never
     raised, like every other ceiling in this repository. Both are checked
@@ -855,12 +956,13 @@ def extract_surface(
         shape=config.shape,
         min_weight=min_weight,
         backend=resolved,
+        presume_behind=presume_behind,
     )
 
     active, counted_vertices, counted_faces = _count(
         walk, key_offsets, max_vertices=max_vertices, max_faces=max_faces
     )
-    examined, eligible = walk.examined, walk.eligible
+    examined, eligible, presumed = walk.examined, walk.eligible, walk.presumed
     if active == 0:
         raise NoSurfaceFound(
             f"no eligible cube of this {config.shape[0]}x{config.shape[1]}x{config.shape[2]} "
@@ -891,6 +993,8 @@ def extract_surface(
             min_weight=min_weight,
             evidence_counts=(examined, eligible, active),
             census=census,
+            presume_behind=presume_behind,
+            presumed=presumed,
         ),
     )
     return TsdfSurface(
@@ -909,5 +1013,7 @@ def extract_surface(
             max_vertices=max_vertices,
             max_faces=max_faces,
             limitations=mesh.limitations,
+            presume_behind=presume_behind,
+            cubes_presumed=presumed,
         ),
     )

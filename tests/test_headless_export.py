@@ -123,6 +123,7 @@ def test_a_registered_capture_is_exported_into_a_new_folder_inside_it(
     assert any(name.endswith(".obj") for name in names)
     assert sum(name.endswith(".ply") for name in names) == 2
     assert summary["export"]["vertices"] > 0
+    assert summary["export"]["presume_behind"] is True
     assert summary["frames"] == {"read": VIEWS, "placed": VIEWS}
     assert summary["registration"]["registration"] == "frame-by-frame"
     assert "not detected" in summary["turntable"]
@@ -131,6 +132,25 @@ def test_a_registered_capture_is_exported_into_a_new_folder_inside_it(
     assert [Path(entry["path"]).name for entry in poses] == [
         f"frame_{index:04d}.raw" for index in range(VIEWS)
     ]
+
+
+def test_the_control_switches_the_rule_off_and_never_gains_a_face(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, sphere_raw: bytes
+) -> None:
+    tool = _tool()
+    _stand_in(tool, monkeypatch)
+    faces = {}
+    for name, flags in (("with", []), ("without", ["--no-presume-behind"])):
+        capture = _capture(tmp_path / name, sphere_raw)
+        summary_path = tmp_path / f"{name}.json"
+        code = tool.main([str(capture), str(summary_path), "--depth-band", "60", "250", *flags])
+        summary = json.loads(summary_path.read_text())
+        assert code == 0, summary
+        assert summary["export"]["presume_behind"] is (name == "with")
+        faces[name] = summary["export"]["faces"]
+        presumed = summary["export"]["cubes_with_a_corner_presumed_behind"]
+        assert presumed >= 0 if name == "with" else presumed == 0
+    assert faces["without"] <= faces["with"]
 
 
 def test_clouds_past_the_writers_ceiling_are_thinned_by_the_export_and_the_summary_says_so(

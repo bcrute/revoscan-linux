@@ -1165,3 +1165,196 @@ def test_the_saved_capture_row_estimates_only_the_extraction_time(saved_capture_
     assert "not authorised" in row["caveat"]
     assert "rough cell-scaled estimate" in row["caveat"]
     assert row["source_field"]["cells"] == capture_cells
+
+
+# --- a corner no frame fused, behind the surface --------------------------------
+
+
+def one_cube(values, fused, *, backend: str = "numpy") -> TsdfVolume:
+    """One cube, its corners in the table's numbering, weight 1 where ``fused``."""
+    field = [0.0] * 8
+    weights = [0.0] * 8
+    for corner, (dx, dy, dz) in enumerate(CORNER_OFFSETS):
+        flat = (dx * 2 + dy) * 2 + dz
+        field[flat] = values[corner]
+        weights[flat] = 1.0 if fused >> corner & 1 else 0.0
+    return made_field((2, 2, 2), field, weights, backend=backend)
+
+
+def drawn_by_the_rule(values, fused) -> bool:
+    """The rule, stated here a second time and by other means than the module's.
+
+    A cube is drawn where every corner that is not fused has, along the three
+    cube edges that leave it, only corners that are unfused too or fused and
+    strictly negative - and where, the unfused ones counted as negative, the
+    signs differ somewhere.
+    """
+    for corner, offset in enumerate(CORNER_OFFSETS):
+        if fused >> corner & 1:
+            continue
+        for other, far in enumerate(CORNER_OFFSETS):
+            if sum(a != b for a, b in zip(offset, far, strict=True)) != 1:
+                continue
+            if fused >> other & 1 and not values[other] < 0.0:
+                return False
+    behind = [not fused >> corner & 1 or values[corner] < 0.0 for corner in range(8)]
+    return any(behind) and not all(behind)
+
+
+@pytest.mark.parametrize("front", [1.0, 0.0])
+def test_both_walks_draw_the_same_cubes_under_every_pattern_of_fused_corners(front):
+    """256 sign patterns under 256 patterns of fused corners, both walks, both zeros."""
+    drawn = 0
+    for pattern in range(256):
+        values = [-1.0 if pattern >> corner & 1 else front for corner in range(8)]
+        for fused in range(256):
+            volume = one_cube(values, fused)
+            walks = []
+            for backend in BOTH_WALKS:
+                walk = surface_module._CubeWalk(
+                    values=volume.values,
+                    weights=volume.weights,
+                    shape=(2, 2, 2),
+                    min_weight=1.0,
+                    backend=backend,
+                    presume_behind=True,
+                )
+                walks.append((list(walk.cubes()), walk.eligible, walk.presumed))
+            assert walks[0] == walks[1], (pattern, fused)
+            cubes, eligible, presumed = walks[0]
+            expected = drawn_by_the_rule(values, fused)
+            assert bool(cubes) == expected, (pattern, fused)
+            assert eligible == (1 if fused == 255 else 0)
+            assert presumed == (1 if cubes and fused != 255 else 0)
+            if cubes:
+                drawn += 1
+                ((_base, case, corners),) = cubes
+                assert case == cube_case(corners)
+                for corner in range(8):
+                    if not fused >> corner & 1:
+                        assert corners[corner] == surface_module.PRESUMED_BEHIND
+    # The rule is not vacuous in either direction: it draws cubes that have
+    # unfused corners, and it refuses most of them.
+    assert 254 < drawn < 256 * 256 // 4
+
+
+def test_a_cube_whose_unfused_corner_lies_behind_is_drawn_and_one_touching_the_front_is_not():
+    """One corner in front, seven behind: the far corner may go unfused, a near one not."""
+    values = [1.0] + [-1.0] * 7
+    whole = extract_surface(one_cube(values, 255), presume_behind=True)
+    far = next(c for c, offset in enumerate(CORNER_OFFSETS) if offset == (1, 1, 1))
+    near = next(c for c, offset in enumerate(CORNER_OFFSETS) if offset == (1, 0, 0))
+
+    for backend in BOTH_WALKS:
+        behind = extract_surface(
+            one_cube(values, 255 & ~(1 << far)), presume_behind=True, backend=backend
+        )
+        assert behind.mesh.vertices == whole.mesh.vertices
+        assert behind.mesh.faces == whole.mesh.faces
+        assert behind.evidence.cubes_presumed == 1
+        assert behind.evidence.cubes_eligible == 0
+        assert behind.evidence.cubes_eligible_without_crossing == 0
+        cubes = behind.evidence.as_dict()["cubes"]
+        assert isinstance(cubes, dict)
+        assert cubes["active_with_a_corner_presumed_behind"] == 1
+        assert cubes["presume_behind"] is True
+        assert any("were drawn all the same" in line for line in behind.mesh.limitations)
+        with pytest.raises(NoSurfaceFound):
+            extract_surface(
+                one_cube(values, 255 & ~(1 << near)), presume_behind=True, backend=backend
+            )
+        # Without the rule the first is skipped as it always was.
+        with pytest.raises(NoSurfaceFound):
+            extract_surface(one_cube(values, 255 & ~(1 << far)), backend=backend)
+
+
+def random_field(seed: int, *, unfused: float, shape=(7, 6, 5)) -> TsdfVolume:
+    import random
+
+    rng = random.Random(seed)
+    cells = shape[0] * shape[1] * shape[2]
+    values = [rng.uniform(-1.0, 1.0) for _ in range(cells)]
+    weights = [0.0 if rng.random() < unfused else 1.0 for _ in range(cells)]
+    return made_field(shape, values, weights, backend="numpy")
+
+
+def face_set(mesh: Mesh) -> set[frozenset[Point]]:
+    return {frozenset(mesh.vertices[index] for index in face) for face in mesh.faces}
+
+
+@pytest.mark.parametrize("seed", range(6))
+def test_a_field_fused_everywhere_gives_the_same_mesh_with_the_rule_and_without(seed):
+    volume = random_field(seed, unfused=0.0)
+    without = extract_surface(volume)
+    with_rule = extract_surface(volume, presume_behind=True)
+    assert with_rule.mesh.vertices == without.mesh.vertices
+    assert with_rule.mesh.faces == without.mesh.faces
+    assert with_rule.evidence.cubes_presumed == 0
+    assert with_rule.evidence.presume_behind is True
+    assert without.evidence.presume_behind is False
+
+
+def ball_field(seed: int, *, unfused: float, shape=(9, 8, 7)) -> TsdfVolume:
+    """A ball's signed distance (negative inside), with voxels unfused at random.
+
+    Smooth, unlike :func:`random_field`, so that an unfused voxel inside the
+    ball often has no neighbour in front of the surface - the case the rule is
+    for - while one at the surface usually has.
+    """
+    import random
+
+    rng = random.Random(seed)
+    centre = [rng.uniform(0.4, 0.6) * extent for extent in shape]
+    radius = rng.uniform(2.2, 3.2)
+    values = []
+    weights = []
+    for i in range(shape[0]):
+        for j in range(shape[1]):
+            for k in range(shape[2]):
+                distance = math.dist((i + 0.5, j + 0.5, k + 0.5), centre) - radius
+                values.append(max(-1.0, min(1.0, distance / 3.0)))
+                weights.append(0.0 if rng.random() < unfused else 1.0)
+    return made_field(shape, values, weights, backend="numpy")
+
+
+@pytest.mark.parametrize("unfused", [0.05, 0.3])
+def test_the_rule_only_adds_faces_and_every_vertex_lies_between_two_fused_voxels(unfused):
+    """A ball with voxels unfused at random, twelve times: nothing invented, nothing torn."""
+    presumed = 0
+    for seed in range(12):
+        volume = ball_field(seed, unfused=unfused)
+        _, ny, nz = volume.config.shape
+        values, weights = volume.values, volume.weights
+        try:
+            without = face_set(extract_surface(volume).mesh)
+        except NoSurfaceFound:
+            without = set()
+        by_walk = [
+            extract_surface(volume, presume_behind=True, backend=walk) for walk in BOTH_WALKS
+        ]
+        assert by_walk[0].mesh.vertices == by_walk[1].mesh.vertices
+        assert by_walk[0].mesh.faces == by_walk[1].mesh.faces
+        surface = by_walk[0]
+        assert without <= face_set(surface.mesh)
+        assert surface.mesh.face_count >= len(without)
+        presumed += surface.evidence.cubes_presumed
+        assert surface.evidence.census.nonmanifold_edge_count == 0
+        assert degenerate_faces(surface.mesh) == 0
+        for vertex in surface.mesh.vertices:
+            # Voxel centres sit at half-integers of this unit lattice; a vertex
+            # is on the line between two of them, so two of its coordinates are
+            # centres and the third lies between two.
+            index = [coordinate - 0.5 for coordinate in vertex]
+            along = [axis for axis in range(3) if abs(index[axis] - round(index[axis])) > 1e-9]
+            assert len(along) <= 1
+            if not along:
+                continue
+            low = [round(value) for value in index]
+            low[along[0]] = math.floor(index[along[0]])
+            high = list(low)
+            high[along[0]] += 1
+            ends = [(i * ny + j) * nz + k for i, j, k in (low, high)]
+            assert all(weights[flat] >= 1.0 for flat in ends), vertex
+            assert (values[ends[0]] < 0.0) != (values[ends[1]] < 0.0), vertex
+    # The rule did something on these fields, or the test proved nothing.
+    assert presumed > 12

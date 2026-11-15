@@ -6498,3 +6498,224 @@ settled is not called settled. `TurntableRegistration.settled`, with a test.
   the mid-sized loops are the bed's own cutouts. Evidence:
   `cad/hole-probe-*.json`, `cad/hole-split-both.json`,
   `cad/fill-trial.json`.
+- 2026-11-14, **the pinholes' cause (owner: "we have to fix the
+  pinholes first"): each is a cube the extraction skipped because
+  one of its eight corners was never fused, and every such corner
+  lay behind a seen surface by more than the band in the frames
+  that looked at it.** Not the block seams (the 669 small loops of
+  the largest piece spread evenly over the 64-voxel index) and not
+  dropped slivers (33 of the 349 three-edge loops are under 0.001
+  square mm; the median is 0.02). `pinhole_cause.py` replays the
+  fusion's own rule for all 4250 fused frames on the 4x4x4 voxel
+  centres round each of the 669 holes and round 669 places in the
+  middle of the surface: an unobserved voxel among the 8 round the
+  place at 624 holes and at none of the others; 12.3 unobserved of
+  the 64 by a hole, 0.02 elsewhere. Of the 8,197 unobserved voxels
+  by the holes none was outside every image and none had only
+  no-returns: every one was put behind a seen surface by more than
+  the 1.35 mm band (855 frames each, median). A first run of the
+  replay died in its workers on a property called as a method and
+  printed nothing.
+  `rule_probe.py`, on plain means of the verdicts (the fusion's
+  mean is capped at weight 64, so signs may differ in a few): by a
+  hole 7.6 of the 27 cubes are skipped with a corner in front of
+  the surface, and 2.0 of those have no edge from an unobserved
+  corner to a corner in front. Drawing those closes every skipped
+  cube at 222 of the 669 holes and at least one at 419. At the
+  rest an unobserved voxel sits next to one in front: the
+  surface's own cell was never fused there, and no rule on the
+  field can place a crossing on that edge without inventing it.
+  Not known: whether those are surface seen only at a steep
+  slant or surface in another's shadow.
+- 2026-11-14, **Block G: an unobserved corner behind the surface
+  no longer costs its cube.** *Mechanism, before it is built:* in
+  `scanner3d.tsdf_surface` a cube is drawn where every corner is
+  at the weight threshold, as now, or where no edge of the cube
+  joins a corner below the threshold to a corner in front of the
+  surface (at the threshold, value not negative); the corners
+  below the threshold then count as behind it. Every vertex still
+  lies on an edge whose two ends were both fused, since a cut
+  edge joins a corner in front to one behind and the only corners
+  behind that were not fused have no edge to a corner in front.
+  Nothing is closed across unobserved volume. Both walks; the
+  tiled field through the same call; the record counts the cubes
+  drawn this way. On in the export when the lines are met.
+  - **G1** (fleet, targeted): the surface, tiled-field and export
+    tests pass, with tests added for: the two walks agree on every
+    one of the 256 sign patterns under every pattern of fused and
+    unfused corners; a field fused everywhere gives the same mesh
+    to the last vertex with the rule and without; a cube whose one
+    unfused corner lies behind is drawn and one whose unfused
+    corner touches a corner in front is not; no edge of any mesh
+    from random fields with random unfused voxels is used by three
+    faces, and no vertex lies on an edge with an unfused end.
+  - **G2** (`bed-both` through `tools/headless_export.py`): every
+    face of `reconstruction-0002`'s mesh is in the new mesh; the
+    small loops (up to 8 edges) of the largest piece fall from 669
+    by at least 180; the surface check still passes. Forecast: 430
+    to 470 small loops left (some larger holes will shrink into
+    this class), 0.5 to 1% more faces, the same supported fraction
+    to 0.002.
+  - **G3** (no harm, the cue ball and one target of Stage 1/2
+    through the export, with and without): every face of the mesh
+    without is in the mesh with; the ball's fitted diameter and the
+    target's widths move by under 0.005 mm. Captures named before
+    they are run, in the entry that reads G1.
+  - The full suite once.
+  What Block G leaves, said now: about two thirds of the pinholes.
+  They are closed, if at all, by a patch that is not a
+  measurement, which belongs in the copy handed to CAD and is
+  counted there, not in the export. That is the next block and
+  the owner's call on how much patching a CAD copy may carry.
+- 2026-11-14, Block G built; a smoke here before the fleet (not
+  G1). The rule is `presume_behind` on `extract_surface`, through
+  `tiled_surface` and `export_reconstruction` (on by default
+  there, `TSDF_PRESUME_BEHIND`), with `--no-presume-behind` on
+  `tools/headless_export.py` as the control; the record and the
+  tool's summary say which was used and count the cubes drawn by
+  it. The new tests called directly from a scratch script: the
+  256 x 256 pattern test 20.5 s, passed for both values in front;
+  the single cube, the fields fused everywhere and the tiled
+  field passed. One test of mine was wrong and is changed, said
+  here because G1 names it: on fields of random signs a cube with
+  an unfused corner nearly always has a corner in front beside
+  it, so the rule drew nothing and my assertion that it had
+  failed. The fields of that test are now a ball's signed
+  distance with voxels unfused at random (12 balls at each of two
+  shares), where the rule has work; it asserts over the twelve
+  that more than 12 cubes were drawn by the rule. Random signs
+  stay in the fused-everywhere test and every pattern of fused
+  corners in the 256 x 256 test. Added after the smoke and not
+  run here: one export test and one tool test (the control gains
+  no face; the record says which). ruff and mypy clean.
+- 2026-11-14, **G1 met**: the eight surface, field and export
+  test files on the fleet, 232 passed in 1 min 40 s (job
+  `bc03d6432bb554f4a3685c7b19b0216c`, core).
+  *G3's captures and how it is run, named before it is run:*
+  Stage 2's `ball-10` and `target-03`, each exported twice by
+  `export_reconstruction` (the rule on, the rule off) from the
+  poses the product saved beside the capture (`poses.json`), the
+  frames read and masked as `tools/headless_export.py` reads
+  them (`blockg/g3_export.py`). Not through the tool itself, a
+  deviation said now: the tool registers again on each run, a
+  second registration is a second source of difference between
+  the two meshes, and the line is about the rule. The ball's
+  diameter: the mesh vertices within 1.5 mm of the sphere Stage
+  2's score found, fitted by `sphere_reference.fit_sphere` as the
+  score fits its returns. The target's widths: the mesh vertices
+  carried into the CAD's frame by the placement Stage 2's score
+  recorded, read by the score's own `base_width`. Same selection
+  and placement for both meshes (`blockg/g3_measure.py`). These
+  are readings of mesh vertices, not the scored sizes, and are
+  compared only with each other. G2 is running (the tool, all
+  4250 frames of `bed-both`).
+- 2026-11-15, **G2 met.** `bed-both` through the tool with the
+  rule on (`reconstruction-0003`; 82 min 39 s against 76 min
+  54 s, the PC's other load not recorded; the poses equal the
+  Block J run's to the last digit, all 4250). Every one of the
+  1,053,154 faces of `reconstruction-0002` is in the new mesh,
+  which has 5,420 more (0.515%; 3,468 cubes drawn by the rule,
+  269 square mm of 72,587). Small loops (up to 8 edges) of the
+  largest piece: 669 to 345, a fall of 324 against the line's
+  180. All loops of the largest piece 913 to 577; open edges of
+  the whole mesh 42,210 to 39,646. The surface check passes:
+  supported 0.9916 (was 0.9927), explained 0.8999 (0.8999).
+  Forecasts: faces right (0.5 to 1%); supported right as worded
+  (to 0.002) though it fell by 0.0011 and I had expected no
+  direction; small loops left wrong, 345 against 430 to 470 (the
+  probe counted cubes on plain means and by hole; more holes
+  closed whole than it said).
+  *Where the new faces are, looked at because supported fell*
+  (`blockg/new_faces.py`, `new_faces_control.py`; distance from a
+  face's centre to the nearest point of the registered cloud, 50th
+  and 95th percentile): faces in the middle of the mesh 0.16 and
+  1.32 mm; the 5,420 new ones 1.40 and 3.85. Beside their own
+  neighbours, the old faces on the same border loops, they are
+  the same: at the pinholes of the largest piece 0.98 / 2.47
+  (1,177 new) against 0.96 / 2.42 (8,212 old); at its loops of 9
+  to 60 edges 1.03 / 2.60 (883) against 1.04 / 2.35; on the loose
+  pieces 1.47 to 1.71 against 1.66 to 1.74. Only at the long
+  borders of the largest piece are the new faces further (1.42 /
+  3.48, 1,881 of them, against 1.12 / 2.85). So the pinholes sit
+  where the cloud is thin (a millimetre to the nearest point,
+  six times the middle of the mesh), the faces the rule adds are
+  as well backed as the faces already round them and no better,
+  and 2,869 of the 5,420 went to the loose pieces, which the rule
+  grows as it grows the part. The cloud is the thinned
+  registration cloud, not what was fused, so this is a comparison
+  between faces and not a measure of either.
+- 2026-11-15, **G3 met.** `ball-10` and `target-03`, each
+  exported with the rule and without from the saved poses (22
+  to 24 min an export, peak 4.1 and 4.4 GB). Every face of the
+  mesh without is in the mesh with: the ball 209,938 faces and
+  2,325 more (1.11%, 1,560 cubes), the target 360,789 and 3,781
+  more (1.05%, 2,413 cubes). The ball's diameter on the mesh:
+  57.3207 with, 57.3242 without, moved by 0.0035 mm against the
+  line's 0.005 (584 more vertices in the 1.5 mm shell of 66,921;
+  rms 0.089 against 0.088). The target's widths: 91.6301 and
+  81.6977 mm on both, moved by nothing: one of the four face
+  windows gained 8 vertices and the fit's own trim left all 8
+  out. Nearer the line on the ball than I expected; the added
+  vertices sit a little inside the fitted sphere.
+  G1, G2 and G3 are met. The full suite is queued.
+- 2026-11-15, **Block H: the holes Block G leaves, closed in the
+  copy for CAD and nowhere else.** *Before it is run.* The export
+  and its record are not touched. In the copy handed to FreeCAD,
+  after pieces under 100 faces are removed, FreeCAD's own
+  `fillupHoles` closes holes of up to 8 edges, and the document
+  says how many faces that added. Why 8: such a loop is under
+  about 3 mm round, a hole under a millimetre across, which a
+  0.45 mm field cannot resolve as a feature of the part, so no
+  cutout is at risk; larger loops are left open because the mesh
+  cannot tell a cutout from a missed patch. Agent decision; the
+  owner may override. Both documents are kept (measured only;
+  patched), so nothing is decided for the owner by this.
+  - **H1** (full resolution, `reconstruction-0003` without
+    specks): every face before the patch is in the mesh after it
+    (no vertex moved); loops of up to 8 edges on the largest
+    piece fall from 345 to at most 5; the loops of more than 8
+    edges on it are as many as before. Forecast: 800 to 1,100
+    faces added, 30 to 45 square mm.
+  - **H2** (the 250,000-face copy of the patched mesh): the full
+    mesh's interior vertices lie as far from it as from the
+    unpatched copy, to 0.003 mm at the 95th percentile and 0.01
+    at the 99.9th; it opens in FreeCAD with the faces it was
+    saved with.
+- 2026-11-15, **Block H read: H1 not met as written, H2 met.**
+  The fill (0.4 s) added 1,113 faces and 57.8 square mm to the
+  1,037,964 faces left without specks; every face before it is
+  in the mesh after it. Loops of up to 8 edges on the largest
+  piece: 343 to 19 (the line: at most 5). Loops of more than 8
+  edges: 231 to 227 (the line: as many as before). Both parts of
+  the line fail as I wrote them; the causes, found before
+  anything else was done (`blockh/h1_cause.py`): the four larger
+  loops that went were each two small holes meeting at one
+  vertex (9 to 11 edges, one vertex with four open edges), which
+  my count takes for one loop and FreeCAD for two holes, so no
+  loop that was one hole of more than 8 edges was closed; the 19
+  left are plain loops of 3 to 7 edges, 0.03 to 2.6 mm round,
+  that FreeCAD's filler declines, and declines again at levels
+  0 and 2, on a second pass and after its normals are harmonized
+  (`blockh/fill-probe.log`, a probe). Why it declines them is
+  not known; FreeCAD reports self-intersections and non-manifold
+  edges somewhere in this mesh (4 edges carry three faces once
+  the STL's vertices are merged), not looked at further. The
+  line is not moved and the 19 are not closed another way.
+  Forecasts wrong: 1,113 faces against 800 to 1,100, 57.8 square
+  mm against 30 to 45.
+  H2: the full mesh's 469,780 interior vertices against the
+  250,000-face copies, 95th and 99.9th percentile: unpatched
+  0.0259 and 0.1215 mm, patched 0.0259 and 0.1226. Both
+  documents open with the 249,999 faces they were saved with:
+  `cad/bed-both-pinholes-fixed.FCStd` (Block G only, nothing
+  patched) and `cad/bed-both-pinholes-patched.FCStd` (the same
+  with the 1,113 patch faces, before reduction). The first
+  document, `cad/bed-both.FCStd`, is as it was.
+  The count for the bed, on the largest piece: 669 small holes
+  in the first mesh; 345 after Block G, by measurement; 19 after
+  the patch, which is not a measurement. The holes of more than
+  8 edges (227) are untouched: which of them are the bed's own
+  cutouts is the owner's to say.
+- 2026-11-15, the full suite for Block G: 5741 passed, 48
+  skipped, 34 min 9 s (job `9e8f37e378fc9f03f4fab7d36bbb021b`,
+  run on heavy). Block G is complete: G1, G2 and G3 met.
