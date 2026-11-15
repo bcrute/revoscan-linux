@@ -6719,3 +6719,71 @@ settled is not called settled. `TurntableRegistration.settled`, with a test.
 - 2026-11-15, the full suite for Block G: 5741 passed, 48
   skipped, 34 min 9 s (job `9e8f37e378fc9f03f4fab7d36bbb021b`,
   run on heavy). Block G is complete: G1, G2 and G3 met.
+- 2026-11-15, **Block K: which of the larger openings the scanner
+  saw through.** *Before it is run; a tool on the evidence, no
+  product code.* The mesh cannot tell a cutout from a patch the
+  scanner missed, but the frames can: a ray that returned from
+  further away than a point passed through that point. On the
+  patched full mesh of Block H, FreeCAD closes loops of up to 400
+  edges; each closed hole's patch is sampled about 0.3 mm apart,
+  and every one of the 4250 frames is asked, at its saved pose
+  and from its raw depth (not the masked frame: the mask removes
+  the turntable, which is what a ray through a floor cutout
+  lands on), whether its return at each sample is beyond it by
+  the 1.35 mm band or more (through), within the band of it (at),
+  nearer (hidden) or absent. A sample with fewer than 10 frames
+  through or at is *never seen*; otherwise *through* or *surface*
+  by which is the more. A hole is named by what half or more of
+  its samples are, else *mixed*. Through and mixed holes stay
+  open; never-seen and surface holes may be closed, as a separate
+  object in the FreeCAD document that says it is not a
+  measurement. Thresholds fixed here, not tuned on the reading.
+  - **K1** (teeth, in the same run): 300 places in the middle of
+    the mesh (over 3 mm from any border) read *surface* at 95%
+    or more; the same places moved 4 mm off the surface read
+    *through* at 90% or more on at least one side.
+  - **K2** (the reading; no pass line): the holes of more than 8
+    edges by name, with their areas. Forecast: 150 to 200 of the
+    227 closeable (never seen or surface), 5 to 30 through, the
+    ten longest loops not closed by FreeCAD at all.
+  - **K3**: the document opens with the measured mesh and the
+    patches as two objects, the faces each was saved with.
+- 2026-11-15, **Block K read: K1 met, K3 met; K2's reading.**
+  FreeCAD at 400 edges added 3,540 faces and 463 square mm in
+  0.5 s; the replay of 4250 frames at 7,117 samples took about
+  a minute.
+  K1: of the 300 places in the middle of the mesh 293 read
+  surface (97.7%; the line 95%) and 7 through; moved 4 mm off
+  with the normal, 292 read through (97.3%; the line 90%);
+  against the normal 225 (the other side of a 1 mm sheet lies
+  in the bed's own walls more often).
+  K2, the patches FreeCAD made on loops of more than 8 edges,
+  201 of them: 70 never seen (196 square mm), 89 surface (203),
+  39 through (53), 3 mixed (6). Forecast of closeable right (159
+  against 150 to 200); through wrong, 39 against 5 to 30. The
+  largest patch is 32 square mm on a loop of 157 edges, so the
+  long borders were not closed, as forecast. Three things the
+  reading shows that I had not said: FreeCAD's fill at 400 is
+  not hole by hole as mine is counted (the largest piece goes
+  from 227 loops of more than 8 edges to 66, and from 19 small
+  ones to 70: it closes part of a loop and leaves the rest);
+  one face of the mesh before the fill is not in the mesh after
+  it (the fill replaced it; not looked at); and 27 of its
+  patches have 8 rim edges or fewer, 11 of them through.
+  The 89 *surface* holes are a lead, not chased: raw returns lie
+  within the band of the patch in ten frames or more, and the
+  mesh has a hole there all the same. Either the mask took those
+  returns out before fusion or they are Block G's remainder (the
+  cell behind never fused); a measured fix may exist for up to
+  203 square mm of what is patched here.
+  K3: `cad/bed-both-holes-closed.FCStd` opens with two objects:
+  the measured mesh (249,999 faces, Block G only, nothing
+  patched) and the patches (4,049 faces: Block H's 1,113 over
+  holes under a millimetre, and 2,936 over the 175 patches named
+  never seen or surface), labelled as not measured. The patches
+  are at full resolution beside a reduced copy: their vertices
+  lie 0.006 mm (median), 0.36 (95th), 1.06 (largest) from it,
+  so a seam can show at a patch's edge. Through and mixed holes
+  and everything FreeCAD did not close stay open. Which openings
+  are the bed's own cutouts is still the owner's to say; this
+  says only which the scanner saw through.
