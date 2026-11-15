@@ -6787,3 +6787,19 @@ settled is not called settled. `TurntableRegistration.settled`, with a test.
   and everything FreeCAD did not close stay open. Which openings
   are the bed's own cutouts is still the owner's to say; this
   says only which the scanner saw through.
+- 2026-11-15, a probe on Block K's *surface* holes
+  (`blockk/surface_holes_probe.py`; prints numbers, no line): at
+  the 2,518 samples of the 89 holes, in the frames whose raw
+  return lies within the band of the sample (56 frames a sample,
+  median). The mask took none of those returns out. 221,652 of
+  the 298,049 were outside the 60 to 250 mm depth band and so
+  never offered to the fusion; the fusion had the other 76,397.
+  At 1,439 samples it had the return in ten frames or more and
+  the mesh has a hole all the same; at 145 it had it in none.
+  So these holes are not the mask's. Three in four of the looks
+  at them were from outside the depth band (the far end of a
+  171 mm part on a turntable), and where the fusion did have
+  returns the hole is of Block G's remaining kind or another
+  not yet named. Nothing is changed on this: the band is the
+  frozen recipe's, and a wider one is a recipe change with its
+  own lines, not a hole fix.
